@@ -48,12 +48,12 @@ type FontSelect = Entity<SelectState<Vec<FontChoice>>>;
 
 #[derive(Default)]
 pub struct AppearanceUi {
-    color: Option<Entity<InputState>>,
+    pub(super) color: Option<Entity<InputState>>,
     ui_font: Option<FontSelect>,
     terminal_font: Option<FontSelect>,
     editor_font: Option<FontSelect>,
     /// The typed colour isn't one.
-    bad_color: bool,
+    pub(super) bad_color: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -120,7 +120,7 @@ impl AppView {
         if self.manager.appearance.color.is_some() {
             return;
         }
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let fonts = prefs::fonts(&all);
         let (every, mono) = families(cx);
         let mut subs = Vec::new();
@@ -185,7 +185,7 @@ impl AppView {
     }
 
     pub(super) fn render_appearance(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let current = background::from_settings(&all);
         let fonts = prefs::fonts(&all);
         let ui = &self.manager.appearance;

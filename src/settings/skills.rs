@@ -53,7 +53,7 @@ fn skills_off_with(all: &serde_json::Map<String, Value>, name: &str, off: bool) 
 
 impl AppView {
     pub(super) fn render_skills(&self, cx: &mut Context<Self>) -> AnyElement {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let wanted = Wanted::from_settings(&all);
         let history_on = all.get("historyEnabled").and_then(Value::as_bool).unwrap_or(false);
         let installer = Installer::new(self.store.dir());
@@ -132,7 +132,7 @@ impl AppView {
     /// One skill's switch: on turns its feature on too; off leaves the feature
     /// and only keeps the skill out of ~/.claude/skills.
     fn set_skill(&mut self, name: &'static str, on: bool, cx: &mut Context<Self>) {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let history_on = all.get("historyEnabled").and_then(Value::as_bool).unwrap_or(false);
         if on && name == "sg-history" && !history_on {
             // Consent and a download first: that happens on the History card.

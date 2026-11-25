@@ -141,9 +141,13 @@ impl AppView {
 
     /// The browser-control switches and the pairing block, nested under Agent integrations.
     pub(super) fn render_chrome(&self, integrations: bool, cx: &mut Context<Self>) -> Div {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let flag = |k: &str| all.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
         let on = integrations && flag("agentChromeControl");
+        // Pairing needs the gate applied, not only switched on in the draft.
+        let saved = self.store.app_settings();
+        let saved_flag = |k: &str| saved.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let live = saved_flag("agentIntegrations") && saved_flag("agentChromeControl");
         let write = flag("agentChromeWrite");
         let nested = |d: Div| div().ml(px(22.)).mt(px(14.)).child(d);
 
@@ -166,7 +170,8 @@ impl AppView {
                 |t, v, cx| set(t, &[("agentChromeWrite", v)], cx),
                 cx,
             )))
-            .when(on, |d| d.child(self.render_chrome_panel(write, cx)))
+            .when(on && live, |d| d.child(self.render_chrome_panel(write, cx)))
+            .when(on && !live, |d| d.child(super::hint("Save to pair a browser.").mt(px(10.))))
     }
 
     fn render_chrome_panel(&self, write: bool, cx: &mut Context<Self>) -> Div {

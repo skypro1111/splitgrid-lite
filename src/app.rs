@@ -452,8 +452,10 @@ impl AppView {
         let all = self.store.app_settings();
         crate::app_settings::apply_focus_hotkey(&all, cx);
         self.follow_appearance(&all, cx);
-        self.sync_settings_controls(&all, window, cx);
-        self.sync_appearance_controls(&all, window, cx);
+        // Settings' controls show the unsaved draft over what was saved.
+        let shown = self.settings_view();
+        self.sync_settings_controls(&shown, window, cx);
+        self.sync_appearance_controls(&shown, window, cx);
         cx.notify();
     }
 

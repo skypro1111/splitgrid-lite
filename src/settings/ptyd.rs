@@ -22,7 +22,7 @@ fn armed() -> bool {
 
 impl AppView {
     pub(super) fn render_ptyd(&self, cx: &mut Context<Self>) -> Div {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let on = all.get(crate::ptyd::SETTING).and_then(serde_json::Value::as_bool).unwrap_or(false);
         let menu = all.get(crate::ptyd::MENU_SETTING).and_then(serde_json::Value::as_bool) != Some(false);
         let st = crate::ptyd::status();
@@ -33,12 +33,7 @@ impl AppView {
             Some("Each local terminal runs in its own small background process (splitgrid-ptyd), so quitting SplitGrid Lite, closing its window or a crash leaves the shell and what runs in it alive; it reconnects with its recent output on the next start. Closing a pane, workspace or environment still ends its terminals. Applies to new terminals: turning it off leaves running ones until they are closed. SSH terminals are not affected."),
             on,
             false,
-            |t, v, cx| {
-                set(t, &[(crate::ptyd::SETTING, v)], cx);
-                if v {
-                    crate::ptyd::install_in_background();
-                }
-            },
+            |t, v, cx| set(t, &[(crate::ptyd::SETTING, v)], cx),
             cx,
         ));
 
@@ -49,12 +44,7 @@ impl AppView {
                 Some("Lists the running terminals by environment and workspace while SplitGrid Lite is closed, to look at or end them. Shown while terminals are running."),
                 menu,
                 false,
-                |t, v, cx| {
-                    set(t, &[(crate::ptyd::MENU_SETTING, v)], cx);
-                    if v {
-                        std::thread::spawn(crate::ptyd::ensure_menu);
-                    }
-                },
+                |t, v, cx| set(t, &[(crate::ptyd::MENU_SETTING, v)], cx),
                 cx,
             )));
 
