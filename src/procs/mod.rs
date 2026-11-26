@@ -179,12 +179,24 @@ pub fn summarize(scan: &Scan, root: i32) -> TreeSummary {
         s.cpu_seconds += r.cpu_seconds;
         s.rss_bytes += r.rss_bytes;
         s.process_count += 1;
+        if own_port_only(&r.command) {
+            continue;
+        }
         for &port in scan.ports_by_pid.get(&pid).into_iter().flatten() {
             port_pids.entry(port).or_default().insert(pid);
         }
     }
     s.ports = port_pids.into_iter().map(|(port, pids)| ListenPort { port, pids: pids.into_iter().collect() }).collect();
     s
+}
+
+/// A program whose listening port is its own plumbing, not something to open:
+/// Claude Code keeps a localhost port for its IDE and hook connections, so
+/// every terminal running it would show a port. What it starts (a dev
+/// server) is a process of its own and still shows.
+fn own_port_only(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or_default();
+    program.rsplit('/').next() == Some("claude")
 }
 
 /// Every port of these terminals, once each, ascending (the sidebar's "ports" row).
@@ -456,6 +468,15 @@ mod tests {
     fn a_port_held_by_several_pids() {
         let scan = Scan { rows: parse_ps(PS), ports_by_pid: parse_lsof("p103\nn*:9000\np101\nn*:9000\n"), supported: true, at: Instant::now() };
         assert_eq!(summarize(&scan, 100).ports, [ListenPort { port: 9000, pids: vec![101, 103] }]);
+    }
+
+    #[test]
+    fn claude_codes_own_port_is_left_out_but_what_it_starts_is_not() {
+        let ps = "  100     1   2048   0:00.10   0.0 -zsh\n  101   100  40960   1:02.50   5.0 claude --permission-mode plan\n  102   101   4096   0:03.00   1.5 node server.js\n";
+        let scan = Scan { rows: parse_ps(ps), ports_by_pid: parse_lsof("p101\nn127.0.0.1:57700\np102\nn*:3000\n"), supported: true, at: Instant::now() };
+        assert_eq!(summarize(&scan, 100).ports, [ListenPort { port: 3000, pids: vec![102] }]);
+        assert!(own_port_only("/Users/me/.local/bin/claude"));
+        assert!(!own_port_only("node claude.js"));
     }
 
     #[test]
