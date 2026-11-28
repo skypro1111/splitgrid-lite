@@ -2,6 +2,8 @@
 //! paths and URLs as these; Settings → Terminal can ask them to, see
 //! `add_hyperlink_env`), else URLs and absolute paths in the text itself,
 //! read across soft-wrapped rows (Electron's OSC8LinkProvider + UrlRegexProvider).
+//! Relative paths (`src/app.rs`, `docs/a.md:12`) are links when the file exists
+//! under the foreground job's folder or its repository root (`Bases`).
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -27,9 +29,20 @@ pub enum Target {
     File(PathBuf),
 }
 
+/// The folders a relative path is looked up in, in order.
+pub type Bases = [PathBuf];
+
+/// A terminal's folder (its foreground job's cwd), then the repository root
+/// above it: agents print paths relative to the root while running in a subfolder.
+pub fn bases(cwd: Option<&str>) -> Vec<PathBuf> {
+    let Some(cwd) = cwd.map(PathBuf::from).filter(|p| p.is_absolute()) else { return Vec::new() };
+    let root = cwd.ancestors().skip(1).find(|d| d.join(".git").exists()).map(PathBuf::from);
+    std::iter::once(cwd).chain(root).collect()
+}
+
 /// The link at `point` (a grid point: scrollback lines are negative), if any.
-pub fn link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> {
-    hyperlink_at(term, point).or_else(|| text_link_at(term, point))
+pub fn link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -> Option<Link> {
+    hyperlink_at(term, point).or_else(|| text_link_at(term, point, bases))
 }
 
 /// The OSC 8 hyperlink on the cell at `point`, spread over the neighbouring
@@ -65,10 +78,11 @@ fn hyperlink_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
     Some(Link { target, start, end })
 }
 
-/// URLs, and absolute or ~ paths, at the start of the text or after a space,
-/// quote or bracket. A path stops at a `:` so `file.rs:12:3` opens file.rs.
+/// URLs, absolute or ~ paths, and words that may be relative paths, at the
+/// start of the text or after a space, quote or bracket. A path stops at a `:`
+/// so `file.rs:12:3` opens file.rs.
 static TEXT_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s'"`(\[<{=])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+)"#).expect("link regex")
+    Regex::new(r#"(?:^|[\s'"`(\[<{=])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+|[\w.][^\s<>"'`:|(){}\[\],]*)"#).expect("link regex")
 });
 
 /// How many rows either side a path broken by the program itself is looked for.
@@ -79,7 +93,7 @@ const HARD_WRAP_ROWS: i32 = 2;
 /// Claude Code wraps its own output, so a long path arrives as two rows, the
 /// second indented: rows around the click are joined at such breaks without
 /// the blanks there, and the result counts only when that file exists.
-fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> {
+fn text_link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -> Option<Link> {
     let grid = term.grid();
     let (top, bottom, cols) = (Line(-(grid.history_size() as i32)), Line(grid.screen_lines() as i32 - 1), grid.columns());
     let wraps = |line: Line| grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
@@ -91,7 +105,7 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
     while last < bottom && wraps(last) {
         last += 1;
     }
-    let base = link_in_rows(term, first, last, point);
+    let base = link_in_rows(term, first, last, point, bases);
     let exists = |l: &Link| matches!(&l.target, Target::File(p) if p.exists());
     if base.as_ref().is_none_or(|l| matches!(l.target, Target::File(_)) && !exists(l)) {
         let mut best: Option<Link> = None;
@@ -102,7 +116,7 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
                     continue;
                 }
                 let longer = |l: &Link, b: &Link| path_len(l) > path_len(b);
-                if let Some(l) = link_in_rows(term, from, to, point).filter(exists)
+                if let Some(l) = link_in_rows(term, from, to, point, bases).filter(exists)
                     && best.as_ref().is_none_or(|b| longer(&l, b))
                 {
                     best = Some(l);
@@ -125,7 +139,7 @@ fn path_len(l: &Link) -> usize {
 
 /// The link under `point` in rows `first..=last`, joined as one text: straight
 /// on at a soft wrap, without the blanks around it at a hard break.
-fn link_in_rows<T: EventListener>(term: &Term<T>, first: Line, last: Line, point: Point) -> Option<Link> {
+fn link_in_rows<T: EventListener>(term: &Term<T>, first: Line, last: Line, point: Point, bases: &Bases) -> Option<Link> {
     let grid = term.grid();
     let cols = grid.columns();
     let mut chars: Vec<(char, Point)> = Vec::new();
@@ -172,7 +186,7 @@ fn link_in_rows<T: EventListener>(term: &Term<T>, first: Line, last: Line, point
             continue;
         }
         let cell_of = |byte: usize| cells.iter().take_while(|(b, _)| *b <= byte).last().map(|(_, p)| *p);
-        let target = target(raw)?;
+        let target = target(raw).or_else(|| relative(raw, bases))?;
         return Some(Link { target, start: cell_of(from)?, end: cell_of(to - 1)? });
     }
     None
@@ -195,6 +209,17 @@ pub fn target(raw: &str) -> Option<Target> {
         return None;
     };
     Some(Target::File(path))
+}
+
+/// A relative path: a link only when that file or folder exists under one of
+/// `bases` (most words aren't paths).
+fn relative(raw: &str, bases: &Bases) -> Option<Target> {
+    let raw = raw.strip_prefix("./").unwrap_or(raw);
+    // A bare word ("src", "and") isn't taken for a path: a folder or an extension must show.
+    if raw.contains("://") || !raw.trim_start_matches('.').contains(['/', '.']) {
+        return None;
+    }
+    bases.iter().map(|b| b.join(raw)).find(|p| p.exists()).map(Target::File)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -237,24 +262,24 @@ mod tests {
     #[test]
     fn osc8_hyperlink_gives_its_uri_not_the_shown_text() {
         let t = term(40, "see \x1b]8;;file:///tmp/a%20b/shot.png\x1b\\shot (75KB)\x1b]8;;\x1b\\ done");
-        let link = link_at(&t, at(0, 6)).expect("link");
+        let link = link_at(&t, at(0, 6), &[]).expect("link");
         assert_eq!(link.target, Target::File("/tmp/a b/shot.png".into()));
         assert_eq!((link.start, link.end), (at(0, 4), at(0, 14)));
-        assert_eq!(link_at(&t, at(0, 1)), None);
+        assert_eq!(link_at(&t, at(0, 1), &[]), None);
     }
 
     #[test]
     fn plain_paths_and_urls_in_text() {
         let t = term(60, "open /tmp/x/shot.png, then https://example.com/a?b=1.");
-        assert_eq!(link_at(&t, at(0, 8)).unwrap().target, Target::File("/tmp/x/shot.png".into()));
-        assert_eq!(link_at(&t, at(0, 30)).unwrap().target, Target::Url("https://example.com/a?b=1".into()));
-        assert_eq!(link_at(&t, at(0, 2)), None);
+        assert_eq!(link_at(&t, at(0, 8), &[]).unwrap().target, Target::File("/tmp/x/shot.png".into()));
+        assert_eq!(link_at(&t, at(0, 30), &[]).unwrap().target, Target::Url("https://example.com/a?b=1".into()));
+        assert_eq!(link_at(&t, at(0, 2), &[]), None);
     }
 
     #[test]
     fn a_path_is_read_across_a_soft_wrap() {
         let t = term(12, "$ /private/tmp/claude/shot.png");
-        let link = link_at(&t, at(2, 1)).expect("link on the wrapped row");
+        let link = link_at(&t, at(2, 1), &[]).expect("link on the wrapped row");
         assert_eq!(link.target, Target::File("/private/tmp/claude/shot.png".into()));
         assert_eq!(link.start, at(0, 2));
     }
@@ -262,7 +287,7 @@ mod tests {
     #[test]
     fn a_line_number_suffix_is_not_part_of_the_path() {
         let t = term(40, "src/x at /repo/src/main.rs:12:3");
-        assert_eq!(link_at(&t, at(0, 12)).unwrap().target, Target::File("/repo/src/main.rs".into()));
+        assert_eq!(link_at(&t, at(0, 12), &[]).unwrap().target, Target::File("/repo/src/main.rs".into()));
     }
 
     #[test]
@@ -276,13 +301,41 @@ mod tests {
         let (head, tail) = shown.split_at(shown.find("-bb80").unwrap());
         let t = term(120, &format!("  Log: {head}\r\n  {tail}.\r\n  Next: you"));
         for click in [at(0, 9), at(1, 4)] {
-            let link = link_at(&t, click).expect("link on either row");
+            let link = link_at(&t, click, &[]).expect("link on either row");
             assert_eq!(link.target, Target::File(file.clone()), "clicked {click:?}");
             assert_eq!((link.start, link.end), (at(0, 7), at(1, 2 + tail.len() - 1)));
         }
         // A path that doesn't exist is not glued to the next row's words.
         let t = term(60, "  see /tmp/no-such-dir-sg\r\n  readme");
-        assert_eq!(link_at(&t, at(0, 8)).unwrap().target, Target::File("/tmp/no-such-dir-sg".into()));
+        assert_eq!(link_at(&t, at(0, 8), &[]).unwrap().target, Target::File("/tmp/no-such-dir-sg".into()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_relative_path_opens_under_the_folder_or_its_repo_root() {
+        let repo = std::env::temp_dir().join(format!("sg-links-rel-{}", std::process::id()));
+        let sub = repo.join("packages/designer");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs/architecture")).unwrap();
+        std::fs::create_dir_all(sub.join("src")).unwrap();
+        std::fs::write(repo.join("docs/architecture/06-decisions.md"), b"x").unwrap();
+        std::fs::write(sub.join("src/main.ts"), b"x").unwrap();
+        std::fs::write(repo.join("Cargo.toml"), b"x").unwrap();
+        let bases = bases(Some(sub.to_str().unwrap()));
+        assert_eq!(bases, [sub.clone(), repo.clone()]);
+
+        let t = term(80, "- docs/architecture/06-decisions.md: both added an ADR\r\nsee ./src/main.ts:12, Cargo.toml");
+        let link = link_at(&t, at(0, 5), &bases).expect("repo-relative");
+        assert_eq!(link.target, Target::File(repo.join("docs/architecture/06-decisions.md")));
+        assert_eq!((link.start, link.end), (at(0, 2), at(0, 34)));
+        assert_eq!(link_at(&t, at(1, 8), &bases).unwrap().target, Target::File(sub.join("src/main.ts")));
+        assert_eq!(link_at(&t, at(1, 25), &bases).unwrap().target, Target::File(repo.join("Cargo.toml")));
+        // Words, and paths that aren't there, stay text.
+        assert_eq!(link_at(&t, at(0, 40), &bases), None);
+        let t = term(80, "src or docs/missing.md");
+        assert_eq!(link_at(&t, at(0, 1), &bases), None);
+        assert_eq!(link_at(&t, at(0, 10), &bases), None);
+        assert_eq!(link_at(&t, at(0, 1), &[]), None);
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 }

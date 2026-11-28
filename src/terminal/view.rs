@@ -601,7 +601,8 @@ impl TerminalView {
         // fullscreen UI, vim) can take the click.
         if button == Button::Left && ev.modifiers.platform {
             let (point, _) = self.grid_point(pos);
-            let link = super::links::link_at(&self.terminal.term.lock(), point);
+            let bases = self.link_bases();
+            let link = super::links::link_at(&self.terminal.term.lock(), point, &bases);
             if let Some(link) = link {
                 self.hover_link = None;
                 cx.emit(TerminalEvent::OpenLink(link.target));
@@ -635,6 +636,11 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Where relative paths in this terminal's output are looked up.
+    fn link_bases(&self) -> Vec<std::path::PathBuf> {
+        super::links::bases(self.foreground().and_then(|p| p.cwd).as_deref())
+    }
+
     /// Track the link under the pointer while ⌘ is held (None clears it).
     fn update_hover_link(&mut self, at: Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
         // Only over this pane's grid: cell_at clamps a point outside it to the edge.
@@ -642,7 +648,8 @@ impl TerminalView {
         let link = match self.cell_at(at) {
             Some(pos) if cmd && inside && !self.selecting => {
                 let (point, _) = self.grid_point(pos);
-                super::links::link_at(&self.terminal.term.lock(), point)
+                let bases = self.link_bases();
+                super::links::link_at(&self.terminal.term.lock(), point, &bases)
             }
             _ => None,
         };
