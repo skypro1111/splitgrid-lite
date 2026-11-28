@@ -58,6 +58,11 @@ impl Attention {
         self.activity.get(id)?.session.as_deref()
     }
 
+    /// Its hooks last said terminal `id`'s agent is mid-turn.
+    pub fn is_working(&self, id: &str) -> bool {
+        self.activity.get(id).is_some_and(|a| a.state == State::Working)
+    }
+
     /// A hook event from terminal `id`. True when its state changed.
     pub fn on_hook(&mut self, id: &str, event: &str, payload: &Value, now: u64) -> bool {
         let Some(event) = activity::hook_event(event) else { return false };
