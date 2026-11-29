@@ -26,7 +26,7 @@ pub(crate) fn new_content() -> ContainerContent {
 /// Whether one pane's web view may be on screen this frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scene<'a> {
-    /// Anything gpui draws over the grid: popovers, pickers, dialogs, menus, a pane drag.
+    /// Anything gpui draws over the whole window: pickers and dialogs.
     pub overlay: bool,
     /// The pane shown alone (focus mode), and whether its reveal is still animating.
     pub focus_mode: Option<&'a str>,
@@ -174,7 +174,16 @@ impl AppView {
             || self.editor.is_some()
             || self.sync_settings.is_some()
             || self.image_preview.is_some()
-            || matches!(self.drag, Some(Drag::Pane { active: true, .. }))
+    }
+
+    /// While a pane is dragged, the web views that would hide its ghost or the
+    /// drop frame: the dragged pane's (its ghost starts over it) and the one it
+    /// would swap with. Every other browser pane stays.
+    fn dragged_over(&self) -> Vec<String> {
+        match &self.drag {
+            Some(Drag::Pane { id, pos, active: true, .. }) => std::iter::once(id.clone()).chain(self.pane_drop_target(id, *pos)).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Decide which web views may show this frame (before the grid paints and
@@ -192,6 +201,7 @@ impl AppView {
             focus_mode: focus_mode.as_deref(),
             focus_animating: self.focus_anim.is_some(),
         };
+        let dragged = self.dragged_over();
         let open = self.open_covers(cx);
         let covers = crate::overlay::covered(&open, cx);
         let tiles = self.pane_bounds.borrow();
@@ -200,7 +210,7 @@ impl AppView {
                 && tiles
                     .get(id)
                     .is_none_or(|t| covers.iter().any(|c| t.intersects(c)));
-            let visible = !covered && scene.visible(id, leaves.contains(id));
+            let visible = !covered && !dragged.contains(id) && scene.visible(id, leaves.contains(id));
             let dimmed = focused.as_deref() != Some(id.as_str())
                 && focus_mode.as_deref() != Some(id.as_str());
             entry

@@ -57,6 +57,9 @@ pub struct ManagerState {
     group_input: Option<Entity<InputState>>,
     _group_sub: Option<Subscription>,
     error: Option<String>,
+    /// App-settings edits not saved yet: Save applies them, closing drops them.
+    /// `null` removes a key, as in patch_app_settings.
+    pub(crate) draft: prefs::Settings,
 
     // General's controls with state of their own.
     volume: Option<Entity<SliderState>>,
@@ -141,9 +144,43 @@ fn set(this: &mut AppView, patch: &[(&str, bool)], cx: &mut Context<AppView>) {
     set_values(this, &patch, cx);
 }
 
+/// Stage some keys of the shared app settings; Settings → Save applies them.
+fn set_values(this: &mut AppView, patch: &[(&str, serde_json::Value)], cx: &mut Context<AppView>) {
+    let saved = this.store.app_settings();
+    stage(&mut this.manager.draft, &saved, patch);
+    cx.notify();
+}
+
+/// Put `patch` in the draft, dropping the keys it sets back to their saved value.
+fn stage(draft: &mut prefs::Settings, saved: &prefs::Settings, patch: &[(&str, serde_json::Value)]) {
+    for (k, v) in patch {
+        let same = match saved.get(*k) {
+            Some(s) => s == v,
+            None => v.is_null(),
+        };
+        if same {
+            draft.remove(*k);
+        } else {
+            draft.insert((*k).to_owned(), v.clone());
+        }
+    }
+}
+
+/// The saved settings with the draft over them: what Settings shows.
+fn overlay(mut all: prefs::Settings, draft: &prefs::Settings) -> prefs::Settings {
+    for (k, v) in draft {
+        if v.is_null() {
+            all.remove(k);
+        } else {
+            all.insert(k.clone(), v.clone());
+        }
+    }
+    all
+}
+
 /// Save some keys of the shared app settings, then act on them at once (as
 /// the Electron app's app-settings:save does).
-fn set_values(this: &mut AppView, patch: &[(&str, serde_json::Value)], cx: &mut Context<AppView>) {
+fn apply_settings(this: &mut AppView, patch: &[(&str, serde_json::Value)], cx: &mut Context<AppView>) {
     if let Err(e) = this.store.patch_app_settings(patch) {
         log::error!("saving settings: {e:#}");
     }
@@ -173,6 +210,13 @@ fn set_values(this: &mut AppView, patch: &[(&str, serde_json::Value)], cx: &mut 
     }
     if changed("focusModeHotkey") {
         prefs::apply_focus_hotkey(&this.store.app_settings(), cx);
+    }
+    let turned_on = |key: &str| patch.iter().any(|(k, v)| *k == key && v.as_bool() == Some(true));
+    if turned_on(crate::ptyd::SETTING) {
+        crate::ptyd::install_in_background();
+    }
+    if turned_on(crate::ptyd::MENU_SETTING) {
+        std::thread::spawn(crate::ptyd::ensure_menu);
     }
     cx.notify();
 }
@@ -227,8 +271,10 @@ fn ghost_button(id: &'static str, label: &'static str) -> Stateful<Div> {
 impl AppView {
     /// The General tab: the settings this app acts on, stored with the Electron app's.
     fn render_general(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let all = self.store.app_settings();
+        let all = self.settings_view();
         let on = |k: &str| all.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+        // What is applied now, for the parts that act at once (history's install).
+        let saved_integrations = self.store.app_settings().get("agentIntegrations").and_then(serde_json::Value::as_bool).unwrap_or(false);
         let mute = on("muteAll");
         let system = all.get("systemNotifications").and_then(serde_json::Value::as_bool) != Some(false);
         // The user may turn ours off (or back on) in System Settings at any time.
@@ -418,14 +464,21 @@ impl AppView {
             .overflow_y_scroll()
             .bg(bg_primary())
             .p(px(20.))
-            .child(self.render_appearance(window, cx))
-            .child(notifications)
-            .child(terminal_card)
-            .child(self.render_ptyd(cx))
-            .child(shortcuts)
-            .child(agents)
-            // Acts immediately (consent → download): historyEnabled is saved once the install succeeded.
-            .child(self.render_history(integrations, cx))
+            .child(
+                // A readable column in a window-wide Settings.
+                div()
+                    .w_full()
+                    .max_w(px(MAX_COLUMN))
+                    .mx_auto()
+                    .child(self.render_appearance(window, cx))
+                    .child(notifications)
+                    .child(terminal_card)
+                    .child(self.render_ptyd(cx))
+                    .child(shortcuts)
+                    .child(agents)
+                    // Acts immediately (consent → download): historyEnabled is saved once the install succeeded.
+                    .child(self.render_history(saved_integrations, cx)),
+            )
             .into_any_element()
     }
 
@@ -500,7 +553,7 @@ impl AppView {
         self.manager._volume_sub = Some(cx.subscribe(&slider, |this, _, ev: &SliderEvent, cx| {
             let SliderEvent::Change(v) = ev else { return };
             let v = ((v.start() * 100.).round() / 100.) as f64;
-            if (v - prefs::default_volume(&this.store.app_settings()) as f64).abs() > 0.001 {
+            if (v - prefs::default_volume(&this.settings_view()) as f64).abs() > 0.001 {
                 set_values(this, &[("defaultVolume", v.into())], cx);
             }
         }));
@@ -596,7 +649,40 @@ fn header_button(id: &'static str, label: &'static str, primary: bool) -> Statef
         .child(label)
 }
 
+/// The widest General gets: its cards stay a readable column in a wide window.
+const MAX_COLUMN: f32 = 980.;
+
 impl AppView {
+    /// The app settings as Settings shows them: saved, with the unsaved draft over them.
+    pub(crate) fn settings_view(&self) -> prefs::Settings {
+        overlay(self.store.app_settings(), &self.manager.draft)
+    }
+
+    /// Apply the draft: save it and act on it, as each switch used to at once.
+    fn save_settings_draft(&mut self, cx: &mut Context<Self>) {
+        let draft = std::mem::take(&mut self.manager.draft);
+        if draft.is_empty() {
+            return;
+        }
+        let patch: Vec<(&str, serde_json::Value)> = draft.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        apply_settings(self, &patch, cx);
+    }
+
+    /// Drop the draft and put the controls with state of their own back to what is saved.
+    fn discard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.manager.draft.clear();
+        self.manager.appearance.bad_color = false;
+        let all = self.store.app_settings();
+        self.sync_settings_controls(&all, window, cx);
+        self.sync_appearance_controls(&all, window, cx);
+        // Even while focused, so a later blur doesn't stage the dropped colour again.
+        if let Some(input) = &self.manager.appearance.color {
+            let c = crate::background::from_settings(&all);
+            input.update(cx, |i, cx| i.set_value(c, window, cx));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.settings_tab = Some(tab);
         self.ensure_settings_controls(cx);
@@ -765,96 +851,93 @@ impl AppView {
             SettingsTab::Ssh => self.render_manager(window, cx),
         };
 
-        let modal = div()
-            .id("settings")
-            .w(px(1152.))
-            .max_w(relative(1.))
-            .h(relative(0.82))
-            .max_h(px(1056.))
+        let dirty = self.manager.draft.len();
+        // The traffic lights sit over the window's top-left corner (windows.rs).
+        let lights = if window.is_fullscreen() { 20. } else { 84. };
+        let header = div()
             .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(bg_surface())
-            .border_1()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .pl(px(lights))
+            .pr(px(20.))
+            .py(px(12.))
+            .border_b_1()
             .border_color(border())
-            .rounded(px(16.))
-            .shadow(vec![BoxShadow {
-                color: c(hexa(0, 0.55)),
-                offset: point(px(0.), px(24.)),
-                blur_radius: px(70.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .size(px(30.))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
-                    .px(px(20.))
-                    .py(px(16.))
-                    .border_b_1()
-                    .border_color(border())
-                    .child(
-                        div()
-                            .size(px(34.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .bg(hexa(0x228df2, 0.16))
-                            .child(svg().path(crate::assets::icon("gear")).size(px(17.)).text_color(ACCENT)),
-                    )
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Settings"))
-                    .child(
-                        div()
-                            .ml(px(10.))
-                            .flex()
-                            .gap(px(4.))
-                            .child(tab_button(SettingsTab::General, "tab-general", "General", cx))
-                            .child(tab_button(SettingsTab::Skills, "tab-skills", "Skills", cx))
-                            .child(tab_button(SettingsTab::Ssh, "tab-ssh", "SSH Connections", cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("settings-close")
-                            .size(px(26.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .text_size(px(16.))
-                            .text_color(TEXT_MUTED)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY))
-                            .child("✕")
-                            .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
-                    ),
+                    .justify_center()
+                    .rounded(px(9.))
+                    .bg(hexa(0x228df2, 0.16))
+                    .child(svg().path(crate::assets::icon("gear")).size(px(15.)).text_color(ACCENT)),
             )
-            .child(div().flex_1().min_h_0().flex().flex_col().bg(if tab == SettingsTab::Ssh { bg_surface() } else { bg_primary() }).child(body));
+            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Settings"))
+            .child(
+                div()
+                    .ml(px(10.))
+                    .flex()
+                    .gap(px(4.))
+                    .child(tab_button(SettingsTab::General, "tab-general", "General", cx))
+                    .child(tab_button(SettingsTab::Skills, "tab-skills", "Skills", cx))
+                    .child(tab_button(SettingsTab::Ssh, "tab-ssh", "SSH Connections", cx)),
+            )
+            // The empty middle drags the window, as the title strip it covers does.
+            .child(div().flex_1().self_stretch().on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.titlebar_double_click();
+                } else {
+                    window.start_window_move();
+                }
+            }))
+            .when(dirty > 0, |d| {
+                d.child(div().text_size(px(12.)).text_color(TEXT_MUTED).child(if dirty == 1 { "1 unsaved change".to_owned() } else { format!("{dirty} unsaved changes") }))
+                    .child(header_button("settings-discard", "Discard", false).on_click(cx.listener(|this, _, window, cx| this.discard_settings(window, cx))))
+            })
+            .child(
+                header_button("settings-save", "Save", true)
+                    .when(dirty == 0, |d| d.opacity(0.4).cursor_default())
+                    .on_click(cx.listener(|this, _, _, cx| this.save_settings_draft(cx))),
+            )
+            .child(
+                div()
+                    .id("settings-close")
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .text_size(px(16.))
+                    .text_color(TEXT_MUTED)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY))
+                    .tooltip(|window, cx| Tooltip::new("Close (unsaved changes are dropped)").build(window, cx))
+                    .child("✕")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
+            );
 
+        // The whole window: Settings covers the app until it is closed.
         Some(
             div()
-                .id("settings-overlay")
+                .id("settings")
                 .absolute()
                 .inset_0()
                 .flex()
-                .items_center()
-                .justify_center()
-                .px(px(20.))
-                .py(px(40.))
-                .bg(hexa(0, 0.55))
+                .flex_col()
+                .overflow_hidden()
+                .bg(bg_surface())
                 .occlude()
-                .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                     if ev.keystroke.key == "escape" && this.editor.is_none() && !this.manager.recording {
                         this.close_settings(cx);
                         cx.stop_propagation();
                     }
                 }))
-                .child(modal)
+                .child(header)
+                .child(div().flex_1().min_h_0().flex().flex_col().bg(if tab == SettingsTab::Ssh { bg_surface() } else { bg_primary() }).child(body))
                 .into_any_element(),
         )
     }
@@ -1122,4 +1205,47 @@ fn group_field(input: &Entity<InputState>) -> Div {
         .border_color(ACCENT)
         .text_size(px(12.))
         .child(Input::new(input).appearance(false).xsmall())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{overlay, stage};
+    use crate::app_settings::Settings;
+
+    fn map(v: Value) -> Settings {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_draft_shows_over_the_saved_settings_and_null_removes() {
+        let saved = map(json!({ "muteAll": false, "focusModeHotkey": "cmd-shift-f", "other": 1 }));
+        let draft = map(json!({ "muteAll": true, "focusModeHotkey": null }));
+        assert_eq!(overlay(saved, &draft), map(json!({ "muteAll": true, "other": 1 })));
+    }
+
+    #[test]
+    fn staging_a_key_back_to_its_saved_value_drops_it() {
+        let saved = map(json!({ "muteAll": false }));
+        let mut draft = Settings::new();
+        stage(&mut draft, &saved, &[("muteAll", true.into()), ("focusModeHotkey", Value::Null)]);
+        // Null for a key that isn't saved changes nothing.
+        assert_eq!(draft, map(json!({ "muteAll": true })));
+        stage(&mut draft, &saved, &[("muteAll", false.into())]);
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn edits_made_from_the_shown_settings_add_up() {
+        // Two skill switches: the second is built from what the first staged.
+        let saved = map(json!({ "skillsOff": [] }));
+        let mut draft = Settings::new();
+        stage(&mut draft, &saved, &[("skillsOff", json!(["a"]))]);
+        let shown = overlay(saved.clone(), &draft);
+        let mut off = shown["skillsOff"].as_array().unwrap().clone();
+        off.push("b".into());
+        stage(&mut draft, &saved, &[("skillsOff", Value::Array(off))]);
+        assert_eq!(overlay(saved, &draft)["skillsOff"], json!(["a", "b"]));
+    }
 }
