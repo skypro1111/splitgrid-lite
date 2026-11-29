@@ -15,6 +15,7 @@ mod history;
 mod ide;
 mod layout_anim;
 mod model;
+mod open_link;
 mod overlay;
 mod procs;
 mod prompts;

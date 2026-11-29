@@ -144,6 +144,8 @@ const PANE_DRAG_THRESHOLD: f32 = 4.;
 pub enum Renaming {
     Workspace(String),
     Environment(String),
+    /// A terminal pane's header name (its container id): Electron's EditableTerminalName.
+    Pane(String),
 }
 
 /// The sidebar popovers (WorkspaceNotesTodo / EnvTodoButton in the Electron app).
@@ -204,6 +206,8 @@ pub struct AppView {
     pub(crate) focus_from: Option<Bounds<Pixels>>,
     /// Each pane's on-screen bounds and the grid area's, from the last frame.
     pub(crate) pane_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// Each sidebar workspace row's bounds, by workspace id, for dropping a pane on it.
+    pub(crate) ws_row_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) grid_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The sidebar's width tween while it collapses or expands: (from, start).
     pub(crate) sidebar_anim: Option<(f32, std::time::Instant)>,
@@ -231,6 +235,8 @@ pub struct AppView {
     pub(crate) todo_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) renaming: Option<Renaming>,
+    /// Agent sessions seen to be one-shot runs (`claude -p`), never offered for resume.
+    pub(crate) one_shot_sessions: std::collections::HashSet<String>,
     /// The notes text last pushed into the textarea, to tell its own edits from ours.
     notes_shown: String,
     _subscriptions: Vec<Subscription>,
@@ -393,6 +399,7 @@ impl AppView {
             focus_anim: None,
             focus_from: None,
             pane_bounds: Default::default(),
+            ws_row_bounds: Default::default(),
             grid_bounds: Default::default(),
             sidebar_anim: None,
             layout_anim: Default::default(),
@@ -409,6 +416,7 @@ impl AppView {
             todo_input,
             rename_input,
             renaming: None,
+            one_shot_sessions: Default::default(),
             notes_shown: String::new(),
             _subscriptions: subscriptions,
             _poll: poll,
@@ -811,11 +819,17 @@ impl AppView {
             return;
         };
         self.focus_pending = true;
-        if text.is_empty() {
-            cx.notify();
-            return;
-        }
         match what {
+            // A pane's name may be cleared: it goes back to the automatic one (the
+            // foreground program, or the SSH label), as in the Electron app.
+            Renaming::Pane(id) => {
+                if let Some(content) = self.state.workspaces.iter_mut().find_map(|w| w.container_mut(&id)).map(|c| &mut c.content) {
+                    content.custom_name = (!text.is_empty()).then_some(text);
+                }
+                self.changed(cx);
+            }
+            // The others keep their name when the field is cleared.
+            _ if text.is_empty() => cx.notify(),
             Renaming::Workspace(id) => {
                 if let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == id) {
                     ws.name = text;
@@ -1266,6 +1280,7 @@ impl AppView {
             TerminalEvent::TitleChanged => cx.notify(),
             TerminalEvent::Remote(status) => this.on_remote_status(&pane_id, status.clone(), cx),
             TerminalEvent::Command(command) => this.record_recent_command(command, cx),
+            TerminalEvent::OpenLink(target) => this.open_link(target.clone(), cx),
         });
         self.panes.insert(id, Pane { view, process: None, _subscription: subscription });
     }
@@ -1730,7 +1745,16 @@ impl AppView {
         match self.drag.take() {
             Some(Drag::Split { .. }) => self.changed(cx),
             Some(Drag::Pane { id, pos, active: true, .. }) => {
-                if let Some(target) = self.pane_drop_target(&id, pos)
+                // Dropped on another workspace in the sidebar: it moves there, running.
+                if let Some(ws) = self.workspace_drop_target(&id, pos) {
+                    if self.state.move_pane(&id, &ws) {
+                        if self.focus_mode.as_deref() == Some(id.as_str()) {
+                            self.focus_mode = None;
+                        }
+                        self.focus_pending = true;
+                        self.changed(cx);
+                    }
+                } else if let Some(target) = self.pane_drop_target(&id, pos)
                     && let Some(tree) = self.state.active_mut().and_then(|w| w.layout_tree.as_mut())
                     && tree.swap_leaves(&id, &target)
                 {
@@ -1772,6 +1796,7 @@ impl Render for AppView {
             self.focus_active_pane(window, cx);
         }
         self.split_bounds.borrow_mut().clear();
+        self.ws_row_bounds.borrow_mut().clear();
         self.settle_focus_anim(window);
         self.settle_layout_anim(window, cx);
         // Web views are native views over the window: which may show this frame.

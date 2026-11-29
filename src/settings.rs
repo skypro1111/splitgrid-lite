@@ -286,6 +286,7 @@ impl AppView {
         let sound = prefs::default_sound(&all);
         let volume = prefs::default_volume(&all);
         let mouse_scroll = on("terminalMouseScroll");
+        let hyperlinks = on(crate::terminal::HYPERLINKS_SETTING);
         let hotkey = Hotkey::focus_mode(&all);
         let recording = self.manager.recording;
 
@@ -346,15 +347,25 @@ impl AppView {
                 ),
         );
 
-        let terminal_card = card("Terminal", None).child(div().mt(px(14.)).child(toggle(
-            "mouse-scroll",
-            "Mouse wheel scroll in tmux / screen",
-            Some("Enables mouse mode in your local ~/.tmux.conf and ~/.screenrc so the wheel scrolls their scrollback. Trade-off: text selection then goes through tmux/screen — hold Shift to select natively. Only affects this machine (not remote tmux over SSH); reopen tmux or run “tmux source-file ~/.tmux.conf” to apply to running sessions."),
-            mouse_scroll,
-            false,
-            |t, v, cx| set(t, &[("terminalMouseScroll", v)], cx),
-            cx,
-        )));
+        let terminal_card = card("Terminal", None)
+            .child(div().mt(px(14.)).child(toggle(
+                "mouse-scroll",
+                "Mouse wheel scroll in tmux / screen",
+                Some("Enables mouse mode in your local ~/.tmux.conf and ~/.screenrc so the wheel scrolls their scrollback. Trade-off: text selection then goes through tmux/screen — hold Shift to select natively. Only affects this machine (not remote tmux over SSH); reopen tmux or run “tmux source-file ~/.tmux.conf” to apply to running sessions."),
+                mouse_scroll,
+                false,
+                |t, v, cx| set(t, &[("terminalMouseScroll", v)], cx),
+                cx,
+            )))
+            .child(div().mt(px(14.)).child(toggle(
+                "hyperlinks",
+                "Ask programs for clickable links",
+                Some("Sets FORCE_HYPERLINK=1 in new terminals, so Claude Code and other CLIs print file paths and URLs as links that ⌘-click opens (plain paths and URLs open without it). Trade-off: CLIs that honour it add link codes even when their output goes to a file or a pipe, so “tool > out.txt” can save escape codes into the file. Applies to terminals opened after saving."),
+                hyperlinks,
+                false,
+                |t, v, cx| set(t, &[(crate::terminal::HYPERLINKS_SETTING, v)], cx),
+                cx,
+            )));
 
         let shortcuts = card("Shortcuts", None)
             .child(

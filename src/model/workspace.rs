@@ -376,6 +376,14 @@ impl Workspace {
         id
     }
 
+    /// Drop a container that isn't in the layout (a collapsed pane), and its zoom.
+    fn forget(&mut self, container_id: &str) {
+        self.containers.retain(|c| c.id != container_id);
+        if let Some(map) = self.extra.get_mut("containerZooms").and_then(Value::as_object_mut) {
+            map.remove(container_id);
+        }
+    }
+
     /// Close a pane; the focus moves to the first remaining one.
     pub fn close(&mut self, container_id: &str) {
         // Panes collapsed into it move to the neighbour that takes its space.
@@ -425,6 +433,74 @@ impl WorkspaceState {
         if self.active().is_none() {
             self.active_workspace_id = self.workspaces.first().map(|w| w.id.clone());
         }
+    }
+
+    /// Move workspace `id` to the place of workspace `onto` (dropped on it in the
+    /// sidebar): dragged down it lands after `onto`, dragged up before it.
+    pub fn move_workspace(&mut self, id: &str, onto: &str) -> bool {
+        let from = self.workspaces.iter().position(|w| w.id == id);
+        let to = self.workspaces.iter().position(|w| w.id == onto);
+        let (Some(from), Some(to)) = (from, to) else { return false };
+        if from == to {
+            return false;
+        }
+        let ws = self.workspaces.remove(from);
+        self.workspaces.insert(to, ws);
+        true
+    }
+
+    /// Move pane `id` (a leaf of its workspace's layout) into workspace `to`,
+    /// beside that workspace's focused pane; it keeps its container (and so its
+    /// running terminal) and its zoom, and becomes the focused pane there. The
+    /// panes collapsed into it (an agent's background terminals) go with it.
+    pub fn move_pane(&mut self, id: &str, to: &str) -> bool {
+        let Some(from) = self.workspaces.iter().position(|w| w.leaves().iter().any(|l| l == id)) else { return false };
+        let Some(dest) = self.workspaces.iter().position(|w| w.id == to) else { return false };
+        if from == dest {
+            return false;
+        }
+        let source = &mut self.workspaces[from];
+        let Some(container) = source.container(id).cloned() else { return false };
+        let zoom = source.zoom(id);
+        // Taken out first, so that closing the pane doesn't hand them to a neighbour.
+        let children: Vec<(Container, Option<f32>)> = source
+            .collapsed_in(id)
+            .into_iter()
+            .filter_map(|c| {
+                let zoom = source.zoom(&c);
+                let child = source.container(&c).cloned()?;
+                source.forget(&c);
+                Some((child, zoom))
+            })
+            .collect();
+        source.close(id);
+
+        let target = &mut self.workspaces[dest];
+        let beside = target.focused_container_id.clone().filter(|f| target.leaves().contains(f));
+        let placed = match (&mut target.layout_tree, beside) {
+            (Some(tree), Some(f)) => tree.split_leaf(&f, id, Direction::Horizontal),
+            _ => false,
+        };
+        if !placed {
+            target.layout_tree = Some(match target.layout_tree.take() {
+                Some(tree) => LayoutNode::split(Direction::Horizontal, 0.5, tree, LayoutNode::leaf(id)),
+                None => LayoutNode::leaf(id),
+            });
+        }
+        target.containers.push(container);
+        if let Some(z) = zoom {
+            target.set_zoom(id, z);
+        }
+        for (child, zoom) in children {
+            let cid = child.id.clone();
+            target.containers.push(child);
+            if let Some(z) = zoom {
+                target.set_zoom(&cid, z);
+            }
+        }
+        target.focused_container_id = Some(id.to_owned());
+        target.updated_at = now_ms();
+        true
     }
 }
 
@@ -528,6 +604,75 @@ mod tests {
         assert_eq!(t.status(), TodoStatus::InProgress);
         t.set_status(t.status().next().next());
         assert_eq!(t.status(), TodoStatus::Todo);
+    }
+
+    fn two_workspaces() -> WorkspaceState {
+        // A: two panes (the second zoomed), B: one, C: none.
+        let mut a = Workspace::new("A", None);
+        let second = a.split(None, Direction::Horizontal);
+        a.set_zoom(&second, 16.);
+        let b = Workspace::new("B", None);
+        let mut c = Workspace::new("C", None);
+        c.layout_tree = None;
+        c.containers.clear();
+        c.focused_container_id = None;
+        WorkspaceState { active_workspace_id: Some(a.id.clone()), workspaces: vec![a, b, c], ..Default::default() }
+    }
+
+    #[test]
+    fn a_workspace_moves_to_the_place_it_is_dropped_on() {
+        let mut s = two_workspaces();
+        let ids = |s: &WorkspaceState| s.workspaces.iter().map(|w| w.name.clone()).collect::<Vec<_>>();
+        let (a, c) = (s.workspaces[0].id.clone(), s.workspaces[2].id.clone());
+        assert!(s.move_workspace(&a, &c));
+        assert_eq!(ids(&s), ["B", "C", "A"]);
+        assert!(s.move_workspace(&a, &s.workspaces[0].id.clone()));
+        assert_eq!(ids(&s), ["A", "B", "C"]);
+        assert!(!s.move_workspace(&a, &a));
+        assert!(!s.move_workspace("nope", &c));
+    }
+
+    #[test]
+    fn a_pane_moves_to_another_workspace_with_its_container_and_zoom() {
+        let mut s = two_workspaces();
+        let moved = s.workspaces[0].leaves()[1].clone();
+        let (b, c) = (s.workspaces[1].id.clone(), s.workspaces[2].id.clone());
+        assert!(s.move_pane(&moved, &b));
+        assert_eq!(s.workspaces[0].leaves().len(), 1);
+        assert!(s.workspaces[0].container(&moved).is_none());
+        let dest = &s.workspaces[1];
+        assert_eq!(dest.leaves().len(), 2);
+        assert!(dest.leaves().contains(&moved) && dest.container(&moved).is_some());
+        assert_eq!(dest.focused_container_id.as_deref(), Some(moved.as_str()));
+        assert_eq!(dest.zoom(&moved), Some(16.));
+        // Into an empty workspace it is the whole layout; not into its own.
+        assert!(s.move_pane(&moved, &c));
+        assert_eq!(s.workspaces[2].leaves(), std::slice::from_ref(&moved));
+        assert!(!s.move_pane(&moved, &c));
+    }
+
+    #[test]
+    fn a_moved_pane_takes_the_panes_collapsed_into_it() {
+        let mut s = two_workspaces();
+        let a = &mut s.workspaces[0];
+        let (first, moved) = (a.leaves()[0].clone(), a.leaves()[1].clone());
+        let bg_id = "bg".to_owned();
+        let bg = Container { id: bg_id.clone(), content: ContainerContent::local_terminal(None) };
+        assert!(a.add_collapsed(bg, &moved, None));
+        a.set_zoom(&bg_id, 11.);
+        let other_id = "other".to_owned();
+        let other = Container { id: other_id.clone(), content: ContainerContent::local_terminal(None) };
+        assert!(a.add_collapsed(other, &first, None));
+
+        let b = s.workspaces[1].id.clone();
+        assert!(s.move_pane(&moved, &b));
+        let (src, dest) = (&s.workspaces[0], &s.workspaces[1]);
+        assert!(src.container(&bg_id).is_none(), "not left behind in the old workspace");
+        assert_eq!(dest.collapsed_in(&moved), std::slice::from_ref(&bg_id));
+        assert_eq!(dest.zoom(&bg_id), Some(11.));
+        assert!(dest.live_ids().contains(&bg_id));
+        // What was collapsed into another pane stays where it was.
+        assert_eq!(src.collapsed_in(&first), [other_id]);
     }
 
     #[test]
