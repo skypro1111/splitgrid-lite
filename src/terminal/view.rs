@@ -51,8 +51,8 @@ pub enum TerminalEvent {
     Remote(RemoteStatus),
     /// A command was typed at the prompt and submitted (crate::commands::capture).
     Command(String),
-    /// A link was ⌘-clicked: an image opens in the app's viewer, anything else
-    /// in its default app (super::links).
+    /// A link was ⌘-clicked (super::links): crate::open_link previews or
+    /// reveals it.
     OpenLink(super::links::Target),
 }
 

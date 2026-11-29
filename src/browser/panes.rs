@@ -173,7 +173,6 @@ impl AppView {
             || self.settings_tab.is_some()
             || self.editor.is_some()
             || self.sync_settings.is_some()
-            || self.image_preview.is_some()
     }
 
     /// While a pane is dragged, the web views that would hide its ghost or the

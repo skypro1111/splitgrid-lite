@@ -150,19 +150,34 @@ pub fn scrub_inherited_env() {
 }
 
 impl crate::app::AppView {
-    /// The env for a shell in pane `id` (nothing when the bridge is off).
+    /// The env for a shell in pane `id`: the bridge's (nothing when it is off),
+    /// plus FORCE_HYPERLINK when the user turned links on.
     pub(crate) fn agent_env(&self, id: &str) -> HashMap<String, String> {
-        self.agent.as_ref().map(|a| a.env_for(id)).unwrap_or_default()
+        let mut env = self.agent.as_ref().map(|a| a.env_for(id)).unwrap_or_default();
+        crate::terminal::add_hyperlink_env(&mut env, &self.store.app_settings());
+        env
     }
 
     /// Keep the agent session a hook reports in its terminal's container
     /// (resume::Resume), saving the workspace only when it changed.
     fn remember_agent_session(&mut self, terminal: &str, payload: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) {
         let Some(found) = resume::Resume::from_hook(payload, self.attention.session(terminal)) else { return };
-        let Some(content) = self.state.workspaces.iter_mut().find_map(|w| w.container_mut(terminal)).map(|c| &mut c.content) else { return };
-        if resume::Resume::load(&content.extra).as_ref() == Some(&found) {
+        if self.one_shot_sessions.contains(&found.session_id) {
             return;
         }
+        let saved = self.state.workspaces.iter().find_map(|w| w.container(terminal)).and_then(|c| resume::Resume::load(&c.content.extra));
+        if saved.as_ref() == Some(&found) {
+            return;
+        }
+        // A new session: kept only when it is interactive. A `claude -p` typed at
+        // the prompt would otherwise replace the session worth resuming.
+        let shell = self.panes.get(terminal).and_then(|p| p.view.read(cx).shell_pid());
+        let tree = shell.map(crate::terminal::procinfo::tree).unwrap_or_default();
+        if resume::only_one_shot(tree.iter().map(|e| e.command.as_str())) {
+            self.one_shot_sessions.insert(found.session_id);
+            return;
+        }
+        let Some(content) = self.state.workspaces.iter_mut().find_map(|w| w.container_mut(terminal)).map(|c| &mut c.content) else { return };
         content.extra.insert(resume::KEY.into(), found.to_value());
         self.changed(cx);
     }

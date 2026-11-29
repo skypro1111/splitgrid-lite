@@ -1,9 +1,10 @@
 //! Links in the terminal that ⌘-click opens: OSC 8 hyperlinks (Claude Code
-//! and other CLIs print file paths and URLs as these, see `add_shell_env`'s
-//! FORCE_HYPERLINK), else URLs and absolute paths in the text itself, read
-//! across soft-wrapped rows (Electron's OSC8LinkProvider + UrlRegexProvider).
+//! and other CLIs print file paths and URLs as these when the opt-in
+//! FORCE_HYPERLINK is on, see `add_hyperlink_env`), else URLs and absolute
+//! paths in the text itself, read across soft-wrapped rows (Electron's
+//! OSC8LinkProvider + UrlRegexProvider).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use alacritty_terminal::Term;
@@ -25,12 +26,6 @@ pub struct Link {
 pub enum Target {
     Url(String),
     File(PathBuf),
-}
-
-/// A file the in-app image viewer (crate::image_view) shows.
-pub fn is_image(path: &Path) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff"))
 }
 
 /// The link at `point` (a grid point: scrollback lines are negative), if any.
@@ -83,11 +78,11 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
     let wraps = |line: Line| grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
     let mut first = point.line;
     while first > top && wraps(first - 1) {
-        first = first - 1;
+        first -= 1;
     }
     let mut last = point.line;
     while last < bottom && wraps(last) {
-        last = last + 1;
+        last += 1;
     }
 
     // The text, and the cell each of its chars came from (by byte offset).
@@ -106,7 +101,7 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
         if line == last {
             break;
         }
-        line = line + 1;
+        line += 1;
     }
     let at = cells.iter().rposition(|(_, p)| *p <= point).map(|i| cells[i].0)?;
 
@@ -186,7 +181,6 @@ mod tests {
         let link = link_at(&t, at(0, 6)).expect("link");
         assert_eq!(link.target, Target::File("/tmp/a b/shot.png".into()));
         assert_eq!((link.start, link.end), (at(0, 4), at(0, 14)));
-        assert!(is_image(Path::new("/tmp/a b/shot.png")));
         assert_eq!(link_at(&t, at(0, 1)), None);
     }
 

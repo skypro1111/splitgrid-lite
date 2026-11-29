@@ -56,6 +56,32 @@ impl Resume {
     }
 }
 
+/// The agent a command line runs, and whether it is a one-shot run that
+/// leaves nothing to come back to (`claude -p`, `codex exec`).
+fn agent_run(command: &str) -> Option<(&'static str, bool)> {
+    let mut words = command.split_whitespace();
+    let base = |w: &str| w.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut program = base(words.next()?);
+    // An npm install runs the script under node: `node …/claude-code/cli.js`.
+    if program == "node" || program == "bun" {
+        let script = words.next()?;
+        program = if script.contains("claude-code") { "claude".into() } else { base(script).trim_end_matches(".js").to_owned() };
+    }
+    let args: Vec<&str> = words.collect();
+    match program.as_str() {
+        "claude" => Some(("claude", args.iter().any(|a| *a == "-p" || *a == "--print"))),
+        "codex" => Some(("codex", args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| *a == "exec" || *a == "e"))),
+        _ => None,
+    }
+}
+
+/// Whether the agents in a terminal's process tree (its `ps` command lines)
+/// are all one-shot runs. False when there is none, as when it already exited.
+pub fn only_one_shot<'a>(commands: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut runs = commands.into_iter().filter_map(agent_run).peekable();
+    runs.peek().is_some() && runs.all(|(_, one_shot)| one_shot)
+}
+
 /// Session ids are UUIDs: anything else is not typed into a shell.
 fn is_session_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -95,6 +121,21 @@ mod tests {
         assert_eq!(codex.command(None), "cd /srv/app && codex resume abc");
         let p = json!({ "session_id": "abc", "transcript_path": "/Users/me/.codex/sessions/a.jsonl" });
         assert_eq!(Resume::from_hook(&p, None).unwrap().agent, "codex");
+    }
+
+    #[test]
+    fn one_shot_runs_are_told_from_interactive_sessions() {
+        assert!(only_one_shot(["-zsh", "claude -p summarise this"]));
+        assert!(only_one_shot(["/bin/zsh -l", "/Users/me/.local/bin/claude --print --output-format json hi"]));
+        assert!(only_one_shot(["zsh", "codex exec fix the test"]));
+        // An interactive agent, also while it runs a nested `claude -p`.
+        assert!(!only_one_shot(["zsh", "claude"]));
+        assert!(!only_one_shot(["zsh", "claude --resume abc", "claude -p nested"]));
+        assert!(!only_one_shot(["zsh", "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"]));
+        assert!(!only_one_shot(["zsh", "codex --model o3"]));
+        // No agent in the tree (it exited): nothing to judge by.
+        assert!(!only_one_shot(["zsh", "vim notes.md"]));
+        assert!(!only_one_shot([]));
     }
 
     #[test]

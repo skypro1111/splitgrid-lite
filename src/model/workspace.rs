@@ -376,6 +376,14 @@ impl Workspace {
         id
     }
 
+    /// Drop a container that isn't in the layout (a collapsed pane), and its zoom.
+    fn forget(&mut self, container_id: &str) {
+        self.containers.retain(|c| c.id != container_id);
+        if let Some(map) = self.extra.get_mut("containerZooms").and_then(Value::as_object_mut) {
+            map.remove(container_id);
+        }
+    }
+
     /// Close a pane; the focus moves to the first remaining one.
     pub fn close(&mut self, container_id: &str) {
         // Panes collapsed into it move to the neighbour that takes its space.
@@ -443,7 +451,8 @@ impl WorkspaceState {
 
     /// Move pane `id` (a leaf of its workspace's layout) into workspace `to`,
     /// beside that workspace's focused pane; it keeps its container (and so its
-    /// running terminal) and its zoom, and becomes the focused pane there.
+    /// running terminal) and its zoom, and becomes the focused pane there. The
+    /// panes collapsed into it (an agent's background terminals) go with it.
     pub fn move_pane(&mut self, id: &str, to: &str) -> bool {
         let Some(from) = self.workspaces.iter().position(|w| w.leaves().iter().any(|l| l == id)) else { return false };
         let Some(dest) = self.workspaces.iter().position(|w| w.id == to) else { return false };
@@ -453,6 +462,17 @@ impl WorkspaceState {
         let source = &mut self.workspaces[from];
         let Some(container) = source.container(id).cloned() else { return false };
         let zoom = source.zoom(id);
+        // Taken out first, so that closing the pane doesn't hand them to a neighbour.
+        let children: Vec<(Container, Option<f32>)> = source
+            .collapsed_in(id)
+            .into_iter()
+            .filter_map(|c| {
+                let zoom = source.zoom(&c);
+                let child = source.container(&c).cloned()?;
+                source.forget(&c);
+                Some((child, zoom))
+            })
+            .collect();
         source.close(id);
 
         let target = &mut self.workspaces[dest];
@@ -470,6 +490,13 @@ impl WorkspaceState {
         target.containers.push(container);
         if let Some(z) = zoom {
             target.set_zoom(id, z);
+        }
+        for (child, zoom) in children {
+            let cid = child.id.clone();
+            target.containers.push(child);
+            if let Some(z) = zoom {
+                target.set_zoom(&cid, z);
+            }
         }
         target.focused_container_id = Some(id.to_owned());
         target.updated_at = now_ms();
@@ -620,8 +647,32 @@ mod tests {
         assert_eq!(dest.zoom(&moved), Some(16.));
         // Into an empty workspace it is the whole layout; not into its own.
         assert!(s.move_pane(&moved, &c));
-        assert_eq!(s.workspaces[2].leaves(), [moved.clone()]);
+        assert_eq!(s.workspaces[2].leaves(), std::slice::from_ref(&moved));
         assert!(!s.move_pane(&moved, &c));
+    }
+
+    #[test]
+    fn a_moved_pane_takes_the_panes_collapsed_into_it() {
+        let mut s = two_workspaces();
+        let a = &mut s.workspaces[0];
+        let (first, moved) = (a.leaves()[0].clone(), a.leaves()[1].clone());
+        let bg_id = "bg".to_owned();
+        let bg = Container { id: bg_id.clone(), content: ContainerContent::local_terminal(None) };
+        assert!(a.add_collapsed(bg, &moved, None));
+        a.set_zoom(&bg_id, 11.);
+        let other_id = "other".to_owned();
+        let other = Container { id: other_id.clone(), content: ContainerContent::local_terminal(None) };
+        assert!(a.add_collapsed(other, &first, None));
+
+        let b = s.workspaces[1].id.clone();
+        assert!(s.move_pane(&moved, &b));
+        let (src, dest) = (&s.workspaces[0], &s.workspaces[1]);
+        assert!(src.container(&bg_id).is_none(), "not left behind in the old workspace");
+        assert_eq!(dest.collapsed_in(&moved), std::slice::from_ref(&bg_id));
+        assert_eq!(dest.zoom(&bg_id), Some(11.));
+        assert!(dest.live_ids().contains(&bg_id));
+        // What was collapsed into another pane stays where it was.
+        assert_eq!(src.collapsed_in(&first), [other_id]);
     }
 
     #[test]

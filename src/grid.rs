@@ -431,7 +431,7 @@ impl AppView {
         let renamable = content.kind == ContentType::Terminal;
         let renaming = renamable && matches!(&self.renaming, Some(Renaming::Pane(r)) if r == id);
         let pid = id.to_owned();
-        let (p_close, p_focus, p_right, p_down, p_tray) =(pid.clone(), pid.clone(), pid.clone(), pid.clone(), pid.clone());
+        let (p_close, p_focus, p_right, p_down, p_tray) = (pid.clone(), pid.clone(), pid.clone(), pid.clone(), pid.clone());
         // In an older layout's zone tray: the button to bring it out. (New background
         // panes collapse instead, with the yellow light; nothing goes into a tray now.)
         let tray_place = zone_places(ws.layout_tree.as_ref()).get(id).copied().filter(|p| *p != ZonePlace::Main);
