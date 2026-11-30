@@ -46,7 +46,7 @@ env_logger = "0.11"
 # The browser pane: WKWebView embedded as a child NSView of the gpui window.
 # objc2 crates pinned to the line wry is built against.
 wry = { version = "0.55", default-features = false, features = ["devtools"] }
-objc2 = "0.6"
+objc2 = { version = "0.6", features = ["exception"] }
 block2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"

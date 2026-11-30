@@ -1,8 +1,8 @@
 //! ⌘-clicked links from a terminal (crate::terminal::links). A URL opens in
-//! the browser. A file shows in Quick Look, the preview Finder gives on Space,
-//! which reads images, PDFs, text, video and more and runs nothing. Folders,
-//! app bundles and executables are shown in Finder instead, so a click never
-//! starts a program.
+//! the browser. A file shows in Quick Look over the window (crate::quick_look),
+//! the preview Finder gives on Space, which reads images, PDFs, text, video
+//! and more and runs nothing. Folders, app bundles and executables are shown
+//! in Finder instead, so a click never starts a program.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -32,8 +32,9 @@ fn file_action(path: &Path) -> FileAction {
     }
 }
 
-/// Quick Look's panel for `path`, from the system's `qlmanage` (its own
-/// process, closed with Esc or Space). Waited for on a thread, so it is reaped.
+/// The fallback when the in-app panel (crate::quick_look) is unavailable:
+/// Quick Look from the system's `qlmanage`, in its own process. Waited for on
+/// a thread, so it is reaped.
 fn quick_look(path: &Path) {
     let child = Command::new("/usr/bin/qlmanage").arg("-p").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     match child {
@@ -49,7 +50,15 @@ impl AppView {
         match target {
             Target::Url(url) => cx.open_url(&url),
             Target::File(path) => match file_action(&path) {
-                FileAction::QuickLook => quick_look(&path),
+                // After this event is handled: the panel calls back into AppKit
+                // as it opens, so nothing of ours should be mid-update.
+                FileAction::QuickLook => cx
+                    .spawn(async move |_, _| {
+                        if !crate::quick_look::show(&path) {
+                            quick_look(&path);
+                        }
+                    })
+                    .detach(),
                 FileAction::ShowInFinder => cx.reveal_path(&path),
                 FileAction::Missing => log::warn!("link to a missing file: {}", path.display()),
             },

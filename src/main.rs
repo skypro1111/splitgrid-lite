@@ -18,6 +18,7 @@ mod model;
 mod open_link;
 mod overlay;
 mod procs;
+mod quick_look;
 mod prompts;
 mod ptyd;
 mod secrets;
