@@ -1,8 +1,7 @@
-//! Links in the terminal that ⌘-click opens: OSC 8 hyperlinks (Claude Code
-//! and other CLIs print file paths and URLs as these when the opt-in
-//! FORCE_HYPERLINK is on, see `add_hyperlink_env`), else URLs and absolute
-//! paths in the text itself, read across soft-wrapped rows (Electron's
-//! OSC8LinkProvider + UrlRegexProvider).
+//! Links in the terminal that ⌘-click opens: OSC 8 hyperlinks (CLIs print file
+//! paths and URLs as these; Settings → Terminal can ask them to, see
+//! `add_hyperlink_env`), else URLs and absolute paths in the text itself,
+//! read across soft-wrapped rows (Electron's OSC8LinkProvider + UrlRegexProvider).
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -54,7 +53,8 @@ fn hyperlink_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
             c => Some(Point::new(p.line, Column(c + 1))),
         }
     };
-    let same = |p: Point| grid[p.line][p.column].hyperlink().as_ref() == Some(&link);
+    // By URI: a link a program prints in pieces (one per row) gets a new id each time.
+    let same = |p: Point| grid[p.line][p.column].hyperlink().is_some_and(|h| h.uri() == link.uri());
     let (mut start, mut end) = (point, point);
     while let Some(p) = prev(start).filter(|p| same(*p)) {
         start = p;
@@ -71,7 +71,14 @@ static TEXT_LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:^|[\s'"`(\[<{=])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+)"#).expect("link regex")
 });
 
-/// A URL or path in the logical line (soft-wrapped rows joined) under `point`.
+/// How many rows either side a path broken by the program itself is looked for.
+const HARD_WRAP_ROWS: i32 = 2;
+
+/// A URL or path under `point`: in the logical line (the rows the terminal
+/// soft-wrapped), or, for a path, across rows the program broke itself.
+/// Claude Code wraps its own output, so a long path arrives as two rows, the
+/// second indented: rows around the click are joined at such breaks without
+/// the blanks there, and the result counts only when that file exists.
 fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> {
     let grid = term.grid();
     let (top, bottom, cols) = (Line(-(grid.history_size() as i32)), Line(grid.screen_lines() as i32 - 1), grid.columns());
@@ -84,26 +91,78 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
     while last < bottom && wraps(last) {
         last += 1;
     }
+    let base = link_in_rows(term, first, last, point);
+    let exists = |l: &Link| matches!(&l.target, Target::File(p) if p.exists());
+    if base.as_ref().is_none_or(|l| matches!(l.target, Target::File(_)) && !exists(l)) {
+        let mut best: Option<Link> = None;
+        for up in 0..=HARD_WRAP_ROWS {
+            for down in 0..=HARD_WRAP_ROWS {
+                let (from, to) = (Line((first.0 - up).max(top.0)), Line((last.0 + down).min(bottom.0)));
+                if (from, to) == (first, last) {
+                    continue;
+                }
+                let longer = |l: &Link, b: &Link| path_len(l) > path_len(b);
+                if let Some(l) = link_in_rows(term, from, to, point).filter(exists)
+                    && best.as_ref().is_none_or(|b| longer(&l, b))
+                {
+                    best = Some(l);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    base
+}
 
-    // The text, and the cell each of its chars came from (by byte offset).
-    let mut text = String::new();
-    let mut cells: Vec<(usize, Point)> = Vec::new();
+fn path_len(l: &Link) -> usize {
+    match &l.target {
+        Target::File(p) => p.as_os_str().len(),
+        Target::Url(u) => u.len(),
+    }
+}
+
+/// The link under `point` in rows `first..=last`, joined as one text: straight
+/// on at a soft wrap, without the blanks around it at a hard break.
+fn link_in_rows<T: EventListener>(term: &Term<T>, first: Line, last: Line, point: Point) -> Option<Link> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let mut chars: Vec<(char, Point)> = Vec::new();
     let mut line = first;
     loop {
-        for col in 0..cols {
-            let cell = &grid[line][Column(col)];
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
+        let row: Vec<(char, Point)> = (0..cols)
+            .filter(|col| !grid[line][Column(*col)].flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
+            .map(|col| {
+                let c = grid[line][Column(col)].c;
+                (if c == '\0' { ' ' } else { c }, Point::new(line, Column(col)))
+            })
+            .collect();
+        let prev: Line = line - 1;
+        let hard_break_before = line > first && !grid[prev][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        if hard_break_before {
+            while chars.last().is_some_and(|(c, _)| *c == ' ') {
+                chars.pop();
             }
-            cells.push((text.len(), Point::new(line, Column(col))));
-            text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            chars.extend(row.into_iter().skip_while(|(c, _)| *c == ' '));
+        } else {
+            chars.extend(row);
         }
         if line == last {
             break;
         }
         line += 1;
     }
-    let at = cells.iter().rposition(|(_, p)| *p <= point).map(|i| cells[i].0)?;
+
+    // The text, and the cell each of its chars came from (by byte offset).
+    let mut text = String::with_capacity(chars.len());
+    let mut cells: Vec<(usize, Point)> = Vec::with_capacity(chars.len());
+    for (c, p) in chars {
+        cells.push((text.len(), p));
+        text.push(c);
+    }
+    // The click must be on a char that made it into the text (not a dropped blank).
+    let at = cells.iter().find(|(_, p)| *p == point).map(|(b, _)| *b)?;
 
     for caps in TEXT_LINK.captures_iter(&text) {
         let m = caps.get(1)?;
@@ -204,5 +263,26 @@ mod tests {
     fn a_line_number_suffix_is_not_part_of_the_path() {
         let t = term(40, "src/x at /repo/src/main.rs:12:3");
         assert_eq!(link_at(&t, at(0, 12)).unwrap().target, Target::File("/repo/src/main.rs".into()));
+    }
+
+    #[test]
+    fn a_path_the_program_broke_onto_an_indented_row_is_joined_when_it_exists() {
+        // As Claude Code prints it: its own newline, then an indent.
+        let dir = std::env::temp_dir().join(format!("sg-links-{}", std::process::id()));
+        let file = dir.join("b94b13dd-6d5c-4fb4-bb80-270e4c9b2443").join("run1.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let shown = file.to_string_lossy().into_owned();
+        let (head, tail) = shown.split_at(shown.find("-bb80").unwrap());
+        let t = term(120, &format!("  Log: {head}\r\n  {tail}.\r\n  Next: you"));
+        for click in [at(0, 9), at(1, 4)] {
+            let link = link_at(&t, click).expect("link on either row");
+            assert_eq!(link.target, Target::File(file.clone()), "clicked {click:?}");
+            assert_eq!((link.start, link.end), (at(0, 7), at(1, 2 + tail.len() - 1)));
+        }
+        // A path that doesn't exist is not glued to the next row's words.
+        let t = term(60, "  see /tmp/no-such-dir-sg\r\n  readme");
+        assert_eq!(link_at(&t, at(0, 8)).unwrap().target, Target::File("/tmp/no-such-dir-sg".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
