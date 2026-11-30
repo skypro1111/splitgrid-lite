@@ -79,23 +79,32 @@ fn hyperlink_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Link> 
 }
 
 /// URLs, absolute or ~ paths, and words that may be relative paths, at the
-/// start of the text or after a space, quote or bracket. A path stops at a `:`
+/// start of the text or after a space, quote, bracket or comma. A path stops at a `:`
 /// so `file.rs:12:3` opens file.rs.
 static TEXT_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s'"`(\[<{=])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+|[\w.][^\s<>"'`:|(){}\[\],]*)"#).expect("link regex")
+    Regex::new(r#"(?:^|[\s'"`(\[<{=,])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+|[\w.][^\s<>"'`:|(){}\[\],]*)"#).expect("link regex")
 });
 
 /// How many rows either side a path broken by the program itself is looked for.
 const HARD_WRAP_ROWS: i32 = 2;
+/// Longer soft-wrapped lines (minified output) aren't joined across hard breaks.
+const HARD_WRAP_MAX_LINE: i32 = 16;
 
 /// A URL or path under `point`: in the logical line (the rows the terminal
 /// soft-wrapped), or, for a path, across rows the program broke itself.
 /// Claude Code wraps its own output, so a long path arrives as two rows, the
 /// second indented: rows around the click are joined at such breaks without
 /// the blanks there, and the result counts only when that file exists.
-fn text_link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -> Option<Link> {
+fn text_link_at<T: EventListener>(term: &Term<T>, mut point: Point, bases: &Bases) -> Option<Link> {
     let grid = term.grid();
     let (top, bottom, cols) = (Line(-(grid.history_size() as i32)), Line(grid.screen_lines() as i32 - 1), grid.columns());
+    // The right half of a wide char is its left half.
+    if point.column.0 > 0 && grid[point.line][point.column].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        point.column -= 1;
+    }
+    if matches!(grid[point.line][point.column].c, ' ' | '\0') {
+        return None;
+    }
     let wraps = |line: Line| grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
     let mut first = point.line;
     while first > top && wraps(first - 1) {
@@ -107,7 +116,9 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -
     }
     let base = link_in_rows(term, first, last, point, bases);
     let exists = |l: &Link| matches!(&l.target, Target::File(p) if p.exists());
-    if base.as_ref().is_none_or(|l| matches!(l.target, Target::File(_)) && !exists(l)) {
+    // Joined when the row alone gives no file, or only a folder (its file may be on the next row).
+    let partial = |l: &Link| matches!(&l.target, Target::File(p) if !p.is_file());
+    if last.0 - first.0 < HARD_WRAP_MAX_LINE && base.as_ref().is_none_or(partial) {
         let mut best: Option<Link> = None;
         for up in 0..=HARD_WRAP_ROWS {
             for down in 0..=HARD_WRAP_ROWS {
@@ -123,8 +134,10 @@ fn text_link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -
                 }
             }
         }
-        if best.is_some() {
-            return best;
+        if let Some(best) = best
+            && base.as_ref().is_none_or(|b| path_len(&best) > path_len(b))
+        {
+            return Some(best);
         }
     }
     base
@@ -337,5 +350,38 @@ mod tests {
         assert_eq!(link_at(&t, at(0, 10), &bases), None);
         assert_eq!(link_at(&t, at(0, 1), &[]), None);
         std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn a_folder_on_one_row_gives_way_to_the_file_the_next_row_completes() {
+        let dir = std::env::temp_dir().join(format!("sg-links-dir-{}", std::process::id()));
+        let file = dir.join("src").join("main.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let shown = file.to_string_lossy().into_owned();
+        let (head, tail) = shown.split_at(shown.rfind("/main.rs").unwrap());
+        let t = term(120, &format!("  Out: {head}\r\n  {tail}"));
+        for click in [at(0, 9), at(1, 3)] {
+            assert_eq!(link_at(&t, click, &[]).unwrap().target, Target::File(file.clone()), "clicked {click:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commas_wide_chars_and_blanks() {
+        let dir = std::env::temp_dir().join(format!("sg-links-misc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for f in ["src/a.rs", "src/b.rs", "日本.md"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let bases = [dir.clone()];
+        let t = term(60, "src/a.rs,src/b.rs  日本.md");
+        assert_eq!(link_at(&t, at(0, 1), &bases).unwrap().target, Target::File(dir.join("src/a.rs")));
+        assert_eq!(link_at(&t, at(0, 10), &bases).unwrap().target, Target::File(dir.join("src/b.rs")));
+        // Either half of a wide char.
+        assert_eq!(link_at(&t, at(0, 19), &bases).unwrap().target, Target::File(dir.join("日本.md")));
+        assert_eq!(link_at(&t, at(0, 20), &bases).unwrap().target, Target::File(dir.join("日本.md")));
+        assert_eq!(link_at(&t, at(0, 18), &bases), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

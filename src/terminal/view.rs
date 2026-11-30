@@ -6,9 +6,9 @@
 //! (`force_width`), then the cursor. gpui caches shaped lines across frames,
 //! so rows that didn't change cost almost nothing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -94,6 +94,8 @@ pub struct TerminalView {
     capture: std::cell::RefCell<crate::commands::capture::LineCapture>,
     /// The link under the pointer while ⌘ is held: underlined, and the pointer is a hand.
     hover_link: Option<super::links::Link>,
+    /// Where relative paths were last looked up, and when (crate::terminal::links::bases).
+    link_bases: RefCell<Option<(Instant, Rc<[std::path::PathBuf]>)>>,
 }
 
 /// The grid's bounds on screen and its cell size, as of the last frame.
@@ -196,6 +198,7 @@ impl TerminalView {
             resize_hold: false,
             capture: Default::default(),
             hover_link: None,
+            link_bases: RefCell::new(None),
         }
     }
 
@@ -637,8 +640,18 @@ impl TerminalView {
     }
 
     /// Where relative paths in this terminal's output are looked up.
-    fn link_bases(&self) -> Vec<std::path::PathBuf> {
-        super::links::bases(self.foreground().and_then(|p| p.cwd).as_deref())
+    /// Where relative paths in this terminal's output are looked up: asked of
+    /// the foreground job at most once a second, not on every ⌘-held mouse move.
+    fn link_bases(&self) -> Rc<[std::path::PathBuf]> {
+        let mut cached = self.link_bases.borrow_mut();
+        if let Some((at, bases)) = cached.as_ref()
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return bases.clone();
+        }
+        let bases: Rc<[std::path::PathBuf]> = super::links::bases(self.foreground().and_then(|p| p.cwd).as_deref()).into();
+        *cached = Some((Instant::now(), bases.clone()));
+        bases
     }
 
     /// Track the link under the pointer while ⌘ is held (None clears it).
