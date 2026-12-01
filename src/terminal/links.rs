@@ -40,6 +40,11 @@ pub fn bases(cwd: Option<&str>) -> Vec<PathBuf> {
     std::iter::once(cwd).chain(root).collect()
 }
 
+/// A program whose output comes from another machine (`ssh host`, mosh).
+pub fn is_remote_client(program: &str) -> bool {
+    matches!(program, "ssh" | "mosh" | "mosh-client" | "et" | "autossh" | "tsh")
+}
+
 /// The link at `point` (a grid point: scrollback lines are negative), if any.
 pub fn link_at<T: EventListener>(term: &Term<T>, point: Point, bases: &Bases) -> Option<Link> {
     hyperlink_at(term, point).or_else(|| text_link_at(term, point, bases))

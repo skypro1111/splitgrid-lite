@@ -644,9 +644,10 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Where relative paths in this terminal's output are looked up.
     /// Where relative paths in this terminal's output are looked up: asked of
     /// the foreground job at most once a second, not on every ⌘-held mouse move.
+    /// Nowhere while it is a remote session (`ssh host`): its paths are the
+    /// server's, and this Mac's files of the same name aren't them.
     fn link_bases(&self) -> Rc<[std::path::PathBuf]> {
         let mut cached = self.link_bases.borrow_mut();
         if let Some((at, bases)) = cached.as_ref()
@@ -654,7 +655,8 @@ impl TerminalView {
         {
             return bases.clone();
         }
-        let bases: Rc<[std::path::PathBuf]> = super::links::bases(self.foreground().and_then(|p| p.cwd).as_deref()).into();
+        let local = self.foreground().filter(|p| !super::links::is_remote_client(&p.name));
+        let bases: Rc<[std::path::PathBuf]> = super::links::bases(local.and_then(|p| p.cwd).as_deref()).into();
         *cached = Some((Instant::now(), bases.clone()));
         bases
     }
