@@ -669,7 +669,9 @@ impl AppView {
         }
         let found = crate::agent::resume::Resume::load(&content.extra)?;
         let id = pid.to_owned();
-        let tip = found.command(process.and_then(|p| p.cwd.as_deref()));
+        let shell_cwd = process.and_then(|p| p.cwd.clone());
+        // Read on hover, not every frame: the settings file holds the user's template.
+        let settings = self.store.app_settings_path();
         Some(
             div()
                 .id(SharedString::from(format!("resume-{pid}")))
@@ -684,7 +686,11 @@ impl AppView {
                 .cursor_pointer()
                 .hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY))
                 .child(format!("↻ Resume {}", found.agent))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    let all: serde_json::Value = std::fs::read(&settings).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                    let template = all.get(crate::agent::resume::RESUME_SETTING).and_then(serde_json::Value::as_str);
+                    gpui_kit::component::tooltip::Tooltip::new(found.command(shell_cwd.as_deref(), template)).build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();

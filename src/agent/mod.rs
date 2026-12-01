@@ -162,11 +162,18 @@ impl crate::app::AppView {
     /// Keep the agent session a hook reports in its terminal's container
     /// (resume::Resume), saving the workspace only when it changed.
     fn remember_agent_session(&mut self, terminal: &str, payload: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) {
-        let Some(found) = resume::Resume::from_hook(payload, self.attention.session(terminal)) else { return };
+        let Some(mut found) = resume::Resume::from_hook(payload, self.attention.session(terminal)) else { return };
         if self.one_shot_sessions.contains(&found.session_id) {
             return;
         }
         let saved = self.state.workspaces.iter().find_map(|w| w.container(terminal)).and_then(|c| resume::Resume::load(&c.content.extra));
+        // The launcher: from the line that started a new agent process when it
+        // can be read, else the one this terminal's agent was started with before.
+        let typed = resume::Resume::is_launch(payload).then(|| self.panes.get(terminal).and_then(|p| p.view.read(cx).last_submitted())).flatten();
+        found.launcher = match typed {
+            Some(line) => resume::launcher_of(&line, &found.agent),
+            None => saved.as_ref().filter(|s| s.agent == found.agent).and_then(|s| s.launcher.clone()),
+        };
         if saved.as_ref() == Some(&found) {
             return;
         }
@@ -188,7 +195,8 @@ impl crate::app::AppView {
         let Some(found) = self.state.workspaces.iter().find_map(|w| w.container(id)).and_then(|c| resume::Resume::load(&c.content.extra)) else { return };
         let Some(pane) = self.panes.get(id) else { return };
         let shell_cwd = pane.process.as_ref().and_then(|p| p.cwd.clone());
-        let line = found.command(shell_cwd.as_deref());
+        let template = self.store.app_settings().get(resume::RESUME_SETTING).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let line = found.command(shell_cwd.as_deref(), template.as_deref());
         pane.view.update(cx, |v, cx| v.type_text(&format!("{line}\r"), cx));
         self.focus_pending_now();
         cx.notify();

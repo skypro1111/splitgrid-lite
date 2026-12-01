@@ -284,6 +284,11 @@ impl TerminalView {
         self.terminal.write(bytes);
     }
 
+    /// The last line submitted in this terminal (crate::commands::capture), if readable.
+    pub fn last_submitted(&self) -> Option<String> {
+        self.capture.borrow().last_submitted().map(str::to_owned)
+    }
+
     /// The shell's pid; None for a remote shell.
     pub fn shell_pid(&self) -> Option<i32> {
         self.terminal.session_leader()

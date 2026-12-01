@@ -69,6 +69,9 @@ pub struct ManagerState {
     pub(crate) recording: bool,
     hotkey_hint: Option<&'static str>,
     _recorder: Option<Subscription>,
+    /// Agent integrations → the user's resume command for Claude.
+    resume_command: Option<Entity<InputState>>,
+    _resume_command_sub: Option<Subscription>,
     /// Settings → Workspace history's own state.
     pub(crate) history: history::HistoryUi,
     /// Settings → Appearance's colour field and font selects.
@@ -229,6 +232,11 @@ fn row(label: &'static str) -> Div {
         .gap(px(12.))
         .mb(px(12.))
         .child(div().w(px(130.)).flex_none().text_size(px(12.)).text_color(TEXT_PRIMARY).child(label))
+}
+
+/// The saved resume-command template, or "" (automatic).
+fn resume_template(all: &prefs::Settings) -> String {
+    all.get(crate::agent::resume::RESUME_SETTING).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned()
 }
 
 /// settings-ui's Hint.
@@ -469,6 +477,31 @@ impl AppView {
                 ))),
             ))
             .child(nested(self.render_chrome(integrations, cx)))
+            .when_some(self.manager.resume_command.as_ref(), |d, input| {
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                d.child(
+                    nested(
+                        div()
+                            .child(
+                                row("Resume command").child(
+                                    div()
+                                        .flex_1()
+                                        .max_w(px(360.))
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .rounded(px(8.))
+                                        .bg(bg_primary())
+                                        .border_1()
+                                        .border_color(if focused { ACCENT } else { border() })
+                                        .font_family("Menlo")
+                                        .text_size(px(12.))
+                                        .child(Input::new(input).appearance(false).small()),
+                                ),
+                            )
+                            .child(hint("What a terminal's “↻ Resume claude” button types, {id} standing for the session. Empty: the command the agent was started with — a wrapper such as an alias or shell function (ccc) is learnt from the line typed at the prompt, otherwise claude --resume {id}. The wrapper must pass its arguments on to claude.")),
+                    ),
+                )
+            })
             .child(div().mt(px(14.)).child(toggle(
                 "auto-continue",
                 "Auto-continue after the 5-hour limit resets",
@@ -581,8 +614,33 @@ impl AppView {
         self.manager.volume = Some(slider);
     }
 
+    /// The resume-command field: every edit is staged like a toggle (Save applies it).
+    pub(crate) fn ensure_resume_command_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manager.resume_command.is_some() {
+            return;
+        }
+        let saved = resume_template(&self.settings_view());
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Automatic, e.g. ccc --resume {id}").default_value(saved));
+        self.manager._resume_command_sub = Some(cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) {
+                return;
+            }
+            let typed = input.read(cx).value().trim().to_string();
+            let value = if typed.is_empty() { serde_json::Value::Null } else { typed.into() };
+            set_values(this, &[(crate::agent::resume::RESUME_SETTING, value)], cx);
+        }));
+        self.manager.resume_command = Some(input);
+    }
+
     /// Bring the controls with state of their own in line with settings saved elsewhere.
     pub(crate) fn sync_settings_controls(&mut self, all: &prefs::Settings, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.manager.resume_command {
+            let t = resume_template(all);
+            let focused = input.read(cx).focus_handle(cx).is_focused(window);
+            if !focused && input.read(cx).value().as_ref() != t {
+                input.update(cx, |i, cx| i.set_value(t, window, cx));
+            }
+        }
         if let Some(slider) = &self.manager.volume {
             let v = prefs::default_volume(all);
             slider.update(cx, |s, cx| {
@@ -700,6 +758,11 @@ impl AppView {
         if let Some(input) = &self.manager.appearance.color {
             let c = crate::background::from_settings(&all);
             input.update(cx, |i, cx| i.set_value(c, window, cx));
+        }
+        if let Some(input) = &self.manager.resume_command {
+            let t = resume_template(&all);
+            // Its Change stages the saved value, which stage() drops again.
+            input.update(cx, |i, cx| i.set_value(t, window, cx));
         }
         cx.notify();
     }

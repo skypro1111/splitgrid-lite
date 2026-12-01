@@ -1840,6 +1840,7 @@ impl Render for AppView {
         self.ensure_proc_poll(cx);
         if self.settings_tab == Some(crate::settings::SettingsTab::General) {
             self.ensure_appearance_controls(window, cx);
+            self.ensure_resume_command_field(window, cx);
         }
         if self.focus_pending && self.renaming.is_none() && self.popover.is_none() && self.editor.is_none() && self.settings_tab.is_none() && self.sync_settings.is_none() && !self.procs.overlay_open() {
             self.focus_pending = false;

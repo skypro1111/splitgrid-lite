@@ -48,6 +48,9 @@ pub struct LineCapture {
     out_tail: String,
     /// The output looked like a secret prompt: the next submitted line is dropped.
     armed_secret: bool,
+    /// The last line submitted, typed by the user or for them; None when it
+    /// couldn't be read (history recall, completion, a secret).
+    last: Option<String>,
 }
 
 impl LineCapture {
@@ -75,6 +78,12 @@ impl LineCapture {
         self.note_output(&format!("\n{line}"));
     }
 
+    /// The last line submitted (agent::resume learns the agent's launcher
+    /// from it); None when it couldn't be read.
+    pub fn last_submitted(&self) -> Option<&str> {
+        self.last.as_deref()
+    }
+
     /// Feed a raw input chunk; returns the commands it completed.
     pub fn feed_input(&mut self, data: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -83,8 +92,13 @@ impl LineCapture {
                 '\r' | '\n' => {
                     let cmd = self.buf.trim();
                     // JS string length: UTF-16 units.
-                    if !self.dirty && !self.armed_secret && !cmd.is_empty() && cmd.encode_utf16().count() <= MAX_COMMAND_LEN {
+                    let readable = !self.dirty && !self.armed_secret && !cmd.is_empty() && cmd.encode_utf16().count() <= MAX_COMMAND_LEN;
+                    if readable {
                         out.push(cmd.to_owned());
+                    }
+                    // A bare Enter submits nothing; a recalled or secret line is unknown.
+                    if self.dirty || !cmd.is_empty() {
+                        self.last = readable.then(|| cmd.to_owned());
                     }
                     self.buf.clear();
                     self.dirty = false;
@@ -213,4 +227,19 @@ mod tests {
         c.note_output("Password: wrong\r\nSorry, try again.\r\n$ ");
         assert_eq!(c.feed_input("ls\r"), ["ls"]);
     }
+
+    #[test]
+    fn remembers_the_last_line_and_forgets_a_recalled_one() {
+        let mut c = LineCapture::default();
+        c.feed_input("ccc\r");
+        assert_eq!(c.last_submitted(), Some("ccc"));
+        c.feed_input("\r");
+        assert_eq!(c.last_submitted(), Some("ccc"), "a bare Enter changes nothing");
+        c.feed_input("\x1b[A\r");
+        assert_eq!(c.last_submitted(), None, "recalled from history: unknown");
+        c.note_output("Password: ");
+        c.feed_input("hunter2\r");
+        assert_eq!(c.last_submitted(), None);
+    }
+
 }
