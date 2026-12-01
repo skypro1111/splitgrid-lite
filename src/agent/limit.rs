@@ -56,6 +56,14 @@ pub fn from_hook(payload: &Value) -> Option<NaiveTime> {
     ["last_assistant_message", "error_details"].into_iter().filter_map(get).find_map(reset_time)
 }
 
+/// Whether a reset due at `due` is still to be answered, `answered` being the
+/// last one this terminal got `continue` for (forgotten after a limit window).
+/// Claude still limited after a `continue` reports the same reset again,
+/// whose time has passed: answering it would type `continue` over and over.
+pub fn worth_waiting(answered: Option<NaiveDateTime>, due: NaiveDateTime, now: NaiveDateTime) -> bool {
+    answered.filter(|a| now < *a + WINDOW).is_none_or(|a| due > a)
+}
+
 /// Whether a hook means the wait is over: the user went on (or cleared, or
 /// quit) before the limit reset. Notifications and the like don't count.
 pub fn ends_wait(payload: &Value) -> bool {
@@ -118,6 +126,18 @@ mod tests {
         assert_eq!(from_hook(&hook("Stop", "", msg)), None, "an agent quoting the message");
         assert!(ends_wait(&json!({ "hook_event_name": "UserPromptSubmit" })));
         assert!(!ends_wait(&json!({ "hook_event_name": "Notification" })));
+    }
+
+    #[test]
+    fn a_reset_is_answered_once() {
+        let due = at("2026-11-28 23:41");
+        assert!(worth_waiting(None, due, at("2026-11-28 20:00")));
+        // Still limited after the `continue`: the same reset, now past, comes again.
+        assert!(!worth_waiting(Some(due), due, at("2026-11-28 23:42")));
+        // The next window's limit is answered.
+        assert!(worth_waiting(Some(due), at("2026-11-29 04:41"), at("2026-11-29 00:10")));
+        // A day later the old answer is forgotten.
+        assert!(worth_waiting(Some(due), due + Duration::days(1), at("2026-11-29 23:00")));
     }
 
     #[test]

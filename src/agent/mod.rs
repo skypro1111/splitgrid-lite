@@ -200,12 +200,22 @@ impl crate::app::AppView {
             }
             return;
         }
-        let Some(resets) = limit::from_hook(payload) else { return };
+        let Some(resets) = limit::from_hook(payload) else {
+            if payload.get("error").and_then(serde_json::Value::as_str) == Some("rate_limit") {
+                // Kept for the first real limit: what Claude said, if no reset time was read from it.
+                log::info!("[auto-continue] term={terminal}: rate_limit with no reset time: {:?}", payload.get("last_assistant_message"));
+            }
+            return;
+        };
         if self.store.app_settings().get(limit::SETTING).and_then(serde_json::Value::as_bool) != Some(true) {
             return;
         }
         let now = chrono::Local::now().naive_local();
         let due = limit::due(now, resets);
+        if !limit::worth_waiting(self.limit_answered.get(terminal).copied(), due, now) {
+            log::info!("[auto-continue] term={terminal}: the reset at {due} was answered already; leaving it to you");
+            return;
+        }
         let wait = (due - now).to_std().unwrap_or_default();
         log::info!("[auto-continue] term={terminal}: usage limit, continuing at {due}");
         let id = terminal.to_owned();
@@ -213,6 +223,7 @@ impl crate::app::AppView {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| {
                 this.limit_waits.remove(&id);
+                this.limit_answered.insert(id.clone(), due);
                 this.continue_after_limit(&id, cx);
             });
         });

@@ -114,8 +114,9 @@ impl LineCapture {
                     self.dirty = false;
                 }
                 // An escape sequence (arrows / history / reverse search) or tab
-                // completion: the resulting line can't be reconstructed.
-                '\x1b' | '\t' => self.dirty = true,
+                // completion: the resulting line can't be reconstructed. So with
+                // Ctrl-R / Ctrl-S search, whose query is what was typed.
+                '\x1b' | '\t' | '\x12' | '\x13' => self.dirty = true,
                 c if (c as u32) >= 0x20 => self.buf.push(c),
                 // Other control characters are ignored.
                 _ => {}
@@ -237,6 +238,8 @@ mod tests {
         assert_eq!(c.last_submitted(), Some("ccc"), "a bare Enter changes nothing");
         c.feed_input("\x1b[A\r");
         assert_eq!(c.last_submitted(), None, "recalled from history: unknown");
+        c.feed_input("\x12cc\r");
+        assert_eq!(c.last_submitted(), None, "found by Ctrl-R: the query isn't the line");
         c.note_output("Password: ");
         c.feed_input("hunter2\r");
         assert_eq!(c.last_submitted(), None);

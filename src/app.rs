@@ -273,6 +273,8 @@ pub struct AppView {
     /// Terminals waiting for Claude's usage limit to reset (crate::agent::limit): the
     /// timer that types `continue`, dropped (cancelled) when the user goes on first.
     pub(crate) limit_waits: HashMap<String, Task<()>>,
+    /// The last reset each terminal got `continue` for, so it is answered once.
+    pub(crate) limit_answered: HashMap<String, chrono::NaiveDateTime>,
     /// `app-settings.json`'s mtime when last looked at (the Electron app edits it too).
     app_settings_seen: Option<std::time::SystemTime>,
     /// What SPLITGRID_DEBUG_LAYOUT printed last.
@@ -448,6 +450,7 @@ impl AppView {
             agent: shared.agent.clone(),
             attention: Default::default(),
             limit_waits: HashMap::new(),
+            limit_answered: HashMap::new(),
             app_settings_seen: None,
             debug_layout_seen: None,
             procs: Default::default(),
