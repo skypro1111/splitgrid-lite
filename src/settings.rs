@@ -287,6 +287,7 @@ impl AppView {
         let volume = prefs::default_volume(&all);
         let mouse_scroll = on("terminalMouseScroll");
         let hyperlinks = on(crate::terminal::HYPERLINKS_SETTING);
+        let auto_continue = on(crate::agent::limit::SETTING);
         let hotkey = Hotkey::focus_mode(&all);
         let recording = self.manager.recording;
 
@@ -467,7 +468,16 @@ impl AppView {
                     cx,
                 ))),
             ))
-            .child(nested(self.render_chrome(integrations, cx)));
+            .child(nested(self.render_chrome(integrations, cx)))
+            .child(div().mt(px(14.)).child(toggle(
+                "auto-continue",
+                "Auto-continue after the 5-hour limit resets",
+                Some("When Claude Code stops with “You've hit your 5-hour limit · resets 11:40pm”, type “continue” into its terminal a minute after that time, once per message. Works from what is on screen, without agent integrations; the weekly limit (which resets on a date) is left alone. Off by default."),
+                auto_continue,
+                false,
+                |t, v, cx| set(t, &[(crate::agent::limit::SETTING, v)], cx),
+                cx,
+            )));
 
         div()
             .id("settings-general")

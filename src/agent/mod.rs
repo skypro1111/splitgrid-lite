@@ -15,6 +15,7 @@ pub mod ext_protocol;
 pub mod ext_route;
 pub mod history_cmd;
 pub mod install;
+pub mod limit;
 pub mod notify;
 pub mod resume;
 pub mod server;
