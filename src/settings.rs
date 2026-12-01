@@ -502,12 +502,12 @@ impl AppView {
                     ),
                 )
             })
-            .child(div().mt(px(14.)).child(toggle(
+            .child(nested(toggle(
                 "auto-continue",
                 "Auto-continue after the 5-hour limit resets",
-                Some("When Claude Code stops with “You've hit your 5-hour limit · resets 11:40pm”, type “continue” into its terminal a minute after that time, once per message. Works from what is on screen, without agent integrations; the weekly limit (which resets on a date) is left alone. Off by default."),
-                auto_continue,
-                false,
+                Some("When Claude Code stops at its usage limit (“You've hit your session limit · resets 11:40pm”), type “continue” into its terminal a minute after that time, unless you went on yourself first. Told by Claude's StopFailure hook, so it needs agent integrations; the weekly limit (which resets on a date) is left alone. A draft left in Claude's prompt gets “continue” appended. Off by default."),
+                integrations && auto_continue,
+                !integrations,
                 |t, v, cx| set(t, &[(crate::agent::limit::SETTING, v)], cx),
                 cx,
             )));

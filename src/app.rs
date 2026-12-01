@@ -270,9 +270,9 @@ pub struct AppView {
     pub(crate) agent: Option<Rc<crate::agent::AgentConfig>>,
     /// Agent terminals' Working / Waiting / Done, and what the user hasn't seen yet.
     pub(crate) attention: crate::agent::attention::Attention,
-    /// Each claude terminal's usage-limit message, while one is on screen (Settings → auto-continue).
-    limit_watch: HashMap<String, crate::agent::limit::Watch>,
-    limit_scanned: Option<Instant>,
+    /// Terminals waiting for Claude's usage limit to reset (crate::agent::limit): the
+    /// timer that types `continue`, dropped (cancelled) when the user goes on first.
+    pub(crate) limit_waits: HashMap<String, Task<()>>,
     /// `app-settings.json`'s mtime when last looked at (the Electron app edits it too).
     app_settings_seen: Option<std::time::SystemTime>,
     /// What SPLITGRID_DEBUG_LAYOUT printed last.
@@ -339,7 +339,6 @@ impl AppView {
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.refresh_processes(cx);
                     this.refresh_attention(window, cx);
-                    this.auto_continue(cx);
                     // The Electron app shares the connection files: follow its edits.
                     if this.connections.lock().unwrap().sync_from_disk() {
                         cx.notify();
@@ -448,8 +447,7 @@ impl AppView {
             manager: Default::default(),
             agent: shared.agent.clone(),
             attention: Default::default(),
-            limit_watch: HashMap::new(),
-            limit_scanned: None,
+            limit_waits: HashMap::new(),
             app_settings_seen: None,
             debug_layout_seen: None,
             procs: Default::default(),
@@ -1435,50 +1433,6 @@ impl AppView {
     }
 
     /// Refresh every pane's foreground process; remember a terminal's cwd for the next launch.
-    /// Type `continue` into claude terminals whose usage limit has reset, when
-    /// the user asked for it (crate::agent::limit). Looks every 15 seconds.
-    fn auto_continue(&mut self, cx: &mut Context<Self>) {
-        use crate::agent::limit;
-        if self.limit_scanned.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
-            return;
-        }
-        self.limit_scanned = Some(Instant::now());
-        if self.store.app_settings().get(limit::SETTING).and_then(serde_json::Value::as_bool) != Some(true) {
-            self.limit_watch.clear();
-            return;
-        }
-        let now = chrono::Local::now().naive_local();
-        let mut due = Vec::new();
-        for (id, pane) in &self.panes {
-            if pane.process.as_ref().is_none_or(|p| p.name != "claude") {
-                continue;
-            }
-            let Some(found) = limit::find(&pane.view.read(cx).screen_rows().1) else {
-                // Gone from the screen: forgotten, so a new message is waited for anew…
-                if self.limit_watch.get(id).is_some_and(|w| !w.keep_unseen(now)) {
-                    self.limit_watch.remove(id);
-                }
-                continue;
-            };
-            let mut watch = self.limit_watch.remove(id);
-            if limit::Watch::step(&mut watch, found, now, !self.attention.is_working(id)) {
-                due.push(id.clone());
-            }
-            self.limit_watch.extend(watch.map(|w| (id.clone(), w)));
-        }
-        // …but one answered is kept a while (a redraw, a tool in the foreground), so it isn't answered twice.
-        self.limit_watch.retain(|id, w| self.panes.contains_key(id) && (w.keep_unseen(now) || !w.done));
-        for id in due {
-            log::info!("[auto-continue] term={id}: usage limit reset, typing {:?}", limit::MESSAGE);
-            if let Some(pane) = self.panes.get(&id) {
-                pane.view.update(cx, |v, cx| {
-                    v.paste_text(limit::MESSAGE);
-                    v.type_text("\r", cx);
-                });
-            }
-        }
-    }
-
     fn refresh_processes(&mut self, cx: &mut Context<Self>) {
         let mut changed_any = false;
         let mut cwds = Vec::new();
