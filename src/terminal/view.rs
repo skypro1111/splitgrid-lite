@@ -94,8 +94,44 @@ pub struct TerminalView {
     capture: std::cell::RefCell<crate::commands::capture::LineCapture>,
     /// The link under the pointer while ⌘ is held: underlined, and the pointer is a hand.
     hover_link: Option<super::links::Link>,
-    /// Where relative paths were last looked up, and when (crate::terminal::links::bases).
-    link_bases: RefCell<Option<(Instant, Rc<[std::path::PathBuf]>)>>,
+    /// The folder relative paths are looked up from, and when it was asked for.
+    link_cwd: RefCell<Option<(Instant, Option<String>)>>,
+    /// Text links worked out off the main thread (super::links::Snapshot).
+    lookup: LinkLookup,
+}
+
+/// What a text link lookup is for: the text around the pointer and the folder
+/// relative paths start from.
+type LookupKey = (super::links::Snapshot, Option<String>);
+
+/// ⌘-hover and ⌘-click links in the text, which take the disk to tell from
+/// words: looked up in the background, one at a time, so a stalled disk (a
+/// network mount) holds one thread and never the window.
+#[derive(Default)]
+struct LinkLookup {
+    /// The last answer (None: no link there).
+    done: Option<(LookupKey, Option<super::links::Link>)>,
+    /// The lookup running.
+    running: Option<(LookupKey, Task<()>)>,
+    /// The one to run when it ends: where the pointer is now.
+    wanted: Option<LookupKey>,
+    /// What the pointer is over, to show its link once known.
+    hovering: Option<LookupKey>,
+    /// A ⌘-click that came before its answer: opened when it arrives.
+    open: Option<LookupKey>,
+}
+
+impl LinkLookup {
+    /// The known answer for `key`: its own, or the last link's if `key` is
+    /// another cell of the same text inside it (moving along a word asks nothing).
+    fn known(&self, key: &LookupKey) -> Option<Option<super::links::Link>> {
+        let ((snap, cwd), link) = self.done.as_ref()?;
+        if snap == &key.0 && cwd == &key.1 {
+            return Some(link.clone());
+        }
+        let same_text = snap.same_text(&key.0) && cwd == &key.1;
+        link.as_ref().filter(|l| same_text && l.covers(key.0.point())).map(|l| Some(l.clone()))
+    }
 }
 
 /// The grid's bounds on screen and its cell size, as of the last frame.
@@ -198,7 +234,8 @@ impl TerminalView {
             resize_hold: false,
             capture: Default::default(),
             hover_link: None,
-            link_bases: RefCell::new(None),
+            link_cwd: RefCell::new(None),
+            lookup: LinkLookup::default(),
         }
     }
 
@@ -282,6 +319,11 @@ impl TerminalView {
         self.keep_capture_in_step(&bytes);
         self.scroll_to_bottom();
         self.terminal.write(bytes);
+    }
+
+    /// The last line submitted in this terminal (crate::commands::capture), if readable.
+    pub fn last_submitted(&self) -> Option<String> {
+        self.capture.borrow().last_submitted().map(str::to_owned)
     }
 
     /// The shell's pid; None for a remote shell.
@@ -604,11 +646,8 @@ impl TerminalView {
         // fullscreen UI, vim) can take the click.
         if button == Button::Left && ev.modifiers.platform {
             let (point, _) = self.grid_point(pos);
-            let bases = self.link_bases();
-            let link = super::links::link_at(&self.terminal.term.lock(), point, &bases);
-            if let Some(link) = link {
+            if self.click_link(point, cx) {
                 self.hover_link = None;
-                cx.emit(TerminalEvent::OpenLink(link.target));
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -639,36 +678,126 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Where relative paths in this terminal's output are looked up.
-    /// Where relative paths in this terminal's output are looked up: asked of
-    /// the foreground job at most once a second, not on every ⌘-held mouse move.
-    fn link_bases(&self) -> Rc<[std::path::PathBuf]> {
-        let mut cached = self.link_bases.borrow_mut();
-        if let Some((at, bases)) = cached.as_ref()
+    /// Where relative paths in this terminal's output are looked up from: asked
+    /// of the foreground job at most once a second, not on every ⌘-held mouse
+    /// move. Nowhere while it is a remote session (`ssh host`): its paths are
+    /// the server's, and this Mac's files of the same name aren't them.
+    fn link_cwd(&self) -> Option<String> {
+        let mut cached = self.link_cwd.borrow_mut();
+        if let Some((at, cwd)) = cached.as_ref()
             && at.elapsed() < Duration::from_secs(1)
         {
-            return bases.clone();
+            return cwd.clone();
         }
-        let bases: Rc<[std::path::PathBuf]> = super::links::bases(self.foreground().and_then(|p| p.cwd).as_deref()).into();
-        *cached = Some((Instant::now(), bases.clone()));
-        bases
+        let cwd = self.foreground().filter(|p| !super::links::is_remote_client(&p.name)).and_then(|p| p.cwd);
+        *cached = Some((Instant::now(), cwd.clone()));
+        cwd
     }
 
-    /// Track the link under the pointer while ⌘ is held (None clears it).
+    /// The text link lookup for `point` (None on a blank).
+    fn lookup_key(&self, point: alacritty_terminal::index::Point) -> Option<LookupKey> {
+        let snap = super::links::snapshot(&self.terminal.term.lock(), point)?;
+        Some((snap, self.link_cwd()))
+    }
+
+    /// Look `key` up in the background, after the one running.
+    fn request_lookup(&mut self, key: LookupKey, cx: &mut Context<Self>) {
+        let lookup = &mut self.lookup;
+        if lookup.running.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        if lookup.running.is_some() {
+            lookup.wanted = Some(key);
+            return;
+        }
+        let (snap, cwd) = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let link = cx.background_executor().spawn(async move { snap.resolve(&super::links::bases(cwd.as_deref())) }).await;
+            let _ = this.update(cx, |this, cx| this.lookup_done(link, cx));
+        });
+        lookup.running = Some((key, task));
+    }
+
+    fn lookup_done(&mut self, link: Option<super::links::Link>, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.lookup.running.take() else { return };
+        self.lookup.done = Some((key.clone(), link));
+        // The answer may cover a click waiting elsewhere on the same text too.
+        if let Some(open) = self.lookup.open.clone()
+            && let Some(known) = self.lookup.known(&open)
+        {
+            self.lookup.open = None;
+            if let Some(l) = known {
+                cx.emit(TerminalEvent::OpenLink(l.target));
+            }
+        }
+        if let Some(hovering) = self.lookup.hovering.clone()
+            && let Some(known) = self.lookup.known(&hovering)
+            && known != self.hover_link
+        {
+            self.hover_link = known;
+            cx.notify();
+        }
+        // A click still waiting goes first: the pointer may have moved on since.
+        let next = self.lookup.open.clone().or_else(|| self.lookup.wanted.take());
+        if let Some(next) = next.filter(|k| *k != key && self.lookup.known(k).is_none()) {
+            self.request_lookup(next, cx);
+        }
+    }
+
+    /// Track the link under the pointer while ⌘ is held (None clears it). An
+    /// OSC 8 link is known at once; one in the text once the lookup answers.
     fn update_hover_link(&mut self, at: Point<Pixels>, cmd: bool, cx: &mut Context<Self>) {
         // Only over this pane's grid: cell_at clamps a point outside it to the edge.
         let inside = self.layout.get().is_some_and(|(bounds, _)| bounds.contains(&at));
-        let link = match self.cell_at(at) {
-            Some(pos) if cmd && inside && !self.selecting => {
-                let (point, _) = self.grid_point(pos);
-                let bases = self.link_bases();
-                super::links::link_at(&self.terminal.term.lock(), point, &bases)
-            }
+        let point = match self.cell_at(at) {
+            Some(pos) if cmd && inside && !self.selecting => Some(self.grid_point(pos).0),
             _ => None,
         };
+        let hyperlink = point.and_then(|p| super::links::hyperlink_at(&self.terminal.term.lock(), p));
+        let key = if hyperlink.is_none() { point.and_then(|p| self.lookup_key(p)) } else { None };
+        let link = match &key {
+            _ if hyperlink.is_some() => hyperlink,
+            None => None,
+            Some(key) => match self.lookup.known(key) {
+                Some(known) => known,
+                None => {
+                    self.request_lookup(key.clone(), cx);
+                    // Meanwhile the link shown stays while the pointer is still on it.
+                    self.hover_link.clone().filter(|l| l.covers(key.0.point()))
+                }
+            },
+        };
+        self.lookup.hovering = key;
+        if self.lookup.hovering.is_none() {
+            self.lookup.wanted = None;
+        }
         if link != self.hover_link {
             self.hover_link = link;
             cx.notify();
+        }
+    }
+
+    /// A ⌘-click: the link under it, opened now if known, else once looked up.
+    /// True when the click was a link's (and not the program's).
+    fn click_link(&mut self, point: alacritty_terminal::index::Point, cx: &mut Context<Self>) -> bool {
+        if let Some(link) = super::links::hyperlink_at(&self.terminal.term.lock(), point) {
+            cx.emit(TerminalEvent::OpenLink(link.target));
+            return true;
+        }
+        let Some(key) = self.lookup_key(point) else { return false };
+        match self.lookup.known(&key) {
+            Some(Some(link)) => {
+                cx.emit(TerminalEvent::OpenLink(link.target));
+                true
+            }
+            Some(None) => false,
+            // Text that may be a path: taken as the link's click, opened when known.
+            None if key.0.has_candidate() => {
+                self.lookup.open = Some(key.clone());
+                self.request_lookup(key, cx);
+                true
+            }
+            None => false,
         }
     }
 
@@ -806,7 +935,7 @@ fn build_frame(view: &TerminalView, metrics: Metrics, focused: bool) -> Frame {
         if cell.flags.contains(Flags::ITALIC) {
             f.style = FontStyle::Italic;
         }
-        let hovered_link = view.hover_link.as_ref().is_some_and(|l| l.start <= indexed.point && indexed.point <= l.end);
+        let hovered_link = view.hover_link.as_ref().is_some_and(|l| l.covers(indexed.point));
         let underline = (hovered_link || cell.flags.intersects(Flags::ALL_UNDERLINES)).then(|| UnderlineStyle {
             thickness: px(1.),
             color: Some(fg_h),

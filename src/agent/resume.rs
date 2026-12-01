@@ -3,12 +3,21 @@
 //! session) the pane's header offers to resume it: `claude --resume <id>` in
 //! the directory it ran in. Learnt from the agent's lifecycle hooks, which
 //! carry `session_id` and `cwd`.
+//!
+//! An agent started through a wrapper (an alias or shell function such as
+//! `ccc`, which sets up its environment and passes its arguments on) is
+//! resumed through the same wrapper: the launcher is the program of the line
+//! typed at the prompt that started it. The setting `RESUME_SETTING` (a
+//! template with `{id}`) overrides both for Claude.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The key in the container's content.
 pub const KEY: &str = "agentResume";
+
+/// The app setting with the user's own resume command for Claude, `{id}` for the session.
+pub const RESUME_SETTING: &str = "claudeResumeCommand";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +27,9 @@ pub struct Resume {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The wrapper the agent was started through (`ccc`); None for the agent itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 impl Resume {
@@ -31,7 +43,15 @@ impl Resume {
         let transcript = payload.get("transcript_path").and_then(Value::as_str).unwrap_or_default();
         let agent = if transcript.contains("/.codex/") { "codex" } else { "claude" };
         let cwd = payload.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned);
-        Some(Resume { agent: agent.into(), session_id: sid.into(), cwd })
+        Some(Resume { agent: agent.into(), session_id: sid.into(), cwd, launcher: None })
+    }
+
+    /// Whether the hook is the start of a new agent process (not a `/clear` or a
+    /// compaction inside a running one): the line just typed at the prompt
+    /// started it.
+    pub fn is_launch(payload: &Value) -> bool {
+        payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+            && payload.get("source").and_then(Value::as_str).is_none_or(|s| s == "startup" || s == "resume")
     }
 
     pub fn load(content_extra: &serde_json::Map<String, Value>) -> Option<Self> {
@@ -43,17 +63,42 @@ impl Resume {
     }
 
     /// The line to type at the shell's prompt: back into the session's
-    /// directory when the shell is elsewhere, then the agent's resume.
-    pub fn command(&self, shell_cwd: Option<&str>) -> String {
-        let resume = match self.agent.as_str() {
-            "codex" => format!("codex resume {}", self.session_id),
-            _ => format!("claude --resume {}", self.session_id),
+    /// directory when the shell is elsewhere, then the agent's resume, through
+    /// the user's template (Claude's, with `{id}`), else its launcher.
+    pub fn command(&self, shell_cwd: Option<&str>, template: Option<&str>) -> String {
+        let template = template.map(str::trim).filter(|t| self.agent == "claude" && t.contains("{id}"));
+        let resume = match (template, self.agent.as_str()) {
+            (Some(t), _) => t.replace("{id}", &self.session_id),
+            (None, "codex") => format!("{} resume {}", self.launcher.as_deref().unwrap_or("codex"), self.session_id),
+            (None, _) => format!("{} --resume {}", self.launcher.as_deref().unwrap_or("claude"), self.session_id),
         };
         match self.cwd.as_deref() {
             Some(cwd) if shell_cwd != Some(cwd) => format!("cd {} && {resume}", shell_quote(cwd)),
             _ => resume,
         }
     }
+}
+
+/// The wrapper `line` (typed at the prompt) starts `agent` through: its
+/// program, when that is not the agent itself. `cd x && ccc "fix it"` → ccc.
+/// None for the agent itself, or a line that doesn't read as a plain command.
+pub fn launcher_of(line: &str, agent: &str) -> Option<String> {
+    // The last command of a `&&` / `||` / `;` chain.
+    let last = line.rsplit(['&', '|', ';']).next()?.trim();
+    let mut words = last.split_whitespace().skip_while(|w| w.split_once('=').is_some_and(|(k, _)| is_name(k)));
+    let program = words.next()?;
+    let base = |w: &str| w.trim_matches(['"', '\'']).rsplit('/').next().unwrap_or_default().to_owned();
+    // Runners that start the agent by name (npx, env…) mention it too.
+    let mentions_agent = std::iter::once(program).chain(words).any(|w| base(w) == agent || w.contains("claude-code"));
+    if mentions_agent || !program.chars().all(|c| c.is_ascii_alphanumeric() || "._-+/~".contains(c)) {
+        return None;
+    }
+    const NOT_LAUNCHERS: [&str; 10] = ["cd", "exec", "command", "builtin", "env", "nohup", "time", "noglob", "sudo", "source"];
+    (!NOT_LAUNCHERS.contains(&program)).then(|| program.to_owned())
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// The agent a command line runs, and whether it is a one-shot run that
@@ -105,7 +150,7 @@ mod tests {
     fn learns_claude_sessions_from_hooks_and_skips_nested_ones() {
         let p = json!({ "session_id": SID, "cwd": "/Users/me/my repo", "transcript_path": "/Users/me/.claude/projects/x/y.jsonl" });
         let r = Resume::from_hook(&p, Some(SID)).unwrap();
-        assert_eq!(r, Resume { agent: "claude".into(), session_id: SID.into(), cwd: Some("/Users/me/my repo".into()) });
+        assert_eq!(r, Resume { agent: "claude".into(), session_id: SID.into(), cwd: Some("/Users/me/my repo".into()), launcher: None });
         assert_eq!(Resume::from_hook(&p, Some("another")), None, "a nested claude -p");
         assert!(Resume::from_hook(&p, None).is_some());
         assert_eq!(Resume::from_hook(&json!({ "session_id": "x; rm -rf ~" }), None), None);
@@ -114,11 +159,11 @@ mod tests {
 
     #[test]
     fn the_command_goes_back_to_the_sessions_directory() {
-        let r = Resume { agent: "claude".into(), session_id: SID.into(), cwd: Some("/Users/me/my repo".into()) };
-        assert_eq!(r.command(Some("/Users/me/my repo")), format!("claude --resume {SID}"));
-        assert_eq!(r.command(Some("/tmp")), format!("cd '/Users/me/my repo' && claude --resume {SID}"));
-        let codex = Resume { agent: "codex".into(), session_id: "abc".into(), cwd: Some("/srv/app".into()) };
-        assert_eq!(codex.command(None), "cd /srv/app && codex resume abc");
+        let r = Resume { agent: "claude".into(), session_id: SID.into(), cwd: Some("/Users/me/my repo".into()), launcher: None };
+        assert_eq!(r.command(Some("/Users/me/my repo"), None), format!("claude --resume {SID}"));
+        assert_eq!(r.command(Some("/tmp"), None), format!("cd '/Users/me/my repo' && claude --resume {SID}"));
+        let codex = Resume { agent: "codex".into(), session_id: "abc".into(), cwd: Some("/srv/app".into()), launcher: None };
+        assert_eq!(codex.command(None, None), "cd /srv/app && codex resume abc");
         let p = json!({ "session_id": "abc", "transcript_path": "/Users/me/.codex/sessions/a.jsonl" });
         assert_eq!(Resume::from_hook(&p, None).unwrap().agent, "codex");
     }
@@ -139,8 +184,39 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_is_resumed_through_itself() {
+        assert_eq!(launcher_of("ccc", "claude").as_deref(), Some("ccc"));
+        assert_eq!(launcher_of("cd ~/repo && ccc \"fix the bug\"", "claude").as_deref(), Some("ccc"));
+        assert_eq!(launcher_of("FOO=1 ccc --model opus", "claude").as_deref(), Some("ccc"));
+        assert_eq!(launcher_of("cx", "codex").as_deref(), Some("cx"));
+        // The agent itself, or started by name through a runner.
+        assert_eq!(launcher_of("claude", "claude"), None);
+        assert_eq!(launcher_of("/Users/me/.local/bin/claude --resume x", "claude"), None);
+        assert_eq!(launcher_of("npx @anthropic-ai/claude-code", "claude"), None);
+        assert_eq!(launcher_of("env X=1 claude", "claude"), None);
+        assert_eq!(launcher_of("cd /tmp", "claude"), None);
+        assert_eq!(launcher_of("$(which ccc)", "claude"), None);
+
+        let mut r = Resume { agent: "claude".into(), session_id: SID.into(), cwd: None, launcher: Some("ccc".into()) };
+        assert_eq!(r.command(None, None), format!("ccc --resume {SID}"));
+        // The setting wins; one without {id} is ignored.
+        assert_eq!(r.command(None, Some("cc2 -r {id}")), format!("cc2 -r {SID}"));
+        assert_eq!(r.command(None, Some("cc2")), format!("ccc --resume {SID}"));
+        r.launcher = None;
+        assert_eq!(r.command(None, Some("  ")), format!("claude --resume {SID}"));
+    }
+
+    #[test]
+    fn only_a_fresh_start_teaches_the_launcher() {
+        let start = |source: &str| json!({ "hook_event_name": "SessionStart", "source": source });
+        assert!(Resume::is_launch(&start("startup")) && Resume::is_launch(&start("resume")));
+        assert!(!Resume::is_launch(&start("clear")) && !Resume::is_launch(&start("compact")));
+        assert!(!Resume::is_launch(&json!({ "hook_event_name": "UserPromptSubmit" })));
+    }
+
+    #[test]
     fn round_trips_through_the_container() {
-        let r = Resume { agent: "claude".into(), session_id: SID.into(), cwd: None };
+        let r = Resume { agent: "claude".into(), session_id: SID.into(), cwd: None, launcher: None };
         let mut extra = serde_json::Map::new();
         extra.insert(KEY.into(), r.to_value());
         assert_eq!(Resume::load(&extra), Some(r));

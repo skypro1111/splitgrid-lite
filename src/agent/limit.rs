@@ -1,19 +1,21 @@
 //! Auto-continue after Claude Code's usage limit (Settings → Agent integrations).
 //!
-//! When Claude hits its 5-hour limit it stops with "You've hit your 5-hour
-//! limit · resets 11:40pm (Europe/Kiev)" and waits for the user. With the
-//! setting on, a terminal whose foreground job is `claude` and whose latest
-//! output is that message gets `continue` typed into it once the reset time
-//! has passed: once per message, never while the message isn't on screen.
+//! When Claude hits its 5-hour limit, the turn ends with a StopFailure hook:
+//! `error: "rate_limit"`, and the message it shows ("You've hit your session
+//! limit · resets 11:40pm (Europe/Kiev)") as `last_assistant_message`. With
+//! the setting on, `continue` is typed into that terminal a minute after the
+//! reset (AppView::on_limit_hook): from the hook, not from what is on screen,
+//! so output that merely quotes such a message never sets it off.
 //!
 //! Only a clock time is read (a weekly limit says a date, "resets Dec 2,
-//! 3pm", and is left alone), in this Mac's time zone, which is the one Claude
-//! prints.
+//! 3pm", and is left alone; a passing 429 says none), in this Mac's time
+//! zone, which is the one Claude prints.
 
 use std::sync::LazyLock;
 
 use chrono::{Duration, NaiveDateTime, NaiveTime};
 use regex::Regex;
+use serde_json::Value;
 
 pub const SETTING: &str = "agentAutoContinue";
 /// What is typed once the limit has reset.
@@ -22,26 +24,15 @@ pub const MESSAGE: &str = "continue";
 const MARGIN: Duration = Duration::seconds(60);
 /// A limit window: a reset is never further ahead than this from when it was printed.
 const WINDOW: Duration = Duration::hours(5);
-/// How far up from the bottom of the screen the message counts as the latest output
-/// (Claude's prompt box, status line and teammate list sit below it).
-const BOTTOM_ROWS: usize = 24;
 
 static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:\bhit your\b.*?\blimit\b|\busage limit reached\b).*?\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?m\b)?").unwrap()
 });
 
-/// A limit message on screen: its row's text and the clock time it resets at.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Found {
-    pub line: String,
-    pub resets: NaiveTime,
-}
-
-/// The lowest limit message among the bottom rows of the screen.
-pub fn find(rows: &[String]) -> Option<Found> {
-    let rows: Vec<&String> = rows.iter().filter(|r| !r.trim().is_empty()).collect();
-    rows.iter().rev().take(BOTTOM_ROWS).find_map(|row| {
-        let c = LIMIT.captures(row)?;
+/// The clock time Claude's limit message says it resets at.
+pub fn reset_time(message: &str) -> Option<NaiveTime> {
+    message.lines().find_map(|line| {
+        let c = LIMIT.captures(line)?;
         let hour: u32 = c[1].parse().ok()?;
         let minute: u32 = c.get(2).map_or(Some(0), |m| m.as_str().parse().ok())?;
         let hour = match c.get(3).map(|m| m.as_str().to_ascii_lowercase()) {
@@ -51,8 +42,32 @@ pub fn find(rows: &[String]) -> Option<Found> {
             None if c.get(2).is_some() => hour,
             None => return None,
         };
-        Some(Found { line: row.trim().to_owned(), resets: NaiveTime::from_hms_opt(hour, minute, 0)? })
+        NaiveTime::from_hms_opt(hour, minute, 0)
     })
+}
+
+/// The reset a hook reports: a StopFailure for the usage limit whose message
+/// names a clock time.
+pub fn from_hook(payload: &Value) -> Option<NaiveTime> {
+    let get = |k: &str| payload.get(k).and_then(Value::as_str);
+    if get("hook_event_name") != Some("StopFailure") || get("error") != Some("rate_limit") {
+        return None;
+    }
+    ["last_assistant_message", "error_details"].into_iter().filter_map(get).find_map(reset_time)
+}
+
+/// Whether a reset due at `due` is still to be answered, `answered` being the
+/// last one this terminal got `continue` for (forgotten after a limit window).
+/// Claude still limited after a `continue` reports the same reset again,
+/// whose time has passed: answering it would type `continue` over and over.
+pub fn worth_waiting(answered: Option<NaiveDateTime>, due: NaiveDateTime, now: NaiveDateTime) -> bool {
+    answered.filter(|a| now < *a + WINDOW).is_none_or(|a| due > a)
+}
+
+/// Whether a hook means the wait is over: the user went on (or cleared, or
+/// quit) before the limit reset. Notifications and the like don't count.
+pub fn ends_wait(payload: &Value) -> bool {
+    matches!(payload.get("hook_event_name").and_then(Value::as_str), Some("UserPromptSubmit" | "SessionStart" | "SessionEnd"))
 }
 
 /// When to type `continue` for a message seen at `now`: the reset time's
@@ -68,44 +83,10 @@ pub fn due(now: NaiveDateTime, resets: NaiveTime) -> NaiveDateTime {
     at + MARGIN
 }
 
-/// One terminal's limit message, from when it was first seen. A done one is
-/// kept for a limit window even if the message goes from the screen for a
-/// moment (a redraw, a tool in the foreground), so it isn't answered twice.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Watch {
-    pub line: String,
-    pub due: NaiveDateTime,
-    pub done: bool,
-}
-
-impl Watch {
-    /// Worth keeping when its terminal no longer shows the message.
-    pub fn keep_unseen(&self, now: NaiveDateTime) -> bool {
-        self.done && now < self.due + WINDOW
-    }
-
-    /// Follow what is on screen now; true when `continue` should be typed.
-    /// `idle`: the agent isn't mid-turn (the user may have continued it already).
-    pub fn step(watch: &mut Option<Watch>, found: Found, now: NaiveDateTime, idle: bool) -> bool {
-        if watch.as_ref().is_none_or(|w| w.line != found.line) {
-            *watch = Some(Watch { line: found.line, due: due(now, found.resets), done: false });
-        }
-        let w = watch.as_mut().expect("set above");
-        if w.done || now < w.due || !idle {
-            return false;
-        }
-        w.done = true;
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rows(text: &str) -> Vec<String> {
-        text.lines().map(str::to_owned).collect()
-    }
+    use serde_json::json;
 
     fn at(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
@@ -117,35 +98,46 @@ mod tests {
 
     #[test]
     fn reads_the_reset_time_of_claudes_limit_messages() {
-        let screen = rows(
-            "▶ Next: agent ns-code-worker (T-3.1536 P1-2) · live: 1 background job\n\n\
-             Message from @ns-code-worker (ctrl+o to expand)\n\
-             ⎿ You've hit your 5-hour limit · resets 11:40pm (Europe/Kiev)\n\
-               /usage-credits to request more usage from your admin.\n\n\
-             > \n",
-        );
-        let found = find(&screen).unwrap();
-        assert_eq!(found.resets, time(23, 40));
-        assert!(found.line.starts_with("⎿ You've hit your 5-hour limit"));
-
-        assert_eq!(find(&rows("Claude usage limit reached. Your limit will reset at 3pm (Europe/Kiev).")).unwrap().resets, time(15, 0));
-        assert_eq!(find(&rows("You've hit your session limit · resets 12am")).unwrap().resets, time(0, 0));
-        assert_eq!(find(&rows("You've hit your 5-hour limit · resets 12:15pm")).unwrap().resets, time(12, 15));
-        assert_eq!(find(&rows("You've hit your limit · resets 23:05")).unwrap().resets, time(23, 5));
+        let msg = "You've hit your 5-hour limit · resets 11:40pm (Europe/Kiev)\n/usage-credits to request more usage from your admin.";
+        assert_eq!(reset_time(msg), Some(time(23, 40)));
+        assert_eq!(reset_time("Claude usage limit reached. Your limit will reset at 3pm (Europe/Kiev)."), Some(time(15, 0)));
+        assert_eq!(reset_time("You've hit your session limit · resets 12am"), Some(time(0, 0)));
+        assert_eq!(reset_time("You've hit your 5-hour limit · resets 12:15pm"), Some(time(12, 15)));
+        assert_eq!(reset_time("You've hit your limit · resets 23:05"), Some(time(23, 5)));
     }
 
     #[test]
     fn leaves_alone_what_is_not_a_clock_reset() {
-        assert_eq!(find(&rows("You've hit your weekly limit · resets Dec 2, 3pm")), None);
-        assert_eq!(find(&rows("You've hit your limit, it resets 2 times a day")), None);
-        assert_eq!(find(&rows("You've hit your limit · resets 13pm")), None);
-        assert_eq!(find(&rows("It resets at 3pm")), None);
-        // Prose about limits, not Claude's message.
-        assert_eq!(find(&rows("the 5-hour limit resets at 3pm for everyone")), None);
-        // Scrolled far up: older output, not where Claude stopped.
-        let mut screen = rows("You've hit your 5-hour limit · resets 11:40pm");
-        screen.extend((0..BOTTOM_ROWS).map(|i| format!("later output {i}")));
-        assert_eq!(find(&screen), None);
+        assert_eq!(reset_time("You've hit your weekly limit · resets Dec 2, 3pm"), None);
+        assert_eq!(reset_time("You've hit your limit, it resets 2 times a day"), None);
+        assert_eq!(reset_time("You've hit your limit · resets 13pm"), None);
+        assert_eq!(reset_time("It resets at 3pm"), None);
+        assert_eq!(reset_time("the 5-hour limit resets at 3pm for everyone"), None);
+    }
+
+    #[test]
+    fn only_a_usage_limit_stop_failure_sets_a_wait() {
+        let hook = |event: &str, error: &str, msg: &str| json!({ "hook_event_name": event, "error": error, "last_assistant_message": msg });
+        let msg = "You've hit your session limit · resets 11:40pm (Europe/Kiev)";
+        assert_eq!(from_hook(&hook("StopFailure", "rate_limit", msg)), Some(time(23, 40)));
+        // A passing 429 names no time; other failures and a plain Stop are not limits.
+        assert_eq!(from_hook(&hook("StopFailure", "rate_limit", "Rate limited, retrying")), None);
+        assert_eq!(from_hook(&hook("StopFailure", "overloaded", msg)), None);
+        assert_eq!(from_hook(&hook("Stop", "", msg)), None, "an agent quoting the message");
+        assert!(ends_wait(&json!({ "hook_event_name": "UserPromptSubmit" })));
+        assert!(!ends_wait(&json!({ "hook_event_name": "Notification" })));
+    }
+
+    #[test]
+    fn a_reset_is_answered_once() {
+        let due = at("2026-11-28 23:41");
+        assert!(worth_waiting(None, due, at("2026-11-28 20:00")));
+        // Still limited after the `continue`: the same reset, now past, comes again.
+        assert!(!worth_waiting(Some(due), due, at("2026-11-28 23:42")));
+        // The next window's limit is answered.
+        assert!(worth_waiting(Some(due), at("2026-11-29 04:41"), at("2026-11-29 00:10")));
+        // A day later the old answer is forgotten.
+        assert!(worth_waiting(Some(due), due + Duration::days(1), at("2026-11-29 23:00")));
     }
 
     #[test]
@@ -153,24 +145,8 @@ mod tests {
         assert_eq!(due(at("2026-11-28 20:10"), time(23, 40)), at("2026-11-28 23:41"));
         // Past midnight.
         assert_eq!(due(at("2026-11-28 22:00"), time(1, 30)), at("2026-11-29 01:31"));
-        // Seen after it reset (the app was closed): due now, not tomorrow.
+        // Seen after it reset: due now, not tomorrow.
         assert_eq!(due(at("2026-11-28 23:50"), time(23, 40)), at("2026-11-28 23:41"));
         assert_eq!(due(at("2026-11-29 00:20"), time(23, 40)), at("2026-11-28 23:41"));
-    }
-
-    #[test]
-    fn types_once_per_message_after_it_resets() {
-        let found = || Found { line: "You've hit your 5-hour limit · resets 11:40pm".into(), resets: time(23, 40) };
-        let mut w = None;
-        assert!(!Watch::step(&mut w, found(), at("2026-11-28 20:00"), true));
-        assert!(!Watch::step(&mut w, found(), at("2026-11-28 23:40"), true));
-        // Working already (the user continued it): wait.
-        assert!(!Watch::step(&mut w, found(), at("2026-11-28 23:41"), false));
-        assert!(Watch::step(&mut w, found(), at("2026-11-28 23:42"), true));
-        assert!(!Watch::step(&mut w, found(), at("2026-11-28 23:45"), true));
-        // Still limited: Claude prints a new message, which is waited for anew.
-        let again = Found { line: "You've hit your 5-hour limit · resets 4:40am".into(), resets: time(4, 40) };
-        assert!(!Watch::step(&mut w, again.clone(), at("2026-11-28 23:46"), true));
-        assert!(Watch::step(&mut w, again, at("2026-11-29 04:41"), true));
     }
 }

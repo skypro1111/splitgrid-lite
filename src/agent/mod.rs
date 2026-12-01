@@ -162,11 +162,18 @@ impl crate::app::AppView {
     /// Keep the agent session a hook reports in its terminal's container
     /// (resume::Resume), saving the workspace only when it changed.
     fn remember_agent_session(&mut self, terminal: &str, payload: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) {
-        let Some(found) = resume::Resume::from_hook(payload, self.attention.session(terminal)) else { return };
+        let Some(mut found) = resume::Resume::from_hook(payload, self.attention.session(terminal)) else { return };
         if self.one_shot_sessions.contains(&found.session_id) {
             return;
         }
         let saved = self.state.workspaces.iter().find_map(|w| w.container(terminal)).and_then(|c| resume::Resume::load(&c.content.extra));
+        // The launcher: from the line that started a new agent process when it
+        // can be read, else the one this terminal's agent was started with before.
+        let typed = resume::Resume::is_launch(payload).then(|| self.panes.get(terminal).and_then(|p| p.view.read(cx).last_submitted())).flatten();
+        found.launcher = match typed {
+            Some(line) => resume::launcher_of(&line, &found.agent),
+            None => saved.as_ref().filter(|s| s.agent == found.agent).and_then(|s| s.launcher.clone()),
+        };
         if saved.as_ref() == Some(&found) {
             return;
         }
@@ -183,12 +190,71 @@ impl crate::app::AppView {
         self.changed(cx);
     }
 
+    /// Claude stopped at its usage limit: with auto-continue on, type `continue`
+    /// a minute after the reset (agent::limit). A prompt the user sends first,
+    /// a new session or its end call the wait off.
+    fn on_limit_hook(&mut self, terminal: &str, payload: &serde_json::Value, cx: &mut gpui_kit::Context<Self>) {
+        if limit::ends_wait(payload) {
+            if self.limit_waits.remove(terminal).is_some() {
+                log::info!("[auto-continue] term={terminal}: went on before the reset");
+            }
+            return;
+        }
+        let Some(resets) = limit::from_hook(payload) else {
+            if payload.get("error").and_then(serde_json::Value::as_str) == Some("rate_limit") {
+                // Kept for the first real limit: what Claude said, if no reset time was read from it.
+                log::info!("[auto-continue] term={terminal}: rate_limit with no reset time: {:?}", payload.get("last_assistant_message"));
+            }
+            return;
+        };
+        if self.store.app_settings().get(limit::SETTING).and_then(serde_json::Value::as_bool) != Some(true) {
+            return;
+        }
+        let now = chrono::Local::now().naive_local();
+        let due = limit::due(now, resets);
+        if !limit::worth_waiting(self.limit_answered.get(terminal).copied(), due, now) {
+            log::info!("[auto-continue] term={terminal}: the reset at {due} was answered already; leaving it to you");
+            return;
+        }
+        let wait = (due - now).to_std().unwrap_or_default();
+        log::info!("[auto-continue] term={terminal}: usage limit, continuing at {due}");
+        let id = terminal.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.limit_waits.remove(&id);
+                this.limit_answered.insert(id.clone(), due);
+                this.continue_after_limit(&id, cx);
+            });
+        });
+        self.limit_waits.insert(terminal.to_owned(), task);
+    }
+
+    /// The wait is over: `continue` + Enter, if the setting is still on and the
+    /// terminal still runs claude, idle.
+    fn continue_after_limit(&mut self, id: &str, cx: &mut gpui_kit::Context<Self>) {
+        let on = self.store.app_settings().get(limit::SETTING).and_then(serde_json::Value::as_bool) == Some(true);
+        let Some(pane) = self.panes.get(id) else { return };
+        let claude = pane.process.as_ref().is_some_and(|p| p.name == "claude");
+        if !on || !claude || self.attention.is_working(id) {
+            log::info!("[auto-continue] term={id}: skipped (on={on}, claude={claude})");
+            return;
+        }
+        log::info!("[auto-continue] term={id}: usage limit reset, typing {:?}", limit::MESSAGE);
+        pane.view.update(cx, |v, _| {
+            v.paste_text(limit::MESSAGE);
+            // Enter without the command capture recording "continue" as typed by the user.
+            v.write_input(b"\r".to_vec());
+        });
+    }
+
     /// Type a pane's resume command at its shell's prompt (the header's Resume button).
     pub(crate) fn resume_agent_session(&mut self, id: &str, cx: &mut gpui_kit::Context<Self>) {
         let Some(found) = self.state.workspaces.iter().find_map(|w| w.container(id)).and_then(|c| resume::Resume::load(&c.content.extra)) else { return };
         let Some(pane) = self.panes.get(id) else { return };
         let shell_cwd = pane.process.as_ref().and_then(|p| p.cwd.clone());
-        let line = found.command(shell_cwd.as_deref());
+        let template = self.store.app_settings().get(resume::RESUME_SETTING).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let line = found.command(shell_cwd.as_deref(), template.as_deref());
         pane.view.update(cx, |v, cx| v.type_text(&format!("{line}\r"), cx));
         self.focus_pending_now();
         cx.notify();
@@ -289,6 +355,7 @@ impl crate::app::AppView {
                 {
                     let changed = self.attention.on_hook(&terminal, &event, &req_body, now_ms());
                     self.remember_agent_session(&terminal, &req_body, cx);
+                    self.on_limit_hook(&terminal, &req_body, cx);
                     if changed {
                         self.refresh_attention(window, cx);
                     }
