@@ -17,6 +17,7 @@ mod layout_anim;
 mod model;
 mod open_link;
 mod overlay;
+mod picker_layout;
 mod plugin;
 mod procs;
 mod quick_look;

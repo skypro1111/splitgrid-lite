@@ -10,7 +10,8 @@ What it has:
 - tiled workspaces with local and SSH terminals, focus mode and collapsible panes;
 - browser, IDE, SQL and SFTP panes, plus workspace SFTP sync;
 - terminals that outlive the app (a per-user PTY daemon), with a menu-bar list of sessions;
-- agent integrations: the `sg-*` CLIs and skills for Claude Code, plus the browser extension.
+- agent integrations: the `sg-*` CLIs and skills for Claude Code, plus the browser extension;
+- plugin panes: pane types drawn by separate programs (see Plugins below).
 
 macOS only.
 
@@ -67,6 +68,14 @@ Not visible to gpui-agent: the browser pane's page (a WKWebView outside gpui's s
 `sg-browser` for it) and native dialogs. While the tool is attached, prompts draw inside the
 window, and open and save panels are answered with `gpui-agent pick`.
 
+## Plugins
+
+A plugin adds a pane type: a program that draws the pane and answers commands, speaking the protocol in
+`crates/sg-plugin`. Each plugin is a folder with a `plugin.json` and an executable in
+`~/Library/Application Support/SplitGrid/plugins/<id>/`. Plugins are off until switched on in Settings → Plugins
+(which also lists folders that aren't valid plugins, and why). A plugin that is on appears in an empty pane's type
+picker; each open pane runs its own process, and its files go in `plugin-data/<id>/` next to `plugins/`.
+
 ## Layout
 
 | Path | What |
@@ -75,6 +84,7 @@ window, and open and save panels are answered with `gpui-agent pick`.
 | `crates/sg-ptyd` | persistent terminals: the PTY daemon, its protocol and client |
 | `crates/sg-sessions` | the menu-bar helper listing persistent sessions |
 | `crates/sg-history` | opt-in searchable history of Claude Code sessions |
+| `crates/sg-plugin` | plugin panes: the protocol, the plugin SDK and the host session (see its README) |
 | `crates/sql-*` | the SQL pane's drivers (PostgreSQL, MySQL, SQLite, SQL Server) and language tools |
 | `crates/ui-agent` | gpui-agent's in-app server, vendored (Apache-2.0), for the `ui-agent` feature |
 | `vendor/gpui-pre`, `patches/` | gpui-pre with gpui-agent's frame record (see above) |
