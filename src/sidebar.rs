@@ -419,7 +419,9 @@ impl AppView {
                 Some(Row::Shifted(dy)) => d.top(gpui_kit::px(dy)),
                 None => d,
             })
-            .child(canvas(move |b, _, _| { rec.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full())
+            // Pinned to the row's edges: an absolute child without them sits where it would be in the flow
+            // (after the row's padding and content), and the bounds recorded were off by that much.
+            .child(canvas(move |b, _, _| { rec.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().inset_0())
             .on_drag(dragged, move |d, grab, _, cx| {
                 this.update(cx, |this, cx| this.start_ws_sort(&d.id, grab, cx)).ok();
                 cx.new(|_| d.clone())
