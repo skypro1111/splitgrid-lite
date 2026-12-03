@@ -91,7 +91,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 type Reply = Box<dyn FnOnce(Value) + Send>;
 
 struct Waiter {
-    deadline: Instant,
+    /// None: the timeout is too large to represent, i.e. no deadline.
+    deadline: Option<Instant>,
     timeout: Duration,
     reply: Reply,
 }
@@ -110,9 +111,9 @@ struct Life {
 }
 
 struct Sink {
-    on_event: Box<dyn FnMut(Event) + Send>,
-    /// Set right after `Exited`; nothing is delivered afterwards.
-    closed: bool,
+    /// Taken (dropped) right after `Exited`, so whatever the callback captured (a channel sender, say) is released
+    /// and nothing is delivered afterwards.
+    on_event: Option<Box<dyn FnMut(Event) + Send>>,
 }
 
 struct Shared {
@@ -129,9 +130,8 @@ struct Shared {
 
 impl Shared {
     fn emit(&self, ev: Event) {
-        let mut sink = lock(&self.sink);
-        if !sink.closed {
-            (sink.on_event)(ev);
+        if let Some(on_event) = lock(&self.sink).on_event.as_mut() {
+            on_event(ev);
         }
     }
 
@@ -183,7 +183,8 @@ impl Session {
     /// `on_event` is called on this crate's threads, one call at a time, in the order things happened. It must
     /// return quickly and must not block (forward the event to your own executor, e.g. through a channel, and
     /// wake it). It may call [`Session::send`], [`Session::command`], [`Session::take_frame`] or drop the session.
-    /// [`Event::Exited`] is always the last call.
+    /// [`Event::Exited`] is always the last call; `on_event` is dropped right after it, releasing whatever it
+    /// captured.
     pub fn spawn(manifest: &Manifest, mut init: Init, on_event: impl FnMut(Event) + Send + 'static) -> io::Result<Session> {
         init.protocol = PROTOCOL;
         if !init.data_dir.as_os_str().is_empty() {
@@ -208,7 +209,7 @@ impl Session {
             pending: Mutex::new(Pending { next_id: 1, ..Pending::default() }),
             pending_cv: Condvar::new(),
             frames: FrameSlot::default(),
-            sink: Mutex::new(Sink { on_event: Box::new(on_event), closed: false }),
+            sink: Mutex::new(Sink { on_event: Some(Box::new(on_event)) }),
             tail: Mutex::new(VecDeque::new()),
         });
         let (tx, rx) = mpsc::channel();
@@ -216,7 +217,7 @@ impl Session {
 
         if let Err(e) = start_threads(&shared, stdin, stdout, stderr, rx) {
             // The waiter is started last, so it isn't running: reap here. Mute events first.
-            lock(&shared.sink).closed = true;
+            lock(&shared.sink).on_event = None;
             let mut child = lock(&shared.child);
             let _ = child.kill();
             let _ = child.wait();
@@ -229,8 +230,9 @@ impl Session {
     /// arrives are dropped.
     ///
     /// `Init` and `Command` are refused (`InvalidInput`): the session sends `init` itself and commands go through
-    /// [`Session::command`] so their replies can be matched. Fails with `BrokenPipe` once the plugin can no longer
-    /// be written to.
+    /// [`Session::command`] so their replies can be matched. `Ok` means queued, not delivered: once the writer
+    /// has failed to write to a dead or deaf plugin, later sends fail with `BrokenPipe`, but the first send after
+    /// the plugin died may still return `Ok`. Watch for [`Event::Exited`] instead.
     pub fn send(&self, msg: HostMsg) -> io::Result<()> {
         if matches!(msg, HostMsg::Init(_) | HostMsg::Command(_)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "init and commands are sent by the session itself"));
@@ -247,7 +249,8 @@ impl Session {
     /// `{"ok": false, "error": "timeout", ...}` when `timeout` passes first, or
     /// `{"ok": false, "error": "plugin_exited", ...}` when the process ends first (or has already ended, in which
     /// case `on_reply` runs before this returns). Otherwise it runs on one of the session's threads, so it must not
-    /// block. A reply arriving after the timeout is dropped.
+    /// block. A reply arriving after the timeout is dropped. A timeout too large to represent (`Duration::MAX`)
+    /// means no timeout.
     pub fn command_with(
         &self,
         argv: Vec<String>,
@@ -264,7 +267,7 @@ impl Session {
         }
         let id = pending.next_id;
         pending.next_id += 1;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         pending.waiting.insert(id, Waiter { deadline, timeout, reply: Box::new(on_reply) });
         self.shared.pending_cv.notify_all();
         drop(pending);
@@ -430,7 +433,7 @@ fn run_timer(shared: &Shared) {
             return;
         }
         let now = Instant::now();
-        let expired: Vec<u64> = pending.waiting.iter().filter(|(_, w)| w.deadline <= now).map(|(id, _)| *id).collect();
+        let expired: Vec<u64> = pending.waiting.iter().filter(|(_, w)| w.deadline.is_some_and(|d| d <= now)).map(|(id, _)| *id).collect();
         if !expired.is_empty() {
             let waiters: Vec<Waiter> = expired.iter().filter_map(|id| pending.waiting.remove(id)).collect();
             drop(pending);
@@ -440,7 +443,7 @@ fn run_timer(shared: &Shared) {
             pending = lock(&shared.pending);
             continue;
         }
-        pending = match pending.waiting.values().map(|w| w.deadline).min() {
+        pending = match pending.waiting.values().filter_map(|w| w.deadline).min() {
             Some(next) => shared.pending_cv.wait_timeout(pending, next - now).unwrap_or_else(|e| e.into_inner()).0,
             None => shared.pending_cv.wait(pending).unwrap_or_else(|e| e.into_inner()),
         };
@@ -493,8 +496,7 @@ fn wait_child(shared: &Shared, out_done: Receiver<()>, err_done: Receiver<()>) {
     }
     let stderr_tail = lock(&shared.tail).iter().cloned().collect();
     let mut sink = lock(&shared.sink);
-    if !sink.closed {
-        (sink.on_event)(Event::Exited { status, error, stderr_tail });
-        sink.closed = true;
+    if let Some(mut on_event) = sink.on_event.take() {
+        on_event(Event::Exited { status, error, stderr_tail });
     }
 }

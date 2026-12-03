@@ -436,10 +436,11 @@ pub fn read_message<R: Read + ?Sized>(r: &mut R) -> io::Result<Option<Message>> 
     Ok(Some(Message { json, blob }))
 }
 
-/// Reads exactly `len` bytes, growing the buffer as data arrives so a lying header on a short stream can't make us
-/// allocate the whole claimed length up front.
+/// Reads exactly `len` bytes. Up to 64 MiB (a 4K frame is 33 MiB) the buffer is allocated at its exact size up
+/// front; past that it grows as data arrives, so a lying header on a short stream can't make us allocate the whole
+/// claimed length.
 fn read_part<R: Read + ?Sized>(r: &mut R, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(len.min(1 << 20));
+    let mut buf = Vec::with_capacity(len.min(64 << 20));
     r.take(len as u64).read_to_end(&mut buf)?;
     if buf.len() < len {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended inside a message"));

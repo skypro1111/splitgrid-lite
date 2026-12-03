@@ -130,7 +130,8 @@ and no copy**. From gpui-pre 0.3.12:
 - `Window::paint_image` (`src/window.rs`) uploads `data.as_bytes(frame_index)` to the sprite atlas keyed by the
   image's `ImageId`; polychrome atlas textures are `MTLPixelFormat::BGRA8Unorm`
   (`gpui-pre-apple-0.3.12/src/metal_atlas.rs`), and the polychrome sprite pipeline blends with `SourceAlpha` /
-  `OneMinusSourceAlpha` (`metal_renderer.rs`), i.e. straight alpha. Atlas textures are capped at 16384 per side.
+  `OneMinusSourceAlpha` (`metal_renderer.rs`), i.e. straight alpha. Atlas textures are capped at 16384 per side
+  (`MAX_ATLAS_SIZE`), and `AtlasUpload::new` rejects buffers shorter than `width * height * 4`.
 - `paint_surface` / the `surface()` element (`src/elements/surface.rs`) take a `CVPixelBuffer` and the Metal
   renderer requires `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` (`metal_renderer.rs`), which is meant for video,
   not RGB frames — not used.
@@ -156,13 +157,26 @@ let init = Init {
     theme: Theme { /* from Lite's theme, #rrggbb */ ..Theme::default() },
     ..Init::default()                          // `protocol` is set by spawn
 };
-let (tx, rx) = futures::channel::mpsc::unbounded();
+let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
 let session = Session::spawn(&manifest, init, move |ev| { let _ = tx.unbounded_send(ev); })?;
-// In the pane entity: cx.spawn(async move |this, cx| while let Some(ev) = rx.next().await { this.update(cx, |pane, cx| pane.on_event(ev, window?, cx)) })
+
+// In the pane entity's constructor (`window: &mut Window, cx: &mut Context<PluginPane>`), the same pattern as
+// `cx.spawn_in(window, …)` + `this.update_in(cx, |this, window, cx| …)` in src/app.rs:
+let pump = cx.spawn_in(window, async move |this, cx| {
+    use futures::StreamExt as _;
+    while let Some(ev) = rx.next().await {
+        if this.update_in(cx, |pane, window, cx| pane.on_event(ev, window, cx)).is_err() {
+            break; // the pane is gone
+        }
+    }
+    // The channel ends after Event::Exited: the session drops its callback (and `tx`) right after it.
+});
+// Keep `pump` (a gpui::Task) in the pane so it lives as long as the pane.
 ```
 
 `on_event` runs on the session's threads, one call at a time, in order; it must not block — forward and wake your
-executor. `Event::Exited` is always the last event. `session.send(HostMsg::…)` never blocks (a writer thread owns
+executor. `Event::Exited` is always the last event. The session has no handshake timeout: if `Event::Ready` hasn't arrived
+after a few seconds, show an error and drop the session. `session.send(HostMsg::…)` never blocks (a writer thread owns
 the pipe and coalesces queued pointer moves and resizes); it refuses `Init` and `Command`.
 
 Commands: `session.command(argv, cwd, source, timeout)` returns a `std::sync::mpsc::Receiver<Value>` that always
@@ -181,7 +195,7 @@ Add `image = { version = "0.25", default-features = false }` to Lite's dependenc
 
 ```rust
 use std::sync::Arc;
-use gpui::{ObjectFit, RenderImage, img};
+use gpui::{ObjectFit, RenderImage, StyledImage as _, img};
 
 struct PluginPane {
     session: Session,
@@ -189,7 +203,7 @@ struct PluginPane {
     // …
 }
 
-// On Event::Frame (on the gpui thread, with `window` and `cx: &mut Context<PluginPane>`):
+// In PluginPane::on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>), for Event::Frame:
 if let Some(frame) = self.session.take_frame() {          // latest only; older unread frames are already gone
     // frame.format is always Bgra8 and frame.pixels.len() == w*h*4 (validated by the session).
     // `RgbaImage` is just the container type: the bytes are already in gpui's BGRA order. No copy, no conversion.
@@ -203,12 +217,18 @@ if let Some(frame) = self.session.take_frame() {          // latest only; older 
     cx.notify();
 }
 
-// In render(): scale the frame into the body, keeping its aspect ratio.
+// In render(): scale the frame into the body, keeping its aspect ratio (Contain is also img's default).
 div().size_full().children(self.image.clone().map(|i| img(i).size_full().object_fit(ObjectFit::Contain)))
 
 // When the pane closes (or the session is replaced): free the last image too.
-if let Some(old) = self.image.take() { cx.drop_image(old, None) }   // or Some(window) when you have it
+if let Some(old) = self.image.take() { cx.drop_image(old, Some(window)) }
 ```
+
+`App::drop_image(image, current_window)` removes the image from every window in `App.windows`, but the window being
+updated is taken out of that map for the duration of the update (`app.rs`, doc comment of `drop_image`). So inside
+a window update — `on_event` above, a close handler, anything given a `&mut Window` — pass `Some(window)`, or the
+image stays in that window's atlas. Pass `None` only outside any window update, e.g. as a fallback in
+`cx.on_release(|pane, cx| …)` (the pattern of `RetainAllImageCache::new`, `image_cache.rs`).
 
 References: `Window::drop_image` and `App::drop_image` (`gpui-pre-0.3.12/src/window.rs`, `src/app.rs`, "Removes an
 image from the sprite atlas on all windows"); the same replace-then-drop pattern is `RetainAllImageCache` in

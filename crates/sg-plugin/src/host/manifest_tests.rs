@@ -101,6 +101,14 @@ fn not_a_directory_and_missing_manifest() {
 }
 
 #[test]
+fn unreadable_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("forma");
+    fs::create_dir_all(dir.join(MANIFEST_FILE)).unwrap();
+    assert!(matches!(Manifest::load(&dir), Err(ManifestError::Unreadable { .. })));
+}
+
+#[test]
 fn parse_errors() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("forma");

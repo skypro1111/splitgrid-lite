@@ -185,6 +185,19 @@ fn command_round_trip() {
 }
 
 #[test]
+fn huge_timeout_means_no_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let m = install_demo(tmp.path());
+    let (session, _rx) = start(&m, init(tmp.path(), Value::Null));
+    let rx = session.command(vec!["ping".into()], None, Source::Agent, Duration::MAX);
+    assert_eq!(rx.recv_timeout(WAIT).unwrap()["pong"], true);
+    // Still pending when the plugin exits: resolved as plugin_exited.
+    let slow = session.command(vec!["sleep".into(), "60000".into()], None, Source::Agent, Duration::MAX);
+    drop(session);
+    assert_eq!(slow.recv_timeout(WAIT).unwrap()["error"], "plugin_exited");
+}
+
+#[test]
 fn send_refuses_init_and_commands() {
     let tmp = TempDir::new().unwrap();
     let m = install_demo(tmp.path());
@@ -243,8 +256,9 @@ fn crash_resolves_pending_commands_and_reports_exit() {
     assert_eq!(error, None);
     assert!(stderr_tail.iter().any(|l| l.contains("crashing on request")), "{stderr_tail:?}");
     assert!(!session.is_running());
-    // Nothing after Exited, and a command now resolves at once.
-    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    // Nothing after Exited: the callback (and the sender it captured) is dropped, so the channel disconnects even
+    // though the session is still alive. A command now resolves at once.
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
     let body = session.command(vec!["ping".into()], None, Source::Agent, WAIT).try_recv().unwrap();
     assert_eq!(body["error"], "plugin_exited");
 }
