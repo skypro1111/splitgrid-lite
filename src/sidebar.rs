@@ -362,6 +362,8 @@ impl AppView {
                     .custom_name
                     .clone()
                     .or_else(|| pane.and_then(|p| p.process.as_ref()).map(|p| p.name.clone()))
+                    // A plugin pane goes by its plugin's name, not by "plugin".
+                    .or_else(|| self.plugin_name(&c.content, cx))
                     .unwrap_or_else(|| c.content.kind.label().to_lowercase());
                 let dot = if pane.is_some() { ACCENT_GREEN } else { TEXT_MUTED };
                 let activity = self.attention.kinds.get(&c.id).map(|k| (*k, self.attention.unviewed.contains(&c.id)));

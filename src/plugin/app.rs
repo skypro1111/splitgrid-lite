@@ -174,8 +174,18 @@ impl AppView {
             let pane = pane.pane.read(cx);
             return pane.title().map(str::to_owned).unwrap_or_else(|| pane.manifest().name.clone());
         }
-        let name = content.plugin_id().and_then(|pid| super::registry(cx).and_then(|r| r.get(&pid)).map(|m| m.name.clone()));
-        name.or_else(|| content.label.clone()).unwrap_or_else(|| ContentType::Plugin.label().to_owned())
+        self.plugin_name(content, cx).unwrap_or_else(|| ContentType::Plugin.label().to_owned())
+    }
+
+    /// The plugin's own name for a plugin container (the sidebar, collapsed chips): the installed manifest's, else
+    /// the name the container was made with, else the plugin id. None for any other container.
+    pub(crate) fn plugin_name(&self, content: &ContainerContent, cx: &App) -> Option<String> {
+        let id = content.plugin_id();
+        if content.kind != ContentType::Plugin {
+            return None;
+        }
+        let installed = id.as_deref().and_then(|pid| super::registry(cx).and_then(|r| r.get(pid)).map(|m| m.name.clone()));
+        installed.or_else(|| content.label.clone().filter(|l| !l.is_empty())).or(id)
     }
 
     /// The body of a plugin container that has no pane: its plugin is off or missing (or not started yet).

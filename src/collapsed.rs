@@ -56,12 +56,13 @@ impl CollapsedUi {
 
 impl AppView {
     /// "zsh", a custom name, or the pane type; tinted by whether it runs.
-    fn collapsed_label(&self, ws: &Workspace, id: &str) -> (String, Rgba) {
+    fn collapsed_label(&self, ws: &Workspace, id: &str, cx: &App) -> (String, Rgba) {
         let c = ws.container(id);
         let pane = self.panes.get(id);
         let name = c
             .and_then(|c| c.content.custom_name.clone())
             .or_else(|| pane.and_then(|p| p.process.as_ref()).map(|p| p.name.clone()))
+            .or_else(|| c.and_then(|c| self.plugin_name(&c.content, cx)))
             .or_else(|| c.map(|c| c.content.kind.label().to_owned()))
             .unwrap_or_else(|| "pane".into());
         (name, if pane.is_some() { DOT_CONNECTED } else { DOT_CONNECTING })
@@ -75,7 +76,7 @@ impl AppView {
         }
         let more = ids.len().saturating_sub(MAX_CHIPS);
         let chips = ids.iter().take(MAX_CHIPS).map(|id| {
-            let (name, color) = self.collapsed_label(ws, id);
+            let (name, color) = self.collapsed_label(ws, id, cx);
             let (h_id, c_id, rec_id, rec) = (id.clone(), id.clone(), id.clone(), self.collapsed_ui.chips.clone());
             let previewing = self.collapsed_ui.preview.as_deref() == Some(id.as_str());
             div()
@@ -207,7 +208,7 @@ impl AppView {
         let id = self.collapsed_ui.preview.clone()?;
         let at = self.collapsed_ui.anchor()?;
         let ws = self.state.workspaces.iter().find(|w| w.is_collapsed(&id))?;
-        let (name, color) = self.collapsed_label(ws, &id);
+        let (name, color) = self.collapsed_label(ws, &id, cx);
         let pane = self.panes.get(&id);
         let cwd = pane
             .and_then(|p| p.process.as_ref())
