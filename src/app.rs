@@ -211,6 +211,8 @@ pub struct AppView {
     pub(crate) grid_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The sidebar's width tween while it collapses or expands: (from, start).
     pub(crate) sidebar_anim: Option<(f32, std::time::Instant)>,
+    /// A workspace row being dragged to a new place in the sidebar, or settling there (sidebar_sort.rs).
+    pub(crate) ws_sort: Option<crate::sidebar_sort::WsSort>,
     /// Splits growing and closes shrinking (layout_anim.rs), render-only.
     pub(crate) layout_anim: crate::layout_anim::LayoutAnim,
 
@@ -407,6 +409,7 @@ impl AppView {
             ws_row_bounds: Default::default(),
             grid_bounds: Default::default(),
             sidebar_anim: None,
+            ws_sort: None,
             layout_anim: Default::default(),
             popover: None,
             snippets: crate::commands::SnippetsUi::new(window, cx),
@@ -1826,6 +1829,7 @@ impl Render for AppView {
         let sync_settings = self.render_sync_settings(window, cx);
         let dragging = matches!(self.drag, Some(Drag::Split { .. } | Drag::Sidebar | Drag::Pane { active: true, .. }));
         let pane_drag = self.render_pane_drag(cx);
+        let ws_sort_lift = self.render_ws_sort_lift(cx);
         let procs_overlay = self.render_procs_overlay(window, cx);
 
         div()
@@ -1875,6 +1879,7 @@ impl Render for AppView {
             .children(editor)
             .children(sync_settings)
             .children(pane_drag)
+            .children(ws_sort_lift)
             .children(procs_overlay)
     }
 }
