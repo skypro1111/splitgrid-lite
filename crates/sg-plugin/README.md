@@ -281,3 +281,10 @@ answers: `ping`, `echo <args…>`, `color [#rrggbb]` (persisted via `state`, res
 `title <text…>`, `size`, `sleep <ms>`, `crash` (exit status 3), `print` (stray `println!`, then a normal reply).
 To use it as a fixture, copy `env!("CARGO_BIN_EXE_sg-plugin-demo")` into a temp plugin folder (a symlink would be
 refused as leaving the folder) next to a `plugin.json` — see `tests/session.rs::install_demo`.
+
+## Licence
+
+This crate is licensed under either of the MIT licence (`LICENSE-MIT`) or the Apache Licence 2.0
+(`LICENSE-APACHE`), at your option, unlike the rest of the repository, which is AGPL-3.0-or-later. A plugin is a
+separate program that talks to Lite over a pipe: it may be closed source, sold, or under any licence its author
+picks. Only the code a plugin itself links (such as a GPL engine) constrains it.

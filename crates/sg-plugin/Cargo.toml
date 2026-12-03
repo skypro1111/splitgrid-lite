@@ -3,6 +3,9 @@ name = "sg-plugin"
 version = "0.1.0"
 edition = "2024"
 publish = false
+# Unlike the rest of this repository (AGPL-3.0-or-later): plugin authors may do anything with the contract,
+# including closed-source plugins. See LICENSE-MIT and LICENSE-APACHE in this folder.
+license = "MIT OR Apache-2.0"
 description = "SplitGrid Lite plugin panes: the wire protocol, the plugin-side SDK and the host-side session (std only)."
 
 [lib]

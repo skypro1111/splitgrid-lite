@@ -4,7 +4,9 @@ A native macOS port of SplitGrid, the workspace terminal manager, written in Rus
 [gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui) (through `gpui-kit`).
 It reads and writes the same workspace files and data directory as the Electron app.
 
-Licensed under the GNU AGPL v3 or later (see `LICENSE`), as SplitGrid is.
+Licensed under the GNU AGPL v3 or later (see `LICENSE`), as SplitGrid is. The plugin contract
+crate, `crates/sg-plugin`, is the exception: MIT or Apache-2.0, so plugins can be written
+under any licence.
 
 What it has:
 - tiled workspaces with local and SSH terminals, focus mode and collapsible panes;
