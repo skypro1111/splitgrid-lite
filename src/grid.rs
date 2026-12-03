@@ -16,11 +16,11 @@ use crate::theme::*;
 
 /// The splitter's hit area; its line is drawn centred in it.
 const HANDLE: f32 = 6.;
-const PANE_PADDING: f32 = 8.;
+pub(crate) const PANE_PADDING: f32 = 8.;
 /// Above the header there is less: the header reads as everything from the pane's top edge down to its bottom
 /// line, so its buttons sit in the middle of that (their centre is as far from the top edge as from the line).
-const PANE_PADDING_TOP: f32 = 1.;
-const HEADER_H: f32 = 32.;
+pub(crate) const PANE_PADDING_TOP: f32 = 1.;
+pub(crate) const HEADER_H: f32 = 32.;
 
 /// `/Users/me/x` → `~/x`.
 pub fn tilde(path: &str) -> String {
@@ -403,6 +403,7 @@ impl AppView {
                 let title = self.browser_panes.get(id).map(|e| e.pane.read(cx).title()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Browser".into());
                 (title.into(), true, String::new(), None)
             }
+            ContentType::Plugin => (self.plugin_title(id, content, cx).into(), true, String::new(), None),
             ContentType::Sftp => {
                 let title = match self.sftp_panes.get(id) {
                     Some((pane, _)) => pane.read(cx).title(),
@@ -588,6 +589,10 @@ impl AppView {
             (ContentType::Sftp, _) => match self.sftp_panes.get(id) {
                 Some((pane, _)) => pane.clone().into_any_element(),
                 None => self.render_ssh_picker(id, true, window, cx),
+            },
+            (ContentType::Plugin, _) => match self.plugin_pane(id) {
+                Some(pane) => pane.into_any_element(),
+                None => self.render_plugin_placeholder(id, content, cx),
             },
             _ if ssh_state.is_some() => ssh_state.unwrap(),
             (_, Some(p)) => p.view.clone().into_any_element(),

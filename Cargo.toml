@@ -72,6 +72,12 @@ rust_xlsxwriter = { version = "0.102", default-features = false }
 sg-history = { path = "crates/sg-history" }
 # Persistent terminals (src/ptyd.rs): the splitgrid-ptyd protocol and client.
 sg-ptyd = { path = "crates/sg-ptyd" }
+# Plugin panes (src/plugin/): manifests, discovery and the plugin process session.
+sg-plugin = { path = "crates/sg-plugin" }
+# Plugin frames become gpui RenderImages, which hold `image::Frame`s (the same 0.25 line gpui uses).
+image = { version = "0.25", default-features = false }
+# A plugin pane's latest frame as PNG for agents (already in the tree through `image`).
+png = "0.18"
 
 # Development aid, off by default and never in release bundles (scripts/bundle.sh checks):
 # lets the gpui-agent command line see and drive this build (src/ui_agent_host.rs,

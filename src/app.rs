@@ -67,6 +67,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
         KeyBinding::new("tab", NoAction, Some("ResultGrid")),
         KeyBinding::new("shift-tab", NoAction, Some("ResultGrid")),
+        // A plugin pane gets every key its bindings don't claim, Tab included (plugin/pane.rs).
+        KeyBinding::new("tab", NoAction, Some("PluginPane")),
+        KeyBinding::new("shift-tab", NoAction, Some("PluginPane")),
         // Only from a terminal: in the notes or a text field ⌘W must not close a pane.
         KeyBinding::new("cmd-w", ClosePane, Some("Terminal")),
         KeyBinding::new("cmd-n", NewWorkspace, None),
@@ -268,6 +271,10 @@ pub struct AppView {
     pub(crate) sql_panes: HashMap<String, (Entity<crate::sql_pane::SqlPane>, Subscription)>,
     /// Browser panes of every workspace in this window (browser/panes.rs).
     pub(crate) browser_panes: HashMap<String, crate::browser::panes::Entry>,
+    /// Plugin panes by container id, and when the plugins were last looked at (plugin/app.rs).
+    pub(crate) plugins: crate::plugin::app::PluginPanes,
+    /// Each type picker's measured body (unscaled px) by container id, for laying out its tiles (ssh_ui.rs).
+    pub(crate) picker_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
     pub(crate) settings_tab: Option<crate::settings::SettingsTab>,
     pub(crate) manager: crate::settings::ManagerState,
     /// The agent bridge (receiver port, token, switches); None when it couldn't start.
@@ -307,6 +314,8 @@ impl AppView {
         })
         .detach();
         let state = load_state(&store, &env_id);
+        // The plugins registry is app-wide; the first window reads the plugins folder.
+        crate::plugin::init(&store, cx);
 
         let notes = cx.new(|cx| TextareaState::new(window, cx).placeholder("Next steps, reminders, anything…"));
         let todo_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a task…  (Enter)"));
@@ -446,6 +455,8 @@ impl AppView {
             ide_sftp_runs: HashMap::new(),
             sql_panes: HashMap::new(),
             browser_panes: HashMap::new(),
+            plugins: Default::default(),
+            picker_sizes: Default::default(),
             settings_tab: match std::env::var("SPLITGRID_DEBUG_OPEN").as_deref() {
                 Ok("settings") => Some(crate::settings::SettingsTab::Ssh),
                 Ok("skills") => Some(crate::settings::SettingsTab::Skills),
@@ -1492,6 +1503,9 @@ impl AppView {
         } else if let Some(entry) = self.browser_panes.get(&id) {
             let pane = entry.pane.clone();
             window.defer(cx, move |window, cx| pane.update(cx, |p, cx| p.focus_page(window, cx)));
+        } else if let Some(pane) = self.plugin_pane(&id) {
+            let handle = pane.read(cx).focus_handle().clone();
+            window.defer(cx, move |window, cx| handle.focus(window, cx));
         }
     }
 
@@ -1802,6 +1816,7 @@ fn load_state(store: &Store, env: &str) -> WorkspaceState {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_panes(window, cx);
+        self.ensure_plugin_panes(window, cx);
         self.ensure_proc_poll(cx);
         if self.settings_tab == Some(crate::settings::SettingsTab::General) {
             self.ensure_appearance_controls(window, cx);
