@@ -1,7 +1,7 @@
 //! The pure parts of a plugin pane: gpui input → protocol messages, where a frame goes in the body, the cursor,
 //! Lite's colours for `init`, and the PNG of a frame. No gpui state, so all of it is unit-tested.
 
-use gpui_kit::{Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, Rgba, ScrollDelta, point, px, size};
+use gpui_kit::{Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, RenderImage, Rgba, ScrollDelta, point, px, size};
 use sg_plugin::proto;
 
 /// gpui's modifier keys → the protocol's (⌘ is `cmd`).
@@ -104,6 +104,19 @@ pub fn theme() -> proto::Theme {
     }
 }
 
+/// A plugin frame (validated by the session: BGRA, `w*h*4` bytes) as gpui's image, with no conversion and no copy:
+/// `RgbaImage` is only the container, the bytes stay in the BGRA order gpui's atlas takes.
+pub fn render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<RenderImage> {
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
+    Some(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
+/// A frame shown by [`render_image`] as a PNG, at its own resolution.
+pub fn image_png(image: &RenderImage) -> Option<Vec<u8>> {
+    let size = image.size(0);
+    bgra_to_png(size.width.0 as u32, size.height.0 as u32, image.as_bytes(0)?)
+}
+
 /// A BGRA frame (straight alpha, tightly packed) as a PNG. None when the buffer doesn't match the size.
 pub fn bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || bgra.len() != sg_plugin::proto::frame_len(width, height)? {
@@ -129,7 +142,7 @@ mod tests {
     use gpui_kit::{Bounds, CursorStyle, Modifiers, MouseButton, NavigationDirection, ScrollDelta, point, px, size};
     use sg_plugin::proto;
 
-    use super::{bgra_to_png, button, cursor, fit_contain, hex_color, is_dark, key_name, local, modifiers, parse_hex_color, scroll, typed_text};
+    use super::{bgra_to_png, button, cursor, fit_contain, hex_color, image_png, is_dark, key_name, local, modifiers, parse_hex_color, render_image, scroll, typed_text};
     use crate::theme::hex;
 
     #[test]
@@ -224,6 +237,11 @@ mod tests {
         assert_eq!((info.width, info.height, info.color_type), (2, 1, png::ColorType::Rgba));
         assert_eq!(&buf[..8], &[0, 0, 255, 255, 255, 0, 0, 128]);
         assert!(bgra_to_png(2, 2, &bgra).is_none(), "wrong length");
+        // Through gpui's image, as a pane holds it: the same bytes come back out.
+        let shown = render_image(2, 1, bgra.to_vec()).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap(), &bgra, "no conversion on the way in");
+        assert_eq!(image_png(&shown).unwrap(), bgra_to_png(2, 1, &bgra).unwrap());
+        assert!(render_image(2, 2, bgra.to_vec()).is_none(), "wrong length");
         assert!(bgra_to_png(0, 1, &[]).is_none());
     }
 }

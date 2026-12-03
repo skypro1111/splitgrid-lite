@@ -209,19 +209,13 @@ impl PluginPane {
     /// The latest frame as a PNG, at the frame's own resolution. Encodes on the calling thread; see
     /// [`PluginPane::frame_png_task`] for large frames.
     pub fn frame_png(&self) -> Option<Vec<u8>> {
-        let image = self.image.as_ref()?;
-        let size = image.size(0);
-        input::bgra_to_png(size.width.0 as u32, size.height.0 as u32, image.as_bytes(0)?)
+        input::image_png(self.image.as_deref()?)
     }
 
     /// [`PluginPane::frame_png`] on a background thread.
     pub fn frame_png_task(&self, cx: &App) -> Task<Option<Vec<u8>>> {
         let image = self.image.clone();
-        cx.background_executor().spawn(async move {
-            let image = image?;
-            let size = image.size(0);
-            input::bgra_to_png(size.width.0 as u32, size.height.0 as u32, image.as_bytes(0)?)
-        })
+        cx.background_executor().spawn(async move { input::image_png(image.as_deref()?) })
     }
 
     /// Stop the plugin (if running) and start it again, with its last state.
@@ -354,10 +348,8 @@ impl PluginPane {
             }
             Event::Frame => {
                 let Some(frame) = self.session.as_ref().and_then(Session::take_frame) else { return };
-                // Validated by the session: BGRA, w*h*4 bytes. `RgbaImage` is just the container; the bytes stay
-                // in gpui's BGRA order.
-                let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels) else { return };
-                let new = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+                let Some(new) = input::render_image(frame.width, frame.height, frame.pixels) else { return };
+                let new = Arc::new(new);
                 if let Some(old) = self.image.replace(new) {
                     cx.drop_image(old, Some(window));
                 }
@@ -475,16 +467,19 @@ impl PluginPane {
         }
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, origin: Point<Pixels>, inside: bool) {
+    /// True when this move finished a drag whose up never arrived.
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, origin: Point<Pixels>, inside: bool) -> bool {
+        let mut ended = false;
         if let Some(held) = self.pointer.pressed {
             if ev.pressed_button.is_none() {
                 // Released where no up reached the window (outside it): finish the drag here.
                 self.pointer.pressed = None;
                 self.mouse(proto::MouseKind::Up, ev.position, origin, input::button(held), 1, &ev.modifiers);
+                ended = true;
             } else {
                 self.pointer.inside = inside;
                 self.mouse(proto::MouseKind::Move, ev.position, origin, input::button(held), 0, &ev.modifiers);
-                return;
+                return false;
             }
         }
         if inside {
@@ -494,6 +489,7 @@ impl PluginPane {
             self.pointer.inside = false;
             self.mouse(proto::MouseKind::Leave, ev.position, origin, proto::MouseButton::None, 0, &ev.modifiers);
         }
+        ended
     }
 
     fn on_scroll(&self, ev: &ScrollEvent, origin: Point<Pixels>) {
@@ -606,14 +602,16 @@ impl PluginPane {
                 let id = hitbox.id;
                 let (e, h) = (entity.clone(), hitbox.clone());
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && h.is_hovered(window) {
+                    // Geometry too: a capture left over from a drag makes the surface "hovered" everywhere.
+                    if phase == DispatchPhase::Bubble && bounds.contains(&ev.position) && h.is_hovered(window) {
                         let _ = e.update(cx, |pane, cx| pane.on_mouse_down(ev, origin, id, window, cx));
                     }
                 });
-                let e = entity.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                let (e, h) = (entity.clone(), hitbox.clone());
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
-                        let inside = bounds.contains(&ev.position);
+                        // Hover too: an up over Settings or a popover covering the pane isn't the plugin's.
+                        let inside = bounds.contains(&ev.position) && h.is_hovered(window);
                         let _ = e.update(cx, |pane, _| pane.on_mouse_up(ev, origin, inside));
                     }
                 });
@@ -622,7 +620,11 @@ impl PluginPane {
                     if phase == DispatchPhase::Bubble {
                         // Geometry too: while the pointer is captured the surface counts as hovered everywhere.
                         let inside = bounds.contains(&ev.position) && h.is_hovered(window);
-                        let _ = e.update(cx, |pane, _| pane.on_mouse_move(ev, origin, inside));
+                        let ended = e.update(cx, |pane, _| pane.on_mouse_move(ev, origin, inside)).unwrap_or(false);
+                        // The up never reached the window, so gpui keeps the capture: let it go.
+                        if ended && window.captured_hitbox() == Some(h.id) {
+                            window.release_pointer();
+                        }
                     }
                 });
                 let (e, h) = (entity, hitbox);
