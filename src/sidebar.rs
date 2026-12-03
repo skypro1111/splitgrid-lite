@@ -10,7 +10,7 @@ use crate::ui::px;
 use crate::app::{AppView, Drag, PopoverKind, Renaming, SIDEBAR_COLLAPSED};
 use crate::assets::icon;
 use crate::model::workspace::{TodoStatus, Workspace};
-use crate::sidebar_sort::{Row, Slot, WsSort};
+use crate::sidebar_sort::{Row, Slot, WsSort, edge_scroll};
 use crate::agent::attention::Kind;
 use crate::theme::*;
 use std::time::{Duration, Instant};
@@ -242,10 +242,13 @@ impl AppView {
             .overflow_y_scroll()
             .map(|d| if collapsed { d.px(px(4.)).pb(px(8.)) } else { d.px(px(8.)).pb(px(8.)) })
             // A dragged workspace row follows the pointer wherever it goes, not only over the list.
-            .on_drag_move::<DraggedWorkspace>(cx.listener(|this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| this.ws_sort_move(ev.event.position.y, ev.bounds, cx)))
+            .track_scroll(&self.ws_list_scroll)
+            .on_drag_move::<DraggedWorkspace>(cx.listener(|this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| this.ws_sort_move(ev.event.position.y, cx)))
             .children(rows)
             .child(div().mt(px(8.)).pt(px(8.)).border_t_1().border_color(border()))
             .child(add)
+            // Last, so above the rows; inside the list, so it scrolls and is clipped with them.
+            .children(self.render_ws_sort_lift(cx))
             .into_any_element()
     }
 
@@ -424,18 +427,24 @@ impl AppView {
             .when(pane_over, |d| d.child(crate::grid::drop_target_frame()))
     }
 
+    /// A height in the window as a distance down the workspace list's content (whatever its scroll).
+    fn ws_list_y(&self, y: Pixels) -> f32 {
+        f32::from(y - self.ws_list_scroll.bounds().top() - self.ws_list_scroll.offset().y)
+    }
+
     /// A workspace row was picked up, `grab` from its top-left corner: remember where every row is now.
     fn start_ws_sort(&mut self, id: &str, grab: Point<Pixels>, cx: &mut Context<Self>) {
         let (bounds, now) = (self.ws_row_bounds.borrow(), Instant::now());
+        let list_left = self.ws_list_scroll.bounds().left();
         // Rows still gliding after the last sort are recorded off their places: take that off.
         let gliding = |id: &str| match self.ws_sort.as_ref().and_then(|s| s.row(id, now)) {
             Some(Row::Shifted(dy)) => dy,
             _ => 0.,
         };
-        let slot = |id: &str| bounds.get(id).map(|b| Slot { top: f32::from(b.top()) - gliding(id), height: f32::from(b.size.height) });
+        let slot = |id: &str| bounds.get(id).map(|b| Slot { top: self.ws_list_y(b.top()) - gliding(id), height: f32::from(b.size.height) });
         let rows: Option<Vec<(String, Slot)>> = self.state.workspaces.iter().map(|w| slot(&w.id).map(|s| (w.id.clone(), s))).collect();
         let sort = match (rows, bounds.get(id)) {
-            (Some(rows), Some(own)) => WsSort::begin(id, rows, f32::from(own.left()), f32::from(own.size.width), f32::from(grab.y), now),
+            (Some(rows), Some(own)) => WsSort::begin(id, rows, f32::from(own.left() - list_left), f32::from(own.size.width), f32::from(grab.y), now),
             // A row without bounds (it is being renamed): nothing to sort against.
             _ => None,
         };
@@ -444,20 +453,35 @@ impl AppView {
         cx.notify();
     }
 
-    /// The pointer moved with a row held; `list` is the part of the list that shows.
-    fn ws_sort_move(&mut self, y: Pixels, list: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// The pointer moved with a row held.
+    fn ws_sort_move(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let y = self.ws_list_y(y);
         if let Some(sort) = &mut self.ws_sort {
-            sort.pointer(f32::from(y), (f32::from(list.top()), f32::from(list.bottom())), Instant::now());
+            sort.pointer(y, Instant::now());
             cx.notify();
         }
     }
 
     /// Once per frame, before the list is drawn: notice that the drag has ended (wherever the button was let
-    /// go, outside the window included), keep frames coming while rows slide, and forget a sort that has
-    /// settled or whose list changed under it.
+    /// go, outside the window included), scroll the list under a row held near its edge, keep frames coming
+    /// while anything moves, and forget a sort that has settled or whose list changed under it.
     fn settle_ws_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sort) = &self.ws_sort else { return };
         let now = Instant::now();
+        if self.ws_sort.as_ref().is_some_and(|s| s.held()) && cx.has_active_drag() {
+            let (list, pointer) = (self.ws_list_scroll.bounds(), window.mouse_position().y);
+            let speed = edge_scroll(f32::from(pointer), f32::from(list.top()), f32::from(list.bottom()));
+            let step = self.ws_sort.as_mut().map_or(0., |s| s.scroll_step(speed, now));
+            if speed != 0. {
+                let (offset, most) = (self.ws_list_scroll.offset(), self.ws_list_scroll.max_offset().y);
+                self.ws_list_scroll.set_offset(point(offset.x, (offset.y - gpui_kit::px(step)).clamp(-most, gpui_kit::px(0.))));
+                let y = self.ws_list_y(pointer);
+                if let Some(sort) = &mut self.ws_sort {
+                    sort.pointer(y, now);
+                }
+                window.request_animation_frame();
+            }
+        }
+        let Some(sort) = &self.ws_sort else { return };
         if sort.settled(now) || !sort.matches(self.state.workspaces.iter().map(|w| w.id.as_str())) {
             self.ws_sort = None;
             return;
@@ -486,9 +510,10 @@ impl AppView {
         cx.notify();
     }
 
-    /// The dragged workspace row itself, above the list at the pointer's height (and, once let go, gliding into
-    /// its place). Its buttons are out of reach under a cover.
-    pub(crate) fn render_ws_sort_lift(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The dragged workspace row itself, above the list's rows at the pointer's height (and, once let go,
+    /// gliding into its place). A child of the list, placed down its content. Its buttons are out of reach
+    /// under a cover.
+    fn render_ws_sort_lift(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sort = self.ws_sort.as_ref()?;
         let (ix, ws) = self.state.workspaces.iter().enumerate().find(|(_, w)| w.id == sort.id)?;
         let active = self.state.active_workspace_id.as_deref() == Some(ws.id.as_str());

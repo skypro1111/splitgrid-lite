@@ -3,10 +3,13 @@
 //! glides into place.
 //!
 //! It is all drawing until the release: the workspace order changes once, when the drag ends. The maths works
-//! on the rows' places as they were when the row was picked up (`Slot`s, in window pixels); what is drawn since
-//! then is those places plus an offset per row, so a row that has slid away doesn't move the target under the
-//! pointer. On release the order changes and every offset is re-based onto the new places in the same frame
-//! (the row is drawn where it was), then eases to nothing.
+//! on the rows' places as they were when the row was picked up (`Slot`s, in pixels down the list's content,
+//! so scrolling doesn't move them); what is drawn since then is those places plus an offset per row, so a row
+//! that has slid away doesn't move the target under the pointer. On release the order changes and every offset
+//! is re-based onto the new places in the same frame (the row is drawn where it was), then eases to nothing.
+//!
+//! The row can go anywhere from the first row's place to the last one's, also where the list is scrolled out
+//! of view: held near the list's top or bottom edge it scrolls the list ([`edge_scroll`]).
 
 use std::time::{Duration, Instant};
 
@@ -42,14 +45,34 @@ fn gap(slots: &[Slot], from: usize) -> f32 {
     after.or(before).unwrap_or(0.).max(0.)
 }
 
-/// How far the dragged row may be from its own place: it stays within the list, and within the part of the
-/// list that shows (`view`: its top and bottom edge), so a scrolled list doesn't let it out over what is
-/// around the list or up to rows nobody sees.
-fn follow_range(slots: &[Slot], from: usize, view: (f32, f32)) -> (f32, f32) {
+/// How far the dragged row may be from its own place: from the first row's place to the last one's, so every
+/// place can be reached (also by a tall row past a short one) and none beyond them.
+fn follow_range(slots: &[Slot], from: usize) -> (f32, f32) {
     let (first, last, own) = (slots[0], slots[slots.len() - 1], slots[from]);
-    let min = (first.top - own.top).max(view.0 - own.top);
-    let max = (last.bottom() - own.bottom()).min(view.1 - own.bottom());
-    (min, max.max(min))
+    (first.top - own.top, last.bottom() - own.bottom())
+}
+
+/// How near the list's top or bottom edge the pointer starts to scroll it.
+const EDGE_ZONE: f32 = 40.;
+/// The scroll speed at the edge of the zone and at the list's edge (and beyond), pixels a second.
+const EDGE_SPEED: (f32, f32) = (90., 900.);
+
+/// How fast the list scrolls with a row held and the pointer at `y`, the list showing between `top` and
+/// `bottom` (all in window pixels): nothing in the middle, faster the nearer the pointer is to an edge, and
+/// fastest at the edge and past it. Negative scrolls towards the list's start.
+pub fn edge_scroll(y: f32, top: f32, bottom: f32) -> f32 {
+    let zone = EDGE_ZONE.min((bottom - top) / 3.);
+    if zone <= 0. {
+        return 0.;
+    }
+    let speed = |depth: f32| EDGE_SPEED.0 + (EDGE_SPEED.1 - EDGE_SPEED.0) * (depth / zone).clamp(0., 1.);
+    if y < top + zone {
+        -speed(top + zone - y)
+    } else if y > bottom - zone {
+        speed(y - (bottom - zone))
+    } else {
+        0.
+    }
 }
 
 /// Where the row from `from` lands when its top edge is at `top`: it takes the place of each row whose middle
@@ -133,7 +156,7 @@ pub struct Move {
 pub struct WsSort {
     /// The dragged workspace.
     pub id: String,
-    /// The dragged row's left edge and width, for drawing it above the list.
+    /// The dragged row's left edge (from the list's) and width, for drawing it above the rows.
     pub left: f32,
     pub width: f32,
     /// The list's order the offsets are for: as picked up, then (after the release) as reordered.
@@ -151,11 +174,13 @@ pub struct WsSort {
     offsets: Vec<Tween>,
     /// When the drag ended; the offsets ease to nothing from then.
     released: Option<Instant>,
+    /// The last frame the list was scrolled by the held row.
+    scrolled: Option<Instant>,
 }
 
 impl WsSort {
-    /// Pick up row `id`: `rows` is the list in order with each row's place, `grab` how far below the row's top
-    /// edge the pointer is. None when `id` isn't in the list or there is nothing to reorder.
+    /// Pick up row `id`: `rows` is the list in order with each row's place (down the list's content), `grab` how
+    /// far below the row's top edge the pointer is. None when `id` isn't in the list or there is nothing to reorder.
     pub fn begin(id: &str, rows: Vec<(String, Slot)>, left: f32, width: f32, grab: f32, now: Instant) -> Option<Self> {
         let from = rows.iter().position(|(r, _)| r == id)?;
         if rows.len() < 2 {
@@ -163,16 +188,16 @@ impl WsSort {
         }
         let (ids, slots): (Vec<String>, Vec<Slot>) = rows.into_iter().unzip();
         let offsets = vec![Tween::still(0., now); ids.len()];
-        Some(WsSort { id: id.to_owned(), left, width, order: ids.clone(), ids, slots, from, to: from, grab, lift: Tween::still(0., now), offsets, released: None })
+        Some(WsSort { id: id.to_owned(), left, width, order: ids.clone(), ids, slots, from, to: from, grab, lift: Tween::still(0., now), offsets, released: None, scrolled: None })
     }
 
-    /// The pointer is at `y`, and the list shows between `view.0` and `view.1`: the row follows the pointer,
-    /// and the rows it has passed start to make room.
-    pub fn pointer(&mut self, y: f32, view: (f32, f32), now: Instant) {
+    /// The pointer is at `y` down the list's content: the row follows it, and the rows it has passed start to
+    /// make room.
+    pub fn pointer(&mut self, y: f32, now: Instant) {
         if self.released.is_some() {
             return;
         }
-        let (min, max) = follow_range(&self.slots, self.from, view);
+        let (min, max) = follow_range(&self.slots, self.from);
         let dy = (y - self.grab - self.slots[self.from].top).clamp(min, max);
         self.lift = Tween::still(dy, now);
         self.to = target_index(&self.slots, self.from, self.slots[self.from].top + dy);
@@ -180,6 +205,18 @@ impl WsSort {
             let to = shift(&self.slots, self.from, self.to, i);
             self.offsets[i].retarget(to, now);
         }
+    }
+
+    /// How far to scroll the list this frame at `speed` pixels a second ([`edge_scroll`]): the time since the
+    /// last frame that scrolled, nothing on the first one.
+    pub fn scroll_step(&mut self, speed: f32, now: Instant) -> f32 {
+        if speed == 0. || self.released.is_some() {
+            self.scrolled = None;
+            return 0.;
+        }
+        let dt = self.scrolled.map_or(0., |at| now.saturating_duration_since(at).as_secs_f32().min(0.05));
+        self.scrolled = Some(now);
+        speed * dt
     }
 
     /// Whether the row is still held (the drag hasn't ended).
@@ -244,11 +281,8 @@ impl WsSort {
 
 #[cfg(test)]
 mod tests {
-    use super::{Move, Row, SORT_ANIM, Slot, WsSort, landing, shift, target_index};
+    use super::{Move, Row, SORT_ANIM, Slot, WsSort, edge_scroll, landing, shift, target_index};
     use std::time::{Duration, Instant};
-
-    /// A list that shows whole.
-    const ALL: (f32, f32) = (-1e6, 1e6);
 
     /// Rows of the given heights from `top` down, `gap` apart.
     fn column(top: f32, gap: f32, heights: &[f32]) -> Vec<Slot> {
@@ -342,7 +376,7 @@ mod tests {
         assert_eq!(sort.row("other", t0), None);
 
         // Picked up 10px below its top edge; the pointer goes down 30px: the row is 30px down, past w1's middle.
-        sort.pointer(140., ALL, t0);
+        sort.pointer(140., t0);
         assert_eq!(sort.lift_top(t0), 130.);
         assert_eq!(sort.row("w1", t0), Some(Row::Shifted(0.)), "w1 only starts to move");
         assert!(sort.moving(t0));
@@ -356,15 +390,15 @@ mod tests {
 
         // Back up before w1 has arrived: it turns round from where it is, not from the end.
         let mut back = WsSort::begin("w0", named(&slots), 8., 200., 10., t0).unwrap();
-        back.pointer(140., ALL, t0);
-        back.pointer(112., ALL, half);
+        back.pointer(140., t0);
+        back.pointer(112., half);
         assert_eq!(back.row("w1", half), Some(Row::Shifted(mid)));
         assert_eq!(back.row("w1", half + SORT_ANIM), Some(Row::Shifted(0.)));
 
         // The row never leaves the list.
-        sort.pointer(5000., ALL, end);
+        sort.pointer(5000., end);
         assert_eq!(sort.lift_top(end), 186.);
-        sort.pointer(-5000., ALL, end);
+        sort.pointer(-5000., end);
         assert_eq!(sort.lift_top(end), 100.);
     }
 
@@ -374,7 +408,7 @@ mod tests {
         let t0 = Instant::now();
         let mut sort = WsSort::begin("w0", named(&slots), 8., 200., 0., t0).unwrap();
         // Dragged 70px down: its bottom (210) is past w1's middle (173), not past w2's (221).
-        sort.pointer(170., ALL, t0);
+        sort.pointer(170., t0);
         let t1 = t0 + Duration::from_millis(80);
         let before = (sort.lift_top(t1), sort.row("w1", t1), sort.row("w2", t1));
         assert!(sort.matches(["w0", "w1", "w2"].into_iter()));
@@ -399,7 +433,7 @@ mod tests {
         assert_eq!(sort.row("w1", end), Some(Row::Shifted(0.)));
         assert_eq!(sort.lift_top(end), 163.);
         // A pointer that still arrives changes nothing.
-        sort.pointer(0., ALL, end);
+        sort.pointer(0., end);
         assert_eq!(sort.lift_top(end), 163.);
     }
 
@@ -408,7 +442,7 @@ mod tests {
         let slots = column(100., 3., &[40., 40.]);
         let t0 = Instant::now();
         let mut sort = WsSort::begin("w1", named(&slots), 8., 200., 5., t0).unwrap();
-        sort.pointer(140., ALL, t0);
+        sort.pointer(140., t0);
         assert_eq!(sort.lift_top(t0), 135.);
         assert_eq!(sort.release(t0), None);
         assert!(sort.matches(["w0", "w1"].into_iter()));
@@ -417,26 +451,50 @@ mod tests {
     }
 
     #[test]
-    fn a_scrolled_list_keeps_the_row_within_what_shows() {
-        // Six 40px rows from y=-60 (two scrolled out above); the list shows from 20 to 150.
-        let slots = column(-60., 3., &[40., 40., 40., 40., 40., 40.]);
+    fn every_place_can_be_reached_whatever_the_heights() {
+        // A tall row among short ones, and a short one among tall ones: the first and the last place both.
+        for heights in [[200., 40., 40., 30.], [40., 200., 180., 220.], [36., 36., 36., 36.]] {
+            let slots = column(0., 3., &heights);
+            for from in 0..heights.len() {
+                let last = heights.len() - 1;
+                let t0 = Instant::now();
+                let mut down = WsSort::begin(&format!("w{from}"), named(&slots), 0., 200., 5., t0).unwrap();
+                down.pointer(1e5, t0);
+                let landed = down.release(t0);
+                assert_eq!(landed.map(|m| m.onto), (from != last).then(|| format!("w{last}")), "{heights:?} from {from} down");
+                let mut up = WsSort::begin(&format!("w{from}"), named(&slots), 0., 200., 5., t0).unwrap();
+                up.pointer(-1e5, t0);
+                assert_eq!(up.release(t0).map(|m| m.onto), (from != 0).then(|| "w0".to_owned()), "{heights:?} from {from} up");
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_scrolls_while_a_row_is_held_near_its_edge() {
+        // The list shows from 100 to 500: nothing in the middle, faster towards an edge, fastest at it and past it.
+        assert_eq!(edge_scroll(300., 100., 500.), 0.);
+        assert_eq!(edge_scroll(141., 100., 500.), 0.);
+        assert_eq!(edge_scroll(459., 100., 500.), 0.);
+        let (near, at, past) = (edge_scroll(470., 100., 500.), edge_scroll(500., 100., 500.), edge_scroll(900., 100., 500.));
+        assert!(near > 90. && near < at && at == past && at == 900., "{near} {at} {past}");
+        assert_eq!(edge_scroll(130., 100., 500.), -edge_scroll(470., 100., 500.));
+        assert_eq!(edge_scroll(-50., 100., 500.), -900.);
+        // A list too short for two full zones still has a still middle.
+        assert_eq!(edge_scroll(130., 100., 160.), 0.);
+        assert!(edge_scroll(105., 100., 160.) < 0. && edge_scroll(155., 100., 160.) > 0.);
+        assert_eq!(edge_scroll(10., 100., 100.), 0.);
+
+        // The distance is the speed times the time since the last scrolled frame.
+        let slots = column(0., 3., &[40., 40.]);
         let t0 = Instant::now();
-        let view = (20., 150.);
-        let mut sort = WsSort::begin("w3", named(&slots), 8., 200., 0., t0).unwrap();
-        assert_eq!(sort.lift_top(t0), 69.);
-        // Up: no higher than the list's top edge, so not onto the rows scrolled out above it.
-        sort.pointer(-500., view, t0);
-        assert_eq!(sort.lift_top(t0), 20.);
-        assert_eq!(sort.release(t0), Some(Move { id: "w3".into(), onto: "w2".into() }), "top at 20: past w2's middle (46) only");
-        // Down: its bottom edge no lower than the list's.
-        let mut sort = WsSort::begin("w3", named(&slots), 8., 200., 0., t0).unwrap();
-        sort.pointer(500., view, t0);
-        assert_eq!(sort.lift_top(t0), 110.);
-        assert_eq!(sort.release(t0), Some(Move { id: "w3".into(), onto: "w4".into() }));
-        // A list that shows less than the row: the row stays at the top edge.
-        let mut sort = WsSort::begin("w3", named(&slots), 8., 200., 0., t0).unwrap();
-        sort.pointer(500., (60., 80.), t0);
-        assert_eq!(sort.lift_top(t0), 60.);
+        let mut sort = WsSort::begin("w0", named(&slots), 0., 200., 0., t0).unwrap();
+        assert_eq!(sort.scroll_step(600., t0), 0., "the first frame only starts the clock");
+        assert!((sort.scroll_step(600., t0 + Duration::from_millis(10)) - 6.).abs() < 1e-3);
+        assert!((sort.scroll_step(600., t0 + Duration::from_millis(1010)) - 30.).abs() < 1e-3, "a long gap counts as one slow frame");
+        assert_eq!(sort.scroll_step(0., t0 + Duration::from_millis(1020)), 0.);
+        assert_eq!(sort.scroll_step(600., t0 + Duration::from_millis(1030)), 0., "and starts again after a pause");
+        sort.release(t0 + Duration::from_millis(1040));
+        assert_eq!(sort.scroll_step(600., t0 + Duration::from_millis(1050)), 0., "not once let go");
     }
 
     #[test]
