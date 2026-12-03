@@ -13,8 +13,8 @@ through `gpui-kit`. See `README.md` for the feature list and the crate layout.
 - **Push only when asked.** An earlier "push" does not carry over to later changes.
 - **Author:** commits use the repo-local GitHub noreply address (already set in `.git/config`). Never commit with a
   personal or work email.
-- **Verification** is unit tests, clippy and build. Don't launch the app, take screenshots or send synthetic input
-  unless the user asks for it.
+- **Verification** is unit tests, clippy and build first. Launching the app (screenshots, synthetic input) is
+  allowed only when the result must be checked and code and tests can't settle it; say why when doing so.
 - **Tests never touch real user state**: not the data dir, `~/.claude`, `~/.codex`, real sessions or real processes.
   Use `tempfile` and synthetic fixtures; never copy real private data (hosts, paths, transcripts) into the repo.
   Read-only `ps` observation is fine.
