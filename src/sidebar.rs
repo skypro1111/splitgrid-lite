@@ -242,7 +242,7 @@ impl AppView {
             .overflow_y_scroll()
             .map(|d| if collapsed { d.px(px(4.)).pb(px(8.)) } else { d.px(px(8.)).pb(px(8.)) })
             // A dragged workspace row follows the pointer wherever it goes, not only over the list.
-            .on_drag_move::<DraggedWorkspace>(cx.listener(|this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| this.ws_sort_move(ev.event.position.y, cx)))
+            .on_drag_move::<DraggedWorkspace>(cx.listener(|this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| this.ws_sort_move(ev.event.position.y, ev.bounds, cx)))
             .children(rows)
             .child(div().mt(px(8.)).pt(px(8.)).border_t_1().border_color(border()))
             .child(add)
@@ -426,11 +426,16 @@ impl AppView {
 
     /// A workspace row was picked up, `grab` from its top-left corner: remember where every row is now.
     fn start_ws_sort(&mut self, id: &str, grab: Point<Pixels>, cx: &mut Context<Self>) {
-        let bounds = self.ws_row_bounds.borrow();
-        let slot = |id: &str| bounds.get(id).map(|b| Slot { top: f32::from(b.top()), height: f32::from(b.size.height) });
+        let (bounds, now) = (self.ws_row_bounds.borrow(), Instant::now());
+        // Rows still gliding after the last sort are recorded off their places: take that off.
+        let gliding = |id: &str| match self.ws_sort.as_ref().and_then(|s| s.row(id, now)) {
+            Some(Row::Shifted(dy)) => dy,
+            _ => 0.,
+        };
+        let slot = |id: &str| bounds.get(id).map(|b| Slot { top: f32::from(b.top()) - gliding(id), height: f32::from(b.size.height) });
         let rows: Option<Vec<(String, Slot)>> = self.state.workspaces.iter().map(|w| slot(&w.id).map(|s| (w.id.clone(), s))).collect();
         let sort = match (rows, bounds.get(id)) {
-            (Some(rows), Some(own)) => WsSort::begin(id, rows, f32::from(own.left()), f32::from(own.size.width), f32::from(grab.y), Instant::now()),
+            (Some(rows), Some(own)) => WsSort::begin(id, rows, f32::from(own.left()), f32::from(own.size.width), f32::from(grab.y), now),
             // A row without bounds (it is being renamed): nothing to sort against.
             _ => None,
         };
@@ -439,9 +444,10 @@ impl AppView {
         cx.notify();
     }
 
-    fn ws_sort_move(&mut self, y: Pixels, cx: &mut Context<Self>) {
+    /// The pointer moved with a row held; `list` is the part of the list that shows.
+    fn ws_sort_move(&mut self, y: Pixels, list: Bounds<Pixels>, cx: &mut Context<Self>) {
         if let Some(sort) = &mut self.ws_sort {
-            sort.pointer(f32::from(y), Instant::now());
+            sort.pointer(f32::from(y), (f32::from(list.top()), f32::from(list.bottom())), Instant::now());
             cx.notify();
         }
     }
