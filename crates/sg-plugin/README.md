@@ -101,6 +101,13 @@ given a `ready` with another version ends the session (`Event::Exited { error: S
 | `command` | `id`, `argv`, `cwd`, `source` (`agent`/`toolbar`/`user`) |
 | `shutdown` | — |
 
+**Scroll.** For `kind: scroll`, `dx` and `dy` are logical pixels (line-based wheels are converted by the host).
+Positive `dy` means the wheel turned towards the user, i.e. scroll down / read further; positive `dx` is the
+same to the right. A 3D view conventionally zooms out on positive `dy`. For every other kind they are 0.
+
+**Pane body.** `size`, and the origin of mouse coordinates, are the area the frame is drawn in: below the
+host's native toolbar strip, when the manifest declares one.
+
 ### Plugin → host
 
 | type | fields |

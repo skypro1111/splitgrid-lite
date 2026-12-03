@@ -165,7 +165,9 @@ pub enum MouseButton {
     None,
 }
 
-/// A mouse event. Coordinates are logical pixels relative to the pane body's top-left corner.
+/// A mouse event. Coordinates are logical pixels relative to the pane body's top-left corner (the area the frame is
+/// drawn in, below the host's toolbar strip). For `scroll`, `dx`/`dy` are logical pixels and positive `dy` means the
+/// wheel turned towards the user (scroll down); for other kinds they are 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mouse {
