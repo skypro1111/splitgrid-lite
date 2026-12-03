@@ -109,16 +109,34 @@ pub fn decide_target(list: &[(String, Option<String>)], me: &str, explicit: Opti
     TargetDecision::None { all: list.iter().map(|(id, _)| id.clone()).collect() }
 }
 
-/// Who owns a pane, as one key: its agent's terminal plus zone name.
+/// The `extra` keys that record which agent owns a pane: one pair per kind of agent-driven pane.
+pub struct OwnerKeys {
+    pub terminal: &'static str,
+    pub zone: &'static str,
+}
+
+pub const BROWSER_OWNER: OwnerKeys = OwnerKeys { terminal: "browserOwnerTerminal", zone: "browserOwnerZone" };
+
+/// Who owns a browser pane, as one key: its agent's terminal plus zone name.
 pub fn owner_key(content: &ContainerContent) -> Option<String> {
-    let terminal = content.extra_str("browserOwnerTerminal")?;
-    let zone = content.extra_str("browserOwnerZone").unwrap_or_else(|| DEFAULT_ZONE.into());
+    owner_key_in(content, &BROWSER_OWNER)
+}
+
+/// [`owner_key`] for any kind of pane, by its owner keys.
+pub fn owner_key_in(content: &ContainerContent, keys: &OwnerKeys) -> Option<String> {
+    let terminal = content.extra_str(keys.terminal)?;
+    let zone = content.extra_str(keys.zone).unwrap_or_else(|| DEFAULT_ZONE.into());
     Some(format!("{terminal}#{zone}"))
 }
 
 fn claim(content: &mut ContainerContent, owner: &ZoneOwner) {
-    content.set_extra_str("browserOwnerTerminal", Some(owner.terminal.clone()));
-    content.set_extra_str("browserOwnerZone", (owner.name != DEFAULT_ZONE).then(|| owner.name.clone()));
+    claim_in(content, owner, &BROWSER_OWNER);
+}
+
+/// Make `owner` the owner of a pane (the main zone is stored as absent, like Electron).
+pub fn claim_in(content: &mut ContainerContent, owner: &ZoneOwner, keys: &OwnerKeys) {
+    content.set_extra_str(keys.terminal, Some(owner.terminal.clone()));
+    content.set_extra_str(keys.zone, (owner.name != DEFAULT_ZONE).then(|| owner.name.clone()));
 }
 
 // ─── Command plans ───────────────────────────────────────────────────────────
@@ -771,20 +789,47 @@ impl AppView {
         }
 
         // A new pane, owned by this agent, in its zone.
-        if let Some(z) = &parsed.zone
+        let mut content = ContainerContent { kind: ContentType::Browser, label: Some("Browser".into()), ..ContainerContent::empty() };
+        content.set_extra_str("browserUrl", Some(url.clone()));
+        content.set_extra_str("browserPartition", Some(crate::browser::DEFAULT_PARTITION.into()));
+        claim(&mut content, owner);
+        let id = match self.place_zone_pane(ws_ix, owner, parsed.zone.as_deref(), parsed.at.as_deref(), parsed.split.as_deref(), content) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        if let Some(pane) = self.open_browser_pane(&id, window, cx) {
+            bridge::mark_navigation(pane.entity_id(), cx);
+        }
+        self.changed(cx);
+        ok(json!({ "surface": id, "url": url, "created": true, "zone": owner.name }))
+    }
+
+    /// Put a new pane (`content`, already claimed by `owner`) in `owner`'s zone of workspace `ws_ix`, beside the
+    /// agent's terminal when the zone doesn't exist yet. Checks `--zone`, `--split` and `--at` first. The new
+    /// pane's id, or the refusal; the caller starts the pane and saves.
+    pub(super) fn place_zone_pane(
+        &mut self,
+        ws_ix: usize,
+        owner: &ZoneOwner,
+        zone: Option<&str>,
+        at: Option<&str>,
+        split: Option<&str>,
+        content: ContainerContent,
+    ) -> Result<String, Value> {
+        if let Some(z) = zone
             && !valid_zone_name(z)
         {
-            return fail("bad_zone", "--zone takes a short name: letters, digits, \"-\", \"_\" or \".\" (up to 40)");
+            return Err(fail("bad_zone", "--zone takes a short name: letters, digits, \"-\", \"_\" or \".\" (up to 40)"));
         }
-        let split = match ZoneSplit::parse(parsed.split.as_deref()) {
+        let split = match ZoneSplit::parse(split) {
             None => None,
             Some(Some(s)) => Some(s),
-            Some(None) => return fail("bad_split", "--split takes right or down"),
+            Some(None) => return Err(fail("bad_split", "--split takes right or down")),
         };
         let terminal = owner.terminal.as_str();
         let ws = &self.state.workspaces[ws_ix];
-        if let Some(at) = &parsed.at
-            && !zones::zone_layout(ws.layout_tree.as_ref(), owner).main.contains(at)
+        if let Some(at) = at
+            && !zones::zone_layout(ws.layout_tree.as_ref(), owner).main.iter().any(|p| p == at)
         {
             let panes = zone_panes(ws, owner);
             let message = if panes.as_array().is_some_and(|a| !a.is_empty()) {
@@ -792,38 +837,21 @@ impl AppView {
             } else {
                 "your zone has no panes yet; open one without --at"
             };
-            return reply(false, Some("not_in_zone"), json!({ "message": message, "zone": owner.name, "panes": panes }));
+            return Err(reply(false, Some("not_in_zone"), json!({ "message": message, "zone": owner.name, "panes": panes })));
         }
         let caller_label = ws.container(terminal).map(|c| label_of(c, self.process_name(terminal))).unwrap_or_else(|| "Agent".into());
         let zone_label = if owner.name == DEFAULT_ZONE { caller_label } else { format!("{caller_label} · {}", owner.name) };
 
-        let mut content = ContainerContent { kind: ContentType::Browser, label: Some("Browser".into()), ..ContainerContent::empty() };
-        content.set_extra_str("browserUrl", Some(url.clone()));
-        content.set_extra_str("browserPartition", Some(crate::browser::DEFAULT_PARTITION.into()));
-        claim(&mut content, owner);
-
         let id = new_id("c");
         let ws = &mut self.state.workspaces[ws_ix];
-        let args = OpenArgs {
-            owner,
-            label: &zone_label,
-            new_id: &id,
-            anchor_id: Some(terminal),
-            at: parsed.at.as_deref(),
-            split,
-            background: false,
-        };
+        let args = OpenArgs { owner, label: &zone_label, new_id: &id, anchor_id: Some(terminal), at, split, background: false };
         match zones::open_in_zone(ws.layout_tree.take(), &args) {
             Ok(tree) => ws.layout_tree = Some(tree),
-            Err(message) => return fail("not_in_zone", message),
+            Err(message) => return Err(fail("not_in_zone", message)),
         }
         ws.containers.push(Container { id: id.clone(), content });
         ws.updated_at = crate::model::workspace::now_ms();
-        if let Some(pane) = self.open_browser_pane(&id, window, cx) {
-            bridge::mark_navigation(pane.entity_id(), cx);
-        }
-        self.changed(cx);
-        ok(json!({ "surface": id, "url": url, "created": true, "zone": owner.name }))
+        Ok(id)
     }
 
     fn browser_close(&mut self, ws_ix: usize, rest: &[String], parsed: &ParsedArgv, owner: &ZoneOwner, me: &str, cx: &mut Context<Self>) -> Value {

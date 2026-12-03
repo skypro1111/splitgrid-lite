@@ -18,7 +18,6 @@ pub mod registry;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, Global};
-use sg_plugin::host::Manifest;
 
 pub use registry::{Availability, Registry};
 
@@ -61,14 +60,28 @@ pub fn generation(cx: &App) -> u64 {
     registry(cx).map_or(0, Registry::generation)
 }
 
-/// Read the plugins folder again; redraws every window when something changed.
+/// Read the plugins folder again; redraws every window (and syncs the plugins' agent skills) when something changed.
 pub fn rediscover(cx: &mut App) {
     if !cx.has_global::<Plugins>() {
         return;
     }
     if cx.global_mut::<Plugins>().registry.rediscover() {
+        sync_skills(cx);
         cx.refresh_windows();
     }
+}
+
+/// Settings → Plugins → Reload: read the plugins folder again, and sync the skills even when no manifest changed
+/// (a plugin's SKILL.md may have).
+pub fn reload(cx: &mut App) {
+    rediscover(cx);
+    sync_skills(cx);
+}
+
+/// Install the enabled plugins' agent skills and remove the others (agent::install), off the UI thread.
+fn sync_skills(cx: &App) {
+    let Some(dir) = data_dir(cx) else { return };
+    std::thread::spawn(move || crate::agent::install::Installer::new(&dir).sync_plugin_skills());
 }
 
 /// Switch a plugin on or off, save the switches (Lite-only settings) and redraw every window, whose panes then
@@ -84,13 +97,9 @@ pub fn set_enabled(id: &str, on: bool, cx: &mut App) {
     if let Err(e) = plugins.store.save_enabled_plugins(&plugins.registry.enabled_ids()) {
         log::error!("saving the enabled plugins: {e:#}");
     }
+    // After the save: the installer reads the switches from it.
+    sync_skills(cx);
     cx.refresh_windows();
-}
-
-/// For the agent bridge: the plugins that can be opened now (installed, valid, switched on), in folder order.
-#[allow(dead_code)] // The bridge (next step) is its first caller.
-pub fn enabled_plugins(cx: &App) -> Vec<Manifest> {
-    registry(cx).map(|r| r.enabled_plugins().cloned().collect()).unwrap_or_default()
 }
 
 /// The data dir, once [`init`] has run.

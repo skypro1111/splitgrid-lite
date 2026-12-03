@@ -46,7 +46,7 @@ impl AppView {
                     }
                     cx.open_with_system(&dir);
                 }))
-                .child(ghost_button("plugins-reload", "Reload").on_click(|_, _, cx| crate::plugin::rediscover(cx))),
+                .child(ghost_button("plugins-reload", "Reload").on_click(|_, _, cx| crate::plugin::reload(cx))),
         );
 
         let mut list = card("Installed", None);

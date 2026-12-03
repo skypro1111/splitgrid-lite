@@ -18,6 +18,7 @@ pub mod history_cmd;
 pub mod install;
 pub mod limit;
 pub mod notify;
+pub mod plugin_cmd;
 pub mod resume;
 pub mod server;
 pub mod sql_cmd;
@@ -111,6 +112,10 @@ impl AgentConfig {
         env.insert("SPLITGRID_BROWSER_ENDPOINT".into(), format!("{base}/browser"));
         env.insert("SPLITGRID_BROWSER_CLI".into(), helper("splitgrid-browser.sh"));
         env.insert("SPLITGRID_BROWSER_TOKEN".into(), self.token.clone());
+        // Plugin panes ride the master switch too (each plugin is also off until the user enables it).
+        env.insert("SPLITGRID_PLUGIN_ENDPOINT".into(), format!("{base}/plugin"));
+        env.insert("SPLITGRID_PLUGIN_CLI".into(), helper("splitgrid-plugin.sh"));
+        env.insert("SPLITGRID_PLUGIN_TOKEN".into(), self.token.clone());
         if sw.terminal_control {
             env.insert("SPLITGRID_TERMINAL_ENDPOINT".into(), format!("{base}/terminal"));
             env.insert("SPLITGRID_TERMINAL_CLI".into(), helper("splitgrid-terminal.sh"));
@@ -426,6 +431,26 @@ impl crate::app::AppView {
                     browser_cmd::Answer::Later(task) => cx.spawn(async move |_, _| req.respond(task.await)).detach(),
                 }
             }
+            "plugin" => {
+                if !cfg.is_token(&req.body["token"]) {
+                    req.respond(json!({ "ok": false, "error": "unauthorized" }));
+                    return;
+                }
+                if !cfg.switches().integrations {
+                    req.respond(json!({ "ok": false, "error": "agent_integrations_disabled",
+                                        "message": "Agent integrations are off. Enable them in Settings → Agent integrations." }));
+                    return;
+                }
+                let terminal = req.body["terminal"].as_str().unwrap_or_default().to_owned();
+                let argv: Vec<String> =
+                    req.body["argv"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                // The agent's shell's directory, for commands that take relative paths.
+                let cwd = req.body["cwd"].as_str().filter(|c| c.starts_with('/')).map(PathBuf::from);
+                match self.run_plugin_command(&terminal, &argv, cwd, window, cx) {
+                    browser_cmd::Answer::Now(v) => req.respond(v),
+                    browser_cmd::Answer::Later(task) => cx.spawn(async move |_, _| req.respond(task.await)).detach(),
+                }
+            }
             "sftp" => self.handle_sftp_request(req, &cfg, cx),
             "sql" => self.handle_sql_request(req, &cfg, window, cx),
             "history" => self.handle_history_request(req, &cfg, cx),
@@ -467,6 +492,10 @@ mod tests {
         assert_eq!(env["SPLITGRID_BROWSER_ENDPOINT"], "http://127.0.0.1:19568/browser");
         assert!(env["SPLITGRID_BROWSER_CLI"].ends_with("splitgrid-browser.sh"));
         assert_eq!(env["SPLITGRID_BROWSER_TOKEN"], cfg.token);
+        assert_eq!(env["SPLITGRID_PLUGIN_ENDPOINT"], "http://127.0.0.1:19568/plugin");
+        assert!(env["SPLITGRID_PLUGIN_CLI"].ends_with("splitgrid-plugin.sh"));
+        assert!(std::path::Path::new(&env["SPLITGRID_PLUGIN_CLI"]).is_file(), "the helper ships in resources/helpers");
+        assert_eq!(env["SPLITGRID_PLUGIN_TOKEN"], cfg.token);
 
         std::fs::write(dir.path().join("app-settings.json"), r#"{"agentIntegrations":true,"agentTerminalControl":true}"#).unwrap();
         let env = cfg.env_for("c-1");

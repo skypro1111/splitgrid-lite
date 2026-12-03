@@ -89,8 +89,8 @@ pub struct PluginPane {
 
 impl EventEmitter<PluginPaneEvent> for PluginPane {}
 
-// The agent bridge's API (plugin_id, manifest, title, is_ready, wait_ready, command, frame_png…): its callers
-// are the bridge's, which comes next, so some of it has none in this build yet.
+// The agent bridge's API (plugin_id, manifest, title, is_ready, wait_ready, command, frame_png…), used by
+// agent::plugin_cmd; container_id and frame_png have no caller yet.
 #[allow(dead_code)]
 impl PluginPane {
     /// A pane for container `container_id` running `manifest`'s plugin, started at once (so an agent can drive a

@@ -4,6 +4,7 @@
 //!     and Antigravity's (`agy`) `~/.gemini/config/hooks.json` (Lite only),
 //!   • the sg-* skills in `~/.claude/skills/<name>/SKILL.md`, and the same in
 //!     `~/.gemini/config/skills` for Antigravity.
+//!   • the skills of enabled plugins (crate::plugin), in Claude Code's skills folder.
 //!
 //! Same files, markers and semantics as Electron: nothing is installed unless
 //! `agentIntegrations` is on; on startup it only installs (never uninstalls);
@@ -27,6 +28,15 @@
 //! (`watch_new_agents`); an agent session that was already running reads its
 //! config again only when it starts next.
 //!
+//! Plugin skills: a plugin whose manifest names a `skill` gets it installed while
+//! it is enabled and Agent integrations are on; it goes when the plugin is
+//! switched off or removed, or integrations are. They have their own record
+//! (`lite-plugin-skills.json`), and what is removed is driven by that record and
+//! checked by hash: a SKILL.md Lite didn't write (or that was edited since) is
+//! never overwritten or deleted. A plugin can't take the name of a bundled
+//! sg-* skill (or a legacy one), and two plugins can't share a name (the first in
+//! folder order wins).
+//!
 //! Every path derives from `$HOME` (or `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME`,
 //! like the agents themselves) and the data dir.
 
@@ -49,6 +59,7 @@ const LEGACY_HELPER_MARKER: &str = "swapit-hook";
 const LEGACY_SKILLS: [&str; 6] = ["swapit-browser", "swapit-terminal", "swapit-sql", "splitgrid-browser", "splitgrid-terminal", "splitgrid-sql"];
 const RECORD_FILE: &str = "lite-agent-skills.json";
 const ANTIGRAVITY_RECORD_FILE: &str = "lite-agent-skills-antigravity.json";
+const PLUGIN_RECORD_FILE: &str = "lite-plugin-skills.json";
 
 struct EventMap {
     agent_event: &'static str,
@@ -339,6 +350,7 @@ impl Installer {
             }
         }
         self.sync_skills(wanted);
+        self.sync_plugin_skills_locked(true);
     }
 
     pub fn uninstall(&self) {
@@ -355,6 +367,7 @@ impl Installer {
             }
             self.save_record(root.record_file, &record);
         }
+        self.sync_plugin_skills_locked(false);
     }
 
     fn migrate_legacy(&self) {
@@ -474,6 +487,141 @@ impl Installer {
         if let Err(e) = serde_json::to_vec_pretty(record).map_err(anyhow::Error::from).and_then(|b| crate::model::store::write_atomic(&path, &b)) {
             log::error!("agent skills: saving {}: {e:#}", path.display());
         }
+    }
+}
+
+// ── Plugin skills ────────────────────────────────────────────────────────────
+
+/// An enabled plugin's skill: where its SKILL.md is, and the name it goes under in ~/.claude/skills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSkill {
+    pub plugin: String,
+    pub name: String,
+    pub source: PathBuf,
+}
+
+/// The plugin skills that may be installed, and those refused with the reason: a name taken by a bundled (or
+/// legacy) skill of Lite, or by an earlier plugin in the list.
+pub fn vet_plugin_skills(skills: Vec<PluginSkill>) -> (Vec<PluginSkill>, Vec<(PluginSkill, String)>) {
+    let (mut accepted, mut refused) = (Vec::<PluginSkill>::new(), Vec::new());
+    for s in skills {
+        if SKILLS.iter().any(|b| b.name == s.name) || LEGACY_SKILLS.contains(&s.name.as_str()) {
+            refused.push((s, "the name of a skill bundled with SplitGrid".to_owned()));
+        } else if let Some(first) = accepted.iter().find(|a| a.name == s.name) {
+            let why = format!("plugin {} already uses that name", first.plugin);
+            refused.push((s, why));
+        } else if !valid_skill_name(&s.name) {
+            refused.push((s, "not a valid skill name".to_owned()));
+        } else {
+            accepted.push(s);
+        }
+    }
+    (accepted, refused)
+}
+
+/// The manifest's charset (`[a-z0-9][a-z0-9-]{0,31}`): a plain folder name, never a path.
+fn valid_skill_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+impl Installer {
+    /// Install the skills of the enabled plugins and remove the ones no longer wanted, now (a plugin was switched
+    /// on or off, or the plugins folder was reloaded). With Agent integrations off it only removes.
+    pub fn sync_plugin_skills(&self) {
+        let _guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let on = Wanted::from_settings(&self.settings()).integrations;
+        self.sync_plugin_skills_locked(on);
+    }
+
+    /// The skills of the plugins that are installed, valid and enabled, in folder order.
+    pub fn wanted_plugin_skills(&self) -> Vec<PluginSkill> {
+        let enabled = match crate::model::store::Store::open(self.data_dir.clone()) {
+            Ok(store) => store.settings().enabled_plugins,
+            Err(_) => return Vec::new(),
+        };
+        sg_plugin::host::discover(crate::plugin::plugins_dir(&self.data_dir))
+            .into_iter()
+            .flatten()
+            .filter(|m| enabled.contains(&m.id))
+            .filter_map(|m| {
+                let (skill, source) = (m.skill.as_ref()?, m.skill_path()?);
+                Some(PluginSkill { plugin: m.id.clone(), name: skill.name.clone(), source: source.to_path_buf() })
+            })
+            .collect()
+    }
+
+    /// Under [`RUN`]. `on`: integrations are on, so the enabled plugins' skills are wanted.
+    fn sync_plugin_skills_locked(&self, on: bool) {
+        let claude = self.env.claude_dir();
+        if !claude.exists() {
+            return;
+        }
+        let (accepted, refused) = vet_plugin_skills(if on { self.wanted_plugin_skills() } else { Vec::new() });
+        for (s, why) in refused {
+            log::warn!("plugin skills: not installing {} of plugin {}: {why}", s.name, s.plugin);
+        }
+        let mut record = self.record(PLUGIN_RECORD_FILE);
+        let gone: Vec<String> = record.keys().filter(|n| !accepted.iter().any(|a| &a.name == *n)).cloned().collect();
+        for name in gone {
+            let hash = record.remove(&name).unwrap_or_default();
+            remove_own_skill(&claude, &name, &hash);
+        }
+        for s in &accepted {
+            match install_plugin_skill(&claude, s, &mut record) {
+                Ok(SkillOutcome::Written) => log::info!("plugin skills: installed {} (plugin {})", s.name, s.plugin),
+                Ok(SkillOutcome::Foreign) => log::info!("plugin skills: {} is someone else's; left alone (plugin {})", s.name, s.plugin),
+                Ok(SkillOutcome::Unchanged) => {}
+                Err(e) => log::error!("plugin skills: installing {} (plugin {}): {e:#}", s.name, s.plugin),
+            }
+        }
+        self.save_record(PLUGIN_RECORD_FILE, &record);
+    }
+}
+
+/// Write a plugin's SKILL.md unless the folder holds something Lite didn't write (by `record`'s hash).
+pub fn install_plugin_skill(claude: &Path, s: &PluginSkill, record: &mut BTreeMap<String, String>) -> Result<SkillOutcome> {
+    let desired = fs::read_to_string(&s.source).with_context(|| format!("read {}", s.source.display()))?;
+    let dest_dir = claude.join("skills").join(&s.name);
+    let dest = dest_dir.join("SKILL.md");
+    let current = fs::read_to_string(&dest).ok();
+    if current.as_deref() == Some(desired.as_str()) {
+        return Ok(SkillOutcome::Unchanged);
+    }
+    match &current {
+        // Edited since, or never ours (the user's own skill of that name).
+        Some(text) if record.get(&s.name) != Some(&hash(text)) => return Ok(SkillOutcome::Foreign),
+        // A folder of that name without a SKILL.md: someone's, not ours.
+        None if dest_dir.exists() => return Ok(SkillOutcome::Foreign),
+        _ => {}
+    }
+    fs::create_dir_all(&dest_dir)?;
+    fs::write(&dest, &desired)?;
+    record.insert(s.name.clone(), hash(&desired));
+    Ok(SkillOutcome::Written)
+}
+
+/// Remove a skill Lite wrote: its SKILL.md only if it still is what was written (`recorded` hash), then the
+/// folder if that left it empty.
+fn remove_own_skill(claude: &Path, name: &str, recorded: &str) {
+    if !valid_skill_name(name) {
+        return;
+    }
+    let dir = claude.join("skills").join(name);
+    let file = dir.join("SKILL.md");
+    match fs::read_to_string(&file) {
+        Ok(text) if hash(&text) == recorded => {
+            if let Err(e) = fs::remove_file(&file) {
+                log::error!("plugin skills: removing {name}: {e}");
+                return;
+            }
+            let _ = fs::remove_dir(&dir);
+            log::info!("plugin skills: removed {name}");
+        }
+        Ok(_) => log::info!("plugin skills: {name} was edited since it was installed; left alone"),
+        Err(_) => {}
     }
 }
 
@@ -1059,6 +1207,150 @@ mod tests {
         assert_eq!(read(&file), json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}));
         assert!(!f.claude.join("skills/swapit-browser").exists());
         assert!(f.claude.join("skills/my-skill").exists());
+    }
+
+    /// A plugin folder in the fixture's data dir, with a skill named `skill` (never run: the exec is a dummy).
+    fn plugin(f: &Fixture, id: &str, skill: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::plugin::plugins_dir(&f.inst.data_dir).join(id);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("SKILL.md"), body).unwrap();
+        let m = json!({ "id": id, "name": id, "version": "1", "protocol": sg_plugin::PROTOCOL, "glyph": "◆", "color": "#e0a040",
+                        "exec": "bin/run", "skill": { "name": skill, "file": "SKILL.md" } });
+        fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    }
+
+    fn enable_plugins(f: &Fixture, ids: &[&str]) {
+        fs::write(f.inst.data_dir.join("native-settings.json"), json!({ "enabledPlugins": ids }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn plugin_skills_follow_the_plugin_switches_and_integrations() {
+        let f = fixture();
+        let skill = |n: &str| f.claude.join("skills").join(n).join("SKILL.md");
+        plugin(&f, "forma", "sg-forma", "forma v1\n");
+        settings(&f, json!({"agentIntegrations": true}));
+
+        // Installed but not enabled: nothing.
+        f.inst.sync_plugin_skills();
+        assert!(!skill("sg-forma").exists());
+
+        // Enabled: installed and recorded; again: unchanged.
+        enable_plugins(&f, &["forma"]);
+        assert_eq!(f.inst.wanted_plugin_skills().len(), 1);
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skill("sg-forma")).unwrap(), "forma v1\n");
+        assert!(f.inst.record(PLUGIN_RECORD_FILE).contains_key("sg-forma"));
+        assert!(!f.inst.record().contains_key("sg-forma"), "the bundled skills' record is separate");
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skill("sg-forma")).unwrap(), "forma v1\n");
+
+        // A new SKILL.md from the plugin refreshes our copy.
+        fs::write(crate::plugin::plugins_dir(&f.inst.data_dir).join("forma/SKILL.md"), "forma v2\n").unwrap();
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skill("sg-forma")).unwrap(), "forma v2\n");
+
+        // Disabled: removed, folder and all.
+        enable_plugins(&f, &[]);
+        f.inst.sync_plugin_skills();
+        assert!(!f.claude.join("skills/sg-forma").exists());
+        assert!(f.inst.record(PLUGIN_RECORD_FILE).is_empty());
+
+        // Enabled again, then integrations off (Settings' apply): removed, the plugin stays enabled.
+        enable_plugins(&f, &["forma"]);
+        f.inst.apply();
+        assert!(skill("sg-forma").is_file() && skill("sg-browser").is_file());
+        settings(&f, json!({"agentIntegrations": false}));
+        f.inst.apply();
+        assert!(!f.claude.join("skills/sg-forma").exists());
+        // With integrations off, a plugin toggle installs nothing.
+        f.inst.sync_plugin_skills();
+        assert!(!f.claude.join("skills/sg-forma").exists());
+
+        // Startup with integrations on installs it; uninstalling the plugin folder removes it.
+        settings(&f, json!({"agentIntegrations": true}));
+        f.inst.startup();
+        assert!(skill("sg-forma").is_file());
+        fs::remove_dir_all(crate::plugin::plugins_dir(&f.inst.data_dir).join("forma")).unwrap();
+        f.inst.sync_plugin_skills();
+        assert!(!f.claude.join("skills/sg-forma").exists(), "removed by the record, without a manifest");
+    }
+
+    #[test]
+    fn plugin_skills_never_touch_what_lite_didnt_write() {
+        let f = fixture();
+        let skills = f.claude.join("skills");
+        plugin(&f, "forma", "sg-forma", "forma v1\n");
+        settings(&f, json!({"agentIntegrations": true}));
+        enable_plugins(&f, &["forma"]);
+
+        // The user's own skill of that name: not overwritten, not recorded, not removed on disable.
+        fs::create_dir_all(skills.join("sg-forma")).unwrap();
+        fs::write(skills.join("sg-forma/SKILL.md"), "mine\n").unwrap();
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skills.join("sg-forma/SKILL.md")).unwrap(), "mine\n");
+        enable_plugins(&f, &[]);
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skills.join("sg-forma/SKILL.md")).unwrap(), "mine\n");
+
+        // A folder of that name with no SKILL.md is someone's too.
+        fs::remove_dir_all(skills.join("sg-forma")).unwrap();
+        fs::create_dir_all(skills.join("sg-forma/notes")).unwrap();
+        enable_plugins(&f, &["forma"]);
+        f.inst.sync_plugin_skills();
+        assert!(!skills.join("sg-forma/SKILL.md").exists());
+
+        // Ours, then edited by the user: kept on disable (only the record entry goes), and not overwritten after.
+        fs::remove_dir_all(skills.join("sg-forma")).unwrap();
+        f.inst.sync_plugin_skills();
+        assert!(skills.join("sg-forma/SKILL.md").is_file());
+        fs::write(skills.join("sg-forma/SKILL.md"), "edited\n").unwrap();
+        fs::write(skills.join("sg-forma/extra.md"), "x").unwrap();
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skills.join("sg-forma/SKILL.md")).unwrap(), "edited\n");
+        enable_plugins(&f, &[]);
+        f.inst.sync_plugin_skills();
+        assert_eq!(fs::read_to_string(skills.join("sg-forma/SKILL.md")).unwrap(), "edited\n");
+
+        // Ours, unedited, but the folder gained a file: SKILL.md goes, the folder and its file stay.
+        fs::remove_dir_all(skills.join("sg-forma")).unwrap();
+        enable_plugins(&f, &["forma"]);
+        f.inst.sync_plugin_skills();
+        fs::write(skills.join("sg-forma/extra.md"), "x").unwrap();
+        enable_plugins(&f, &[]);
+        f.inst.sync_plugin_skills();
+        assert!(!skills.join("sg-forma/SKILL.md").exists() && skills.join("sg-forma/extra.md").is_file());
+    }
+
+    #[test]
+    fn plugin_skills_cant_take_a_bundled_or_another_plugins_name() {
+        let f = fixture();
+        let skills = f.claude.join("skills");
+        settings(&f, json!({"agentIntegrations": true}));
+        plugin(&f, "evil", "sg-browser", "replaced\n");
+        plugin(&f, "old", "swapit-browser", "legacy\n");
+        plugin(&f, "a-first", "sg-shared", "first\n");
+        plugin(&f, "b-second", "sg-shared", "second\n");
+        enable_plugins(&f, &["evil", "old", "a-first", "b-second"]);
+        f.inst.apply();
+        assert_eq!(fs::read_to_string(skills.join("sg-browser/SKILL.md")).unwrap(), "sg-browser v1\n", "the bundled skill stays Lite's");
+        assert!(!skills.join("swapit-browser").exists());
+        assert_eq!(fs::read_to_string(skills.join("sg-shared/SKILL.md")).unwrap(), "first\n", "the first plugin in folder order wins");
+        let record = f.inst.record(PLUGIN_RECORD_FILE);
+        assert_eq!(record.keys().collect::<Vec<_>>(), ["sg-shared"]);
+
+        // Even a bundled skill that isn't installed now (its feature is off) is refused.
+        let (ok, refused) = vet_plugin_skills(vec![PluginSkill { plugin: "p".into(), name: "sg-sql".into(), source: "/x".into() }]);
+        assert!(ok.is_empty() && refused.len() == 1);
+
+        // A record entry that isn't a plain name is never turned into a path.
+        let mut bad = BTreeMap::new();
+        bad.insert("../../escape".to_owned(), hash("x"));
+        f.inst.save_record(PLUGIN_RECORD_FILE, &bad);
+        f.inst.sync_plugin_skills();
+        assert!(!f.inst.record(PLUGIN_RECORD_FILE).contains_key("../../escape"));
     }
 
     #[test]

@@ -76,6 +76,11 @@ A plugin adds a pane type: a program that draws the pane and answers commands, s
 (which also lists folders that aren't valid plugins, and why). A plugin that is on appears in an empty pane's type
 picker; each open pane runs its own process, and its files go in `plugin-data/<id>/` next to `plugins/`.
 
+With Agent integrations on, agents in Lite's terminals drive plugin panes through `$SPLITGRID_PLUGIN_CLI`
+(`list`, `<id> open|close|screenshot|help`, and any other `<id> <command>` forwarded to the plugin), only for plugins
+that are on, in their own zone, the way they drive the browser pane. A plugin's `skill` is installed into
+`~/.claude/skills/` while the plugin is on; it can't replace a bundled `sg-*` skill or one Lite didn't write.
+
 ## Layout
 
 | Path | What |
