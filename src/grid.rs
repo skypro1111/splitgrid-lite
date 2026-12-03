@@ -17,6 +17,9 @@ use crate::theme::*;
 /// The splitter's hit area; its line is drawn centred in it.
 const HANDLE: f32 = 6.;
 const PANE_PADDING: f32 = 8.;
+/// Above the header there is less: the header reads as everything from the pane's top edge down to its bottom
+/// line, so its buttons sit in the middle of that (their centre is as far from the top edge as from the line).
+const PANE_PADDING_TOP: f32 = 1.;
 const HEADER_H: f32 = 32.;
 
 /// `/Users/me/x` → `~/x`.
@@ -609,6 +612,7 @@ impl AppView {
             .relative()
             .size_full()
             .p(px(PANE_PADDING))
+            .pt(px(PANE_PADDING_TOP))
             .bg(bg_primary())
             .flex()
             .flex_col()
