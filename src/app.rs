@@ -211,6 +211,10 @@ pub struct AppView {
     pub(crate) grid_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The sidebar's width tween while it collapses or expands: (from, start).
     pub(crate) sidebar_anim: Option<(f32, std::time::Instant)>,
+    /// A workspace row being dragged to a new place in the sidebar, or settling there (sidebar_sort.rs).
+    pub(crate) ws_sort: Option<crate::sidebar_sort::WsSort>,
+    /// The sidebar's workspace list: where it is on screen and how far it is scrolled.
+    pub(crate) ws_list_scroll: ScrollHandle,
     /// Splits growing and closes shrinking (layout_anim.rs), render-only.
     pub(crate) layout_anim: crate::layout_anim::LayoutAnim,
 
@@ -407,6 +411,8 @@ impl AppView {
             ws_row_bounds: Default::default(),
             grid_bounds: Default::default(),
             sidebar_anim: None,
+            ws_sort: None,
+            ws_list_scroll: ScrollHandle::new(),
             layout_anim: Default::default(),
             popover: None,
             snippets: crate::commands::SnippetsUi::new(window, cx),

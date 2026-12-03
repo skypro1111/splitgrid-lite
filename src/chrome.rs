@@ -15,7 +15,7 @@ use crate::model::store::DEFAULT_ENV;
 use crate::model::workspace::TodoStatus;
 use crate::theme::*;
 
-pub const TITLE_H: f32 = 36.;
+pub const TITLE_H: f32 = 34.;
 const STATUS_H: f32 = 22.;
 const POPOVER_W: f32 = 300.;
 /// The tallest the notes / todo popover gets.
@@ -50,7 +50,7 @@ fn popover_shadow() -> Vec<BoxShadow> {
 }
 
 impl AppView {
-    /// 36px strip under the traffic lights: the active workspace's name, centred; drags the window.
+    /// 34px strip under the traffic lights (centred on them, windows::options): the active workspace's name, centred; drags the window.
     pub(crate) fn render_title_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let name = self.state.active().map(|w| w.name.clone()).unwrap_or_else(|| "Workspace".into());
         div()

@@ -10,6 +10,7 @@ use crate::ui::px;
 use crate::app::{AppView, Drag, PopoverKind, Renaming, SIDEBAR_COLLAPSED};
 use crate::assets::icon;
 use crate::model::workspace::{TodoStatus, Workspace};
+use crate::sidebar_sort::{Row, Slot, WsSort, edge_scroll};
 use crate::agent::attention::Kind;
 use crate::theme::*;
 use std::time::{Duration, Instant};
@@ -89,6 +90,7 @@ impl AppView {
     pub(crate) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let collapsed = self.settings.sidebar_collapsed;
         let width = self.sidebar_current_width();
+        self.settle_ws_sort(window, cx);
         if let Some((_, start)) = self.sidebar_anim {
             if start.elapsed() >= SIDEBAR_ANIM {
                 self.sidebar_anim = None;
@@ -200,7 +202,7 @@ impl AppView {
             .enumerate()
             .map(|(ix, ws)| {
                 let active = Some(&ws.id) == active_id.as_ref();
-                if collapsed { self.render_collapsed_row(ws, active, cx) } else { self.render_workspace_row(ix, ws, active, cx) }
+                if collapsed { self.render_collapsed_row(ws, active, cx) } else { self.render_workspace_row(ix, ws, active, false, cx) }
             })
             .collect();
 
@@ -239,9 +241,14 @@ impl AppView {
             .min_h_0()
             .overflow_y_scroll()
             .map(|d| if collapsed { d.px(px(4.)).pb(px(8.)) } else { d.px(px(8.)).pb(px(8.)) })
+            // A dragged workspace row follows the pointer wherever it goes, not only over the list.
+            .track_scroll(&self.ws_list_scroll)
+            .on_drag_move::<DraggedWorkspace>(cx.listener(|this, ev: &DragMoveEvent<DraggedWorkspace>, _, cx| this.ws_sort_move(ev.event.position.y, cx)))
             .children(rows)
             .child(div().mt(px(8.)).pt(px(8.)).border_t_1().border_color(border()))
             .child(add)
+            // Last, so above the rows; inside the list, so it scrolls and is clipped with them.
+            .children(self.render_ws_sort_lift(cx))
             .into_any_element()
     }
 
@@ -280,7 +287,9 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| this.switch_workspace(id.clone(), window, cx)))
     }
 
-    fn render_workspace_row(&self, ix: usize, ws: &Workspace, active: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A workspace's row. `lifted` is the copy drawn above the list while the row is dragged (render_ws_sort_lift):
+    /// the same row without what belongs to its place in the list (margin, separator, drag and drop).
+    fn render_workspace_row(&self, ix: usize, ws: &Workspace, active: bool, lifted: bool, cx: &mut Context<Self>) -> AnyElement {
         let renaming = matches!(&self.renaming, Some(Renaming::Workspace(id)) if *id == ws.id);
         let (id, rename_id) = (ws.id.clone(), ws.id.clone());
         let name = ws.name.clone();
@@ -288,7 +297,7 @@ impl AppView {
         let row = div()
             .id(SharedString::from(format!("ws-{}", ws.id)))
             .relative()
-            .mb(px(3.))
+            .when(!lifted, |d| d.mb(px(3.)))
             .py(px(8.))
             // 10px padding plus the always-transparent 3px left border.
             .pl(px(13.))
@@ -298,7 +307,7 @@ impl AppView {
             .when(active, |d| d.bg(bg_hover()))
             .when(!active && self.attention.unviewed_workspaces.contains(&ws.id), |d| d.bg(DONE_UNVIEWED_BG))
             .when(!active, |d| d.hover(|d| d.bg(bg_hover())))
-            .when(ix > 0, |d| {
+            .when(ix > 0 && !lifted, |d| {
                 // The faint separator above every row but the first.
                 d.child(
                     div()
@@ -389,29 +398,149 @@ impl AppView {
                     this.switch_workspace(id.clone(), window, cx);
                 }
             }))
-            .map(|d| self.workspace_drag_and_drop(d, ws, cx))
+            .map(|d| if lifted { d } else { self.workspace_drag_and_drop(d, ws, cx) })
             .into_any_element()
     }
 
-    /// A workspace row (full or collapsed) as a drag source and drop target:
-    /// dragged onto another row it moves there; a pane header dropped on it moves
-    /// the pane into that workspace (AppView::on_drag_end). Records the row's
-    /// bounds for the latter.
+    /// A workspace row (full or collapsed) as a drag source and drop target: dragged up or down it is sorted
+    /// into a new place (sidebar_sort.rs: it follows the pointer and the rows it passes slide aside); a pane
+    /// header dropped on it moves the pane into that workspace (AppView::on_drag_end). Records the row's
+    /// bounds for both.
     fn workspace_drag_and_drop(&self, row: Stateful<Div>, ws: &Workspace, cx: &mut Context<Self>) -> Stateful<Div> {
-        let dragged = DraggedWorkspace { id: ws.id.clone(), name: ws.name.clone().into() };
-        let (onto, rec, key) = (ws.id.clone(), self.ws_row_bounds.clone(), ws.id.clone());
+        let dragged = DraggedWorkspace { id: ws.id.clone() };
+        let (rec, key, this) = (self.ws_row_bounds.clone(), ws.id.clone(), cx.weak_entity());
         let pane_over = matches!(&self.drag, Some(Drag::Pane { id, pos, active: true, .. })
             if self.workspace_drop_target(id, *pos).as_deref() == Some(ws.id.as_str()));
+        let sorting = self.ws_sort.as_ref().and_then(|s| s.row(&ws.id, Instant::now()));
         row.relative()
-            .child(canvas(move |b, _, _| { rec.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full())
-            .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-            .drag_over::<DraggedWorkspace>(|s, _, _, _| s.bg(hexa(0x4c9df3, 0.18)))
-            .on_drop(cx.listener(move |this, d: &DraggedWorkspace, _, cx| {
-                if this.state.move_workspace(&d.id, &onto) {
-                    this.changed(cx);
-                }
-            }))
+            .map(|d| match sorting {
+                // Its place stays, empty: the row itself is drawn above the list.
+                Some(Row::Lifted) => d.opacity(0.),
+                Some(Row::Shifted(dy)) => d.top(gpui_kit::px(dy)),
+                None => d,
+            })
+            // Pinned to the row's edges: an absolute child without them sits where it would be in the flow
+            // (after the row's padding and content), and the bounds recorded were off by that much.
+            .child(canvas(move |b, _, _| { rec.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().inset_0())
+            .on_drag(dragged, move |d, grab, _, cx| {
+                this.update(cx, |this, cx| this.start_ws_sort(&d.id, grab, cx)).ok();
+                cx.new(|_| d.clone())
+            })
             .when(pane_over, |d| d.child(crate::grid::drop_target_frame()))
+    }
+
+    /// A height in the window as a distance down the workspace list's content (whatever its scroll).
+    fn ws_list_y(&self, y: Pixels) -> f32 {
+        f32::from(y - self.ws_list_scroll.bounds().top() - self.ws_list_scroll.offset().y)
+    }
+
+    /// A workspace row was picked up, `grab` from its top-left corner: remember where every row is now.
+    fn start_ws_sort(&mut self, id: &str, grab: Point<Pixels>, cx: &mut Context<Self>) {
+        let (bounds, now) = (self.ws_row_bounds.borrow(), Instant::now());
+        let list_left = self.ws_list_scroll.bounds().left();
+        // Rows still gliding after the last sort are recorded off their places: take that off.
+        let gliding = |id: &str| match self.ws_sort.as_ref().and_then(|s| s.row(id, now)) {
+            Some(Row::Shifted(dy)) => dy,
+            _ => 0.,
+        };
+        let slot = |id: &str| bounds.get(id).map(|b| Slot { top: self.ws_list_y(b.top()) - gliding(id), height: f32::from(b.size.height) });
+        let rows: Option<Vec<(String, Slot)>> = self.state.workspaces.iter().map(|w| slot(&w.id).map(|s| (w.id.clone(), s))).collect();
+        let sort = match (rows, bounds.get(id)) {
+            (Some(rows), Some(own)) => WsSort::begin(id, rows, f32::from(own.left() - list_left), f32::from(own.size.width), f32::from(grab.y), now),
+            // A row without bounds (it is being renamed): nothing to sort against.
+            _ => None,
+        };
+        drop(bounds);
+        self.ws_sort = sort;
+        cx.notify();
+    }
+
+    /// The pointer moved with a row held.
+    fn ws_sort_move(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let y = self.ws_list_y(y);
+        if let Some(sort) = &mut self.ws_sort {
+            sort.pointer(y, Instant::now());
+            cx.notify();
+        }
+    }
+
+    /// Once per frame, before the list is drawn: notice that the drag has ended (wherever the button was let
+    /// go, outside the window included), scroll the list under a row held near its edge, keep frames coming
+    /// while anything moves, and forget a sort that has settled or whose list changed under it.
+    fn settle_ws_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.ws_sort.as_ref().is_some_and(|s| s.held()) && cx.has_active_drag() {
+            let (list, pointer) = (self.ws_list_scroll.bounds(), window.mouse_position().y);
+            let speed = edge_scroll(f32::from(pointer), f32::from(list.top()), f32::from(list.bottom()));
+            let step = self.ws_sort.as_mut().map_or(0., |s| s.scroll_step(speed, now));
+            if speed != 0. {
+                let (offset, most) = (self.ws_list_scroll.offset(), self.ws_list_scroll.max_offset().y);
+                self.ws_list_scroll.set_offset(point(offset.x, (offset.y - gpui_kit::px(step)).clamp(-most, gpui_kit::px(0.))));
+                let y = self.ws_list_y(pointer);
+                if let Some(sort) = &mut self.ws_sort {
+                    sort.pointer(y, now);
+                }
+                window.request_animation_frame();
+            }
+        }
+        let Some(sort) = &self.ws_sort else { return };
+        if sort.settled(now) || !sort.matches(self.state.workspaces.iter().map(|w| w.id.as_str())) {
+            self.ws_sort = None;
+            return;
+        }
+        if sort.held() && !cx.has_active_drag() {
+            // The order changes outside this render.
+            let this = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                this.update(cx, |this, cx| this.end_ws_sort(cx)).ok();
+            });
+        }
+        if !sort.held() || sort.moving(now) {
+            window.request_animation_frame();
+        }
+    }
+
+    /// The dragged row was let go: it takes its new place in the list, and the rows glide the rest of the way.
+    fn end_ws_sort(&mut self, cx: &mut Context<Self>) {
+        let Some(sort) = self.ws_sort.as_mut().filter(|s| s.held()) else { return };
+        let moved = sort.release(Instant::now());
+        if let Some(mv) = moved
+            && self.state.move_workspace(&mv.id, &mv.onto)
+        {
+            self.changed(cx);
+        }
+        cx.notify();
+    }
+
+    /// The dragged workspace row itself, above the list's rows at the pointer's height (and, once let go,
+    /// gliding into its place). A child of the list, placed down its content. Its buttons are out of reach
+    /// under a cover.
+    fn render_ws_sort_lift(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sort = self.ws_sort.as_ref()?;
+        let (ix, ws) = self.state.workspaces.iter().enumerate().find(|(_, w)| w.id == sort.id)?;
+        let active = self.state.active_workspace_id.as_deref() == Some(ws.id.as_str());
+        let collapsed = self.settings.sidebar_collapsed;
+        let row = if collapsed { self.render_collapsed_icon(ws, active, cx).into_any_element() } else { self.render_workspace_row(ix, ws, active, true, cx) };
+        Some(
+            div()
+                .absolute()
+                .left(gpui_kit::px(sort.left))
+                .top(gpui_kit::px(sort.lift_top(Instant::now())))
+                .w(gpui_kit::px(sort.width))
+                .h(gpui_kit::px(sort.lift_height()))
+                .rounded(px(if collapsed { 8. } else { 6. }))
+                .bg(bg_surface())
+                .shadow(vec![BoxShadow {
+                    color: c(hexa(0x000000, 0.45)),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(18.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .child(row)
+                .child(div().id("ws-sort-cover").absolute().inset_0().occlude().cursor_grabbing())
+                .into_any_element(),
+        )
     }
 
     /// The workspace under `pos` that pane `pane` can be dropped into (not its own).
@@ -557,26 +686,15 @@ impl AppView {
     }
 }
 
-/// A workspace row being dragged to a new place in the list; renders as its ghost.
+/// A workspace row being dragged to a new place in the list. gpui's own ghost under the pointer is empty: the
+/// row itself is drawn in its place (AppView::render_ws_sort_lift).
 #[derive(Clone)]
 pub(crate) struct DraggedWorkspace {
     id: String,
-    name: SharedString,
 }
 
 impl Render for DraggedWorkspace {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .bg(bg_hover())
-            .border_1()
-            .border_color(border())
-            .opacity(0.92)
-            .text_size(px(13.))
-            .text_color(TEXT_PRIMARY)
-            .font_family(crate::theme::ui_font())
-            .child(self.name.clone())
     }
 }

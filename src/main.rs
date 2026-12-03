@@ -28,6 +28,7 @@ mod sftp_format;
 mod sftp_pane;
 mod sftp_sync;
 mod sidebar;
+mod sidebar_sort;
 mod single_instance;
 mod sql_pane;
 mod ssh;
