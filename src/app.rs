@@ -643,6 +643,7 @@ impl AppView {
         self.envs = self.store.list_envs();
         if self.env_id == env_id {
             self.env_id = DEFAULT_ENV.into();
+            crate::windows::set_env(window.window_handle(), DEFAULT_ENV, cx);
             self.state = load_state(&self.store, DEFAULT_ENV);
             self.save_settings();
             self.after_switch(window, cx);

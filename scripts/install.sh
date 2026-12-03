@@ -147,6 +147,10 @@ if ! mv "$NEW" "$DEST"; then
     drop_new
     die "the rename failed; the old bundle is back at $DEST, nothing changed"
   fi
+  if [ "$had_old" = 0 ]; then
+    drop_new
+    die "the rename failed; nothing installed"
+  fi
   die "the rename failed: no bundle at $DEST now; the new one is at $NEW, the old one at $OLD. Move one of them to $DEST by hand"
 fi
 
