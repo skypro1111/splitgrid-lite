@@ -109,11 +109,13 @@ pub fn options(cx: &App) -> WindowOptions {
     bounds.origin += point(px(28. * n), px(28. * n));
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // Like Electron's `hiddenInset`: the traffic lights sit inside our 36px title strip.
+        // Like Electron's `hiddenInset`: the traffic lights sit inside our title strip.
         titlebar: Some(TitlebarOptions {
             title: Some("SplitGrid".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(12.))),
+            // 14px lights with 10px above: their centre is 17px down, the middle of the 34px strip
+            // (chrome::TITLE_H), as far from the window's top edge as from the strip's bottom line.
+            traffic_light_position: Some(point(px(14.), px(10.))),
         }),
         window_min_size: Some(size(px(900.), px(600.))),
         ..Default::default()
