@@ -136,7 +136,7 @@ impl AppView {
         let (pad, header) = (f32::from(px(crate::grid::PANE_PADDING)), f32::from(px(crate::grid::HEADER_H)));
         let strip = if toolbar { f32::from(px(28.)) } else { 0. };
         let w = f32::from(tile.size.width) - 2. * pad;
-        let h = f32::from(tile.size.height) - 2. * pad - header - strip;
+        let h = f32::from(tile.size.height) - pad - f32::from(px(crate::grid::PANE_PADDING_TOP)) - header - strip;
         (w > 0. && h > 0.).then_some((w, h))
     }
 
