@@ -43,6 +43,9 @@ pub struct NativeSettings {
     /// Whole-window UI zoom, as a Chromium zoom level (0 = 100%, ±0.5 a step; crate::ui).
     #[serde(default)]
     pub ui_zoom_level: f32,
+    /// Plugin ids the user switched on (crate::plugin); every other plugin stays off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_plugins: Vec<String>,
 }
 
 fn default_env() -> String {
@@ -56,7 +59,13 @@ fn default_sidebar_width() -> f32 {
 
 impl Default for NativeSettings {
     fn default() -> Self {
-        Self { active_environment: default_env(), sidebar_width: default_sidebar_width(), sidebar_collapsed: false, ui_zoom_level: 0. }
+        Self {
+            active_environment: default_env(),
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+            ui_zoom_level: 0.,
+            enabled_plugins: Vec::new(),
+        }
     }
 }
 
@@ -239,6 +248,13 @@ impl Store {
         s.ui_zoom_level = level;
         self.save_settings(&s)
     }
+
+    /// Persist the enabled plugin ids alone (read-modify-write, like the zoom level).
+    pub fn save_enabled_plugins(&self, ids: &[String]) -> Result<()> {
+        let mut s = self.settings();
+        s.enabled_plugins = ids.to_vec();
+        self.save_settings(&s)
+    }
 }
 
 /// Environment ids become file names: keep them to safe characters, like SplitGrid does.
@@ -331,7 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(store.settings(), NativeSettings::default());
-        let s = NativeSettings { active_environment: "env-x".into(), sidebar_width: 300., sidebar_collapsed: true, ui_zoom_level: 0. };
+        let s = NativeSettings { active_environment: "env-x".into(), sidebar_width: 300., sidebar_collapsed: true, ..NativeSettings::default() };
         store.save_settings(&s).unwrap();
         assert_eq!(store.settings(), s);
     }
@@ -347,6 +363,19 @@ mod tests {
         let s = store.settings();
         assert_eq!(s.ui_zoom_level, 1.5);
         assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
+    }
+
+    #[test]
+    fn enabled_plugins_persist_alone_in_the_lite_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-x","sidebarWidth":250}"#).unwrap();
+        assert!(store.settings().enabled_plugins.is_empty(), "off until enabled");
+        store.save_enabled_plugins(&["forma".into()]).unwrap();
+        let s = store.settings();
+        assert_eq!(s.enabled_plugins, ["forma"]);
+        assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
+        assert!(!store.app_settings_path().exists(), "not in the shared app-settings.json");
     }
 }
 

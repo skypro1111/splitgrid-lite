@@ -566,6 +566,8 @@ impl AppView {
         self.settings.active_environment = self.env_id.clone();
         // App-wide, and maybe changed from another window since this one loaded.
         self.settings.ui_zoom_level = crate::ui::level();
+        // Saved on their own when switched (Store::save_enabled_plugins): keep what is on disk, not this window's copy.
+        self.settings.enabled_plugins = self.store.settings().enabled_plugins;
         if let Err(e) = self.store.save_settings(&self.settings) {
             log::error!("saving settings: {e:#}");
         }
