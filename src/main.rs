@@ -21,6 +21,7 @@ mod picker_layout;
 mod plugin;
 mod procs;
 mod quick_look;
+mod quit_signal;
 mod prompts;
 mod ptyd;
 mod secrets;
@@ -42,6 +43,7 @@ mod theme;
 mod ui;
 #[cfg(feature = "ui-agent")]
 mod ui_agent_host;
+mod window_state;
 mod windows;
 
 use gpui_kit::*;
@@ -172,8 +174,12 @@ fn main() {
                 disabled: false,
             },
         ]);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // The last window closing quits. Its window stays on the saved list (it reopens next
+        // time); one of several closing comes off it (windows::closed, before its view is released).
+        cx.on_window_closed(|cx, id| {
+            let last = cx.windows().is_empty();
+            windows::closed(id, last, cx);
+            if last {
                 cx.quit();
             }
         })
@@ -202,8 +208,13 @@ fn main() {
             let env = cx.global::<windows::Shared>().store.settings().active_environment;
             windows::open_env(Some(env), cx);
         });
-        let options = windows::options(cx);
-        open_window(options, cx, |window, cx| cx.new(|cx| AppView::new(None, window, cx))).expect("failed to open the window");
+        // `kill -TERM` / Ctrl-C quit like a normal quit (on_app_quit flushes run), without asking.
+        quit_signal::listen(cx);
+        // The windows open when Lite last went away; none (or none usable): the last active environment.
+        if !windows::restore(cx) {
+            let options = windows::options(cx);
+            open_window(options, cx, |window, cx| cx.new(|cx| AppView::new(None, window, cx))).expect("failed to open the window");
+        }
         // Development aid for screenshots: SPLITGRID_DEBUG_IDE=<folder> opens an IDE pane on it.
         if let Some(dir) = std::env::var_os("SPLITGRID_DEBUG_IDE") {
             let opts = WindowOptions {

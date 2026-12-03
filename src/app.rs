@@ -322,7 +322,7 @@ impl AppView {
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let ssh_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections…"));
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&notes, window, |this, input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
@@ -347,6 +347,8 @@ impl AppView {
                 _ => {}
             }),
         ];
+        // Its frame, mode, display and activation, for the windows reopened next time.
+        subscriptions.extend(crate::windows::watch(window, cx));
 
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -577,8 +579,10 @@ impl AppView {
         self.settings.active_environment = self.env_id.clone();
         // App-wide, and maybe changed from another window since this one loaded.
         self.settings.ui_zoom_level = crate::ui::level();
-        // Saved on their own when switched (Store::save_enabled_plugins): keep what is on disk, not this window's copy.
-        self.settings.enabled_plugins = self.store.settings().enabled_plugins;
+        // Saved on their own (Store::save_enabled_plugins, save_open_windows): keep what is on disk, not this window's copy.
+        let on_disk = self.store.settings();
+        self.settings.enabled_plugins = on_disk.enabled_plugins;
+        self.settings.open_windows = on_disk.open_windows;
         if let Err(e) = self.store.save_settings(&self.settings) {
             log::error!("saving settings: {e:#}");
         }

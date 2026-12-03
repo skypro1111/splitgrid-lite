@@ -46,6 +46,45 @@ pub struct NativeSettings {
     /// Plugin ids the user switched on (crate::plugin); every other plugin stays off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_plugins: Vec<String>,
+    /// The windows open when Lite last went away, frontmost first (crate::windows reopens them).
+    /// Read leniently: an entry that doesn't parse is dropped, the rest of the file still loads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_windows")]
+    pub open_windows: Vec<SavedWindow>,
+}
+
+/// One window in `openWindows`: the environment it shows and where it was.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedWindow {
+    pub env: String,
+    /// The windowed frame (for a fullscreen window, the frame it returns to), relative to its display.
+    pub bounds: SavedBounds,
+    #[serde(default)]
+    pub mode: WindowMode,
+    /// The display's UUID (stable across reboots); None when it couldn't be read.
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedBounds {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+fn lenient_windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedWindow>, D::Error> {
+    let Value::Array(raw) = Value::deserialize(d)? else { return Ok(Vec::new()) };
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 fn default_env() -> String {
@@ -65,6 +104,7 @@ impl Default for NativeSettings {
             sidebar_collapsed: false,
             ui_zoom_level: 0.,
             enabled_plugins: Vec::new(),
+            open_windows: Vec::new(),
         }
     }
 }
@@ -255,6 +295,16 @@ impl Store {
         s.enabled_plugins = ids.to_vec();
         self.save_settings(&s)
     }
+
+    /// Persist the open windows alone (read-modify-write: two windows never undo each other's other fields).
+    pub fn save_open_windows(&self, windows: &[SavedWindow]) -> Result<()> {
+        let mut s = self.settings();
+        if s.open_windows == windows {
+            return Ok(());
+        }
+        s.open_windows = windows.to_vec();
+        self.save_settings(&s)
+    }
 }
 
 /// Environment ids become file names: keep them to safe characters, like SplitGrid does.
@@ -376,6 +426,50 @@ mod tests {
         assert_eq!(s.enabled_plugins, ["forma"]);
         assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
         assert!(!store.app_settings_path().exists(), "not in the shared app-settings.json");
+    }
+
+    fn window(env: &str, mode: WindowMode) -> SavedWindow {
+        SavedWindow { env: env.into(), bounds: SavedBounds { x: 10., y: 40., w: 1200., h: 800. }, mode, display: Some("D-1".into()) }
+    }
+
+    #[test]
+    fn open_windows_persist_alone_and_older_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-x","sidebarWidth":250,"enabledPlugins":["forma"]}"#).unwrap();
+        assert!(store.settings().open_windows.is_empty(), "a file without the key loads as before");
+        let list = vec![window("env-x", WindowMode::Fullscreen), window("default", WindowMode::Windowed)];
+        store.save_open_windows(&list).unwrap();
+        let s = store.settings();
+        assert_eq!(s.open_windows, list);
+        assert_eq!((s.active_environment.as_str(), s.sidebar_width, s.enabled_plugins.as_slice()), ("env-x", 250., &["forma".to_owned()][..]));
+        let raw: Value = serde_json::from_slice(&fs::read(dir.path().join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            raw["openWindows"][0],
+            serde_json::json!({"env": "env-x", "bounds": {"x": 10.0, "y": 40.0, "w": 1200.0, "h": 800.0}, "mode": "fullscreen", "display": "D-1"})
+        );
+        // An empty list leaves no key behind.
+        store.save_open_windows(&[]).unwrap();
+        assert!(!String::from_utf8(fs::read(dir.path().join(SETTINGS_FILE)).unwrap()).unwrap().contains("openWindows"));
+    }
+
+    #[test]
+    fn a_bad_window_entry_is_dropped_not_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let ok = r#"{"env":"a","bounds":{"x":0,"y":0,"w":900,"h":600}}"#;
+        let file = format!(
+            r#"{{"activeEnvironment":"env-x","sidebarWidth":250,"openWindows":[{ok},{{"env":"b","bounds":null}},{{"env":"c","bounds":{{"x":0,"y":0,"w":9,"h":9}},"mode":"minimized"}},7]}}"#
+        );
+        fs::write(dir.path().join(SETTINGS_FILE), file).unwrap();
+        let s = store.settings();
+        assert_eq!(s.active_environment, "env-x", "the rest of the file still loads");
+        assert_eq!(s.open_windows.len(), 1);
+        assert_eq!((s.open_windows[0].env.as_str(), s.open_windows[0].mode, s.open_windows[0].display.as_deref()), ("a", WindowMode::Windowed, None));
+        // Not a list at all: no windows, the rest still loads.
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-y","openWindows":"x"}"#).unwrap();
+        let s = store.settings();
+        assert_eq!((s.active_environment.as_str(), s.open_windows.len()), ("env-y", 0));
     }
 }
 
