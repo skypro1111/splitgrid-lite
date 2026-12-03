@@ -119,8 +119,14 @@ pub fn parse(argv: &[String]) -> Result<Invocation, Value> {
     let first = argv.first().map(String::as_str).unwrap_or("");
     match first {
         "" | "help" | "--help" | "-h" if argv.len() <= 1 => return Ok(Invocation::Help),
-        // `help <plugin>` reads as `<plugin> help`.
-        "help" | "--help" | "-h" => return parse(&[&argv[1..2], &["help".to_owned()], &argv[2..]].concat()),
+        // `help <plugin>` is `<plugin> help` (built here, not by parsing again: `help help` would never end).
+        "help" | "--help" | "-h" => {
+            let id = &argv[1];
+            if id.starts_with('-') || id == "help" || id == "list" {
+                return Ok(Invocation::Help);
+            }
+            return Ok(Invocation::Plugin { id: id.clone(), command: "help".into(), args: Vec::new(), flags: HostFlags::default() });
+        }
         "list" => {
             let mut flags = HostFlags::default();
             split_flags(&argv[1..], &ALL_FLAGS, &mut flags)?;
@@ -563,6 +569,10 @@ mod tests {
         assert_eq!(plugin(&["help", "forma"]).1, "help");
         assert_eq!(plugin(&["forma"]), ("forma".into(), "help".into(), vec![], HostFlags::default()));
         assert_eq!(err(&["--target", "c-1"]), "usage");
+        // Help of help, in every spelling: the general help, never a loop.
+        for argv in [&["help", "help"][..], &["help", "-h"], &["help", "--help"], &["-h", "-h"], &["--help", "help"], &["help", "list"], &["help", "help", "x"]] {
+            assert_eq!(parse(&s(argv)).unwrap(), Invocation::Help, "{argv:?}");
+        }
     }
 
     #[test]
