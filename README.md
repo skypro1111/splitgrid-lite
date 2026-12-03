@@ -27,7 +27,12 @@ Requirements:
 cargo build                 # debug build of the app
 cargo test --workspace      # unit tests
 scripts/bundle.sh           # release build → target/release/SplitGrid Lite.app
+scripts/install.sh          # install that build into /Applications ([--build] [--restart])
 ```
+
+`scripts/install.sh` moves the old bundle out to `$TMPDIR` instead of deleting it, so it is safe
+while Lite runs; `--restart` then quits Lite with SIGTERM and opens the new one, which reopens the
+windows that were open (persistent terminals reattach).
 
 `scripts/bundle.sh` signs with the first "Apple Development" identity in the keychain.
 Set `SG_SIGN_IDENTITY` to a SHA-1 from `security find-identity -v -p codesigning` to pick

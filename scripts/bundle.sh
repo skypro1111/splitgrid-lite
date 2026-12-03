@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "SplitGrid Lite.app" (release) and, with --install, put it in /Applications.
+# Build "SplitGrid Lite.app" (release) and, with --install, put it in /Applications (scripts/install.sh).
 # Signed with a stable identity when the keychain has one (see the signing step).
 set -eu
 cd "$(dirname "$0")/.."
@@ -101,18 +101,9 @@ else
 fi
 echo "built $APP"
 
+# --install [--restart]: put it in /Applications the one safe way (scripts/install.sh: the old
+# bundle is moved out of /Applications, never deleted, and Lite may keep running).
 if [ "${1:-}" = "--install" ]; then
-  DEST="/Applications/$NAME.app"
-  if pgrep -f "$DEST/Contents/MacOS/splitgrid" >/dev/null; then
-    echo "$NAME is running; quit it first" >&2
-    exit 1
-  fi
-  rm -rf "$DEST"
-  ditto "$APP" "$DEST"
-  # Leave one copy: a second "SplitGrid Lite.app" under target/ would show up in
-  # Spotlight, Launchpad and notification settings next to the installed one.
-  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-  "$LSREGISTER" -u "$APP" 2>/dev/null || true
-  rm -rf "$APP"
-  echo "installed $DEST"
+  shift
+  exec sh scripts/install.sh "$@"
 fi
