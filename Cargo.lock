@@ -8462,6 +8462,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg-plugin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sg-ptyd"
 version = "0.1.0"
 dependencies = [
