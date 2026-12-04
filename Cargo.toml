@@ -73,6 +73,14 @@ sg-history = { path = "crates/sg-history" }
 # Persistent terminals (src/ptyd.rs): the splitgrid-ptyd protocol and client.
 sg-ptyd = { path = "crates/sg-ptyd" }
 
+# Development aid, off by default and never in release bundles (scripts/bundle.sh checks):
+# lets the gpui-agent command line see and drive this build (src/ui_agent_host.rs,
+# scripts/ui-agent.sh). Screenshots need gpui's test-support, which gpui-kit forwards.
+ui-agent = { path = "crates/ui-agent", optional = true, features = ["screenshots"] }
+
+[features]
+ui-agent = ["dep:ui-agent", "gpui-kit/test-support"]
+
 [dev-dependencies]
 tempfile = "3"
 

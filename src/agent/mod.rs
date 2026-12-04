@@ -137,17 +137,40 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Drop any SPLITGRID_* we inherited (launched from another SplitGrid's
-/// terminal): our shells must only ever see our own.
-pub fn scrub_inherited_env() {
-    for (key, _) in std::env::vars_os() {
+/// gpui-agent's variables, taken out of our env by [`scrub_inherited_env`]: only a `ui-agent`
+/// build reads them (src/ui_agent_host.rs), and our shells must never inherit them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UiAgentEnv {
+    /// GPUI_AGENT_SOCKET: the socket `gpui-agent launch` asked us to serve on.
+    pub socket: Option<String>,
+    /// GPUI_AGENT.
+    pub announce: Option<String>,
+}
+
+/// Whether an inherited variable comes out of our env: any SPLITGRID_* (launched from another
+/// SplitGrid's terminal; our shells must only ever see our own) except our own development
+/// switches (SPLITGRID_DEBUG_*, SPLITGRID_HUD), and gpui-agent's GPUI_AGENT*.
+fn scrubbed(key: &str) -> bool {
+    (key.starts_with("SPLITGRID_") && !key.starts_with("SPLITGRID_DEBUG") && key != "SPLITGRID_HUD") || key.starts_with("GPUI_AGENT")
+}
+
+/// Drop what [`scrubbed`] names from our env; returns gpui-agent's variables.
+pub fn scrub_inherited_env() -> UiAgentEnv {
+    let mut ui = UiAgentEnv::default();
+    for (key, value) in std::env::vars_os() {
         let k = key.to_string_lossy();
-        // Our own development switches (SPLITGRID_DEBUG_*, SPLITGRID_HUD) stay.
-        if k.starts_with("SPLITGRID_") && !k.starts_with("SPLITGRID_DEBUG") && k != "SPLITGRID_HUD" {
-            // SAFETY: called first thing in main, before any other thread exists.
-            unsafe { std::env::remove_var(&key) };
+        if !scrubbed(&k) {
+            continue;
         }
+        match &*k {
+            "GPUI_AGENT_SOCKET" => ui.socket = value.into_string().ok(),
+            "GPUI_AGENT" => ui.announce = value.into_string().ok(),
+            _ => {}
+        }
+        // SAFETY: called first thing in main, before any other thread exists.
+        unsafe { std::env::remove_var(&key) };
     }
+    ui
 }
 
 impl crate::app::AppView {
@@ -407,6 +430,17 @@ impl crate::app::AppView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scrubbed_variables() {
+        use super::scrubbed;
+        for key in ["SPLITGRID_TERMINAL", "SPLITGRID_BROWSER_TOKEN", "GPUI_AGENT_SOCKET", "GPUI_AGENT", "GPUI_AGENT_SESSION"] {
+            assert!(scrubbed(key), "{key}");
+        }
+        for key in ["SPLITGRID_DEBUG_UI_AGENT", "SPLITGRID_DEBUG_LAYOUT", "SPLITGRID_HUD", "HOME", "PATH"] {
+            assert!(!scrubbed(key), "{key}");
+        }
+    }
+
     use super::*;
 
     #[test]
