@@ -1,0 +1,25 @@
+[package]
+name = "ui-agent"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The in-app side of gpui-agent (github.com/wsp-labs/gpui-agent), vendored for SplitGrid Lite's `ui-agent` feature."
+
+[features]
+# Screenshots and recordings: Window::render_to_image, which gpui has only with test-support.
+# Off by default so a workspace build never turns test-support on for the app.
+screenshots = ["gpui/test-support", "dep:image"]
+
+[dependencies]
+# Needs the patched copy in vendor/gpui-pre (the workspace's [patch.crates-io]).
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+anyhow.workspace = true
+async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

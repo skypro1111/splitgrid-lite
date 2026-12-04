@@ -38,6 +38,8 @@ mod sync_settings;
 mod terminal;
 mod theme;
 mod ui;
+#[cfg(feature = "ui-agent")]
+mod ui_agent_host;
 mod windows;
 
 use gpui_kit::*;
@@ -75,7 +77,9 @@ fn init_logging() {
 }
 
 fn main() {
-    agent::scrub_inherited_env();
+    let ui_agent_env = agent::scrub_inherited_env();
+    #[cfg(not(feature = "ui-agent"))]
+    let _ = ui_agent_env;
     init_logging();
 
     // One data directory with the Electron app: the same workspaces,
@@ -119,6 +123,9 @@ fn main() {
 
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // A `ui-agent` development build with SPLITGRID_DEBUG_UI_AGENT=1: serve gpui-agent.
+        #[cfg(feature = "ui-agent")]
+        ui_agent_host::init(ui_agent_env, cx);
         // Settings → Appearance: the background colour and fonts, before anything draws.
         let appearance = store.app_settings();
         theme::set_palette(background::derive(Some(&background::from_settings(&appearance))));

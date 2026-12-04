@@ -67,7 +67,7 @@ fn dispatch(req: Request, cx: &mut App) {
 }
 
 /// The AppView a window shows: its root, or the root inside gpui-kit's `Root`.
-fn app_view(handle: AnyWindowHandle, cx: &mut App) -> Option<Entity<AppView>> {
+pub(crate) fn app_view(handle: AnyWindowHandle, cx: &mut App) -> Option<Entity<AppView>> {
     let root = handle.update(cx, |root, _, _| root).ok()?;
     if let Ok(view) = root.clone().downcast::<AppView>() {
         return Some(view);

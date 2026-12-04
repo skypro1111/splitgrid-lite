@@ -1,5 +1,7 @@
 [workspace]
 members = [".", "crates/*"]
+# vendor/gpui-pre is a patched dependency (see [patch.crates-io]), not a member.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -19,7 +21,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
-gpui-kit = { version = "=0.9.1", default-features = false, features = ["component", "assets", "tree-sitter-languages"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-languages"] }
 alacritty_terminal = "0.26"
 aes-gcm = "0.10"
 anyhow = "1"
@@ -71,6 +73,14 @@ sg-history = { path = "crates/sg-history" }
 # Persistent terminals (src/ptyd.rs): the splitgrid-ptyd protocol and client.
 sg-ptyd = { path = "crates/sg-ptyd" }
 
+# Development aid, off by default and never in release bundles (scripts/bundle.sh checks):
+# lets the gpui-agent command line see and drive this build (src/ui_agent_host.rs,
+# scripts/ui-agent.sh). Screenshots need gpui's test-support, which gpui-kit forwards.
+ui-agent = { path = "crates/ui-agent", optional = true, features = ["screenshots"] }
+
+[features]
+ui-agent = ["dep:ui-agent", "gpui-kit/test-support"]
+
 [dev-dependencies]
 tempfile = "3"
 
@@ -82,3 +92,9 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# gpui-pre with gpui-agent's frame record (scripts/vendor-gpui-pre.sh, patches/). Every build uses
+# it; the record stays off unless the `ui-agent` feature turns it on, so release builds behave as
+# with crates.io's copy.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
