@@ -1,5 +1,7 @@
 [workspace]
 members = [".", "crates/*"]
+# vendor/gpui-pre is a patched dependency (see [patch.crates-io]), not a member.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -82,3 +84,9 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# gpui-pre with gpui-agent's frame record (scripts/vendor-gpui-pre.sh, patches/). Every build uses
+# it; the record stays off unless the `ui-agent` feature turns it on, so release builds behave as
+# with crates.io's copy.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
