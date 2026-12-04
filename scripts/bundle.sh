@@ -12,6 +12,8 @@ cargo build --release
 # The persistent-terminal daemon and its menu-bar helper (src/ptyd.rs installs
 # them from Contents/MacOS into the data dir): a plain build only builds the root package.
 cargo build --release -p sg-ptyd -p sg-sessions
+# The `ui-agent` development aid never ships (scripts/ui-agent.sh builds it separately).
+scripts/check-no-ui-agent.sh target/release/splitgrid
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

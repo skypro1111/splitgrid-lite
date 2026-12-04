@@ -34,6 +34,39 @@ on every rebuild.
 The browser extension lives in `extension/`. Build it with `npm install && npm run build`,
 then load `extension/dist` unpacked in Chrome.
 
+## Driving a development build (gpui-agent)
+
+A gpui window is one GPU surface, so browser automation tools can't see inside it.
+[gpui-agent](https://github.com/wsp-labs/gpui-agent) (Apache-2.0) can: the app records what
+each frame drew and serves it over a Unix socket. An agent then takes outline snapshots with
+refs and source locations, clicks, types, waits, and takes screenshots that the app renders
+itself, so no Screen Recording permission is needed. In Lite this is the `ui-agent` cargo feature,
+which is off by default. `scripts/bundle.sh` refuses a release binary that contains it.
+
+```sh
+cargo install --locked --git https://github.com/wsp-labs/gpui-agent --rev c9b8b63 gpui-agent-cli
+scripts/ui-agent.sh launch --build          # dev build under a throwaway HOME; a window opens unfocused
+gpui-agent snapshot -i                      # what can be clicked or typed into
+gpui-agent click id:split-r-<pane id>       # or a ref from the snapshot: gpui-agent click @e21
+gpui-agent screenshot --annotate shot.png
+gpui-agent get probe windows                # each window's environment, workspace and panes
+scripts/ui-agent.sh close                   # stop it and delete its HOME
+```
+
+The build serves only while `SPLITGRID_DEBUG_UI_AGENT=1` is set, which the script sets. It serves
+on an owner-only socket and never on a network port. `--fixture <dir>` seeds the throwaway data
+dir. `GPUI_AGENT_SESSION` runs separate instances side by side. `gpui-agent skills get core` is
+the full command guide.
+
+The frame record needs a small patch to gpui. `vendor/gpui-pre` is crates.io's `gpui-pre` with
+`patches/gpui-pre-<version>-agent.patch` applied. `[patch.crates-io]` makes every build use it,
+and with the feature off the record stays off. When gpui-kit moves to another gpui-pre, rebase
+the patch, then update the version and checksum in `scripts/vendor-gpui-pre.sh` and run it.
+
+Not visible to gpui-agent: the browser pane's page (a WKWebView outside gpui's scene; use
+`sg-browser` for it) and native dialogs. While the tool is attached, prompts draw inside the
+window, and open and save panels are answered with `gpui-agent pick`.
+
 ## Layout
 
 | Path | What |
@@ -43,9 +76,11 @@ then load `extension/dist` unpacked in Chrome.
 | `crates/sg-sessions` | the menu-bar helper listing persistent sessions |
 | `crates/sg-history` | opt-in searchable history of Claude Code sessions |
 | `crates/sql-*` | the SQL pane's drivers (PostgreSQL, MySQL, SQLite, SQL Server) and language tools |
+| `crates/ui-agent` | gpui-agent's in-app server, vendored (Apache-2.0), for the `ui-agent` feature |
+| `vendor/gpui-pre`, `patches/` | gpui-pre with gpui-agent's frame record (see above) |
 | `extension/` | the Chrome extension agents drive a browser tab through |
 | `resources/` | agent helper scripts, `sg-*` skills and notification sounds, copied from the Electron app and kept in step with it by hand |
 | `assets/`, `icon/` | icons and the app icon |
-| `scripts/` | bundling and icon generation |
+| `scripts/` | bundling, icon generation, vendoring gpui-pre, the gpui-agent launcher |
 
 The code is hand-formatted at about 160 columns. Don't run `cargo fmt` on whole files.
