@@ -1,13 +1,14 @@
 ---
 name: sg-history
-description: Searches the record of earlier Claude Code sessions in this SplitGrid workspace through $SPLITGRID_HISTORY_CLI - keyword and semantic search over past turns and decision notes, plus which sessions edited a file or led to the commit behind a line. Claude keeps no memory between sessions and code rarely records why it is the way it is, so this is the only way to recover past reasoning. Use it proactively, without being asked - before changing or reverting code that looks deliberate or odd, before trying a fix or approach that may already have been tried, when an error looks familiar, when the user refers to earlier work ("last time", "as we discussed", "we already decided", "why did we"), and when asked why a file or line changed. Not for questions the current code or git log answers on their own. Requires a SplitGrid terminal with Workspace history enabled.
+description: Searches the record of earlier Claude Code (and Google Antigravity) sessions in this SplitGrid workspace through $SPLITGRID_HISTORY_CLI - keyword and semantic search over past turns and decision notes, plus which sessions edited a file or led to the commit behind a line. Claude keeps no memory between sessions and code rarely records why it is the way it is, so this is the only way to recover past reasoning. Use it proactively, without being asked - before changing or reverting code that looks deliberate or odd, before trying a fix or approach that may already have been tried, when an error looks familiar, when the user refers to earlier work ("last time", "as we discussed", "we already decided", "why did we"), and when asked why a file or line changed. Not for questions the current code or git log answers on their own. Requires a SplitGrid terminal with Workspace history enabled.
 ---
 
 # SplitGrid workspace history
 
-Every earlier Claude Code session that ran in this workspace's folder is
-indexed, one **chunk** per turn: a user prompt plus everything the assistant
-said and did until the next prompt. Query it through the CLI:
+Every earlier Claude Code session (and Google Antigravity conversation) that
+ran in this workspace's folder is indexed, one **chunk** per turn: a user
+prompt plus everything the assistant said and did until the next prompt. Query
+it through the CLI:
 
 ```sh
 "$SPLITGRID_HISTORY_CLI" <command> [args...]
@@ -33,7 +34,7 @@ history enabled, and this skill does not apply. Each call prints one JSON line:
   or treat it as the literal value.
 - **`history_disabled`** means the user hasn't turned the feature on. Mention
   that Workspace history can be enabled in SplitGrid Settings, then carry on
-  without it. Don't grep `~/.claude/projects` by hand instead.
+  without it. Don't grep `~/.claude/projects` or `~/.gemini` by hand instead.
 
 ## Workflow
 
@@ -98,6 +99,8 @@ rather than the Edit/Write tools are not linked to files.
 - `"kind":"summary"` on a hit: a compaction summary (a recap of an earlier part
   of a session), not a literal turn.
 - `"kind":"decision"` on a hit: a decision note (below).
+- `"agent":"antigravity"` on a hit or session: it came from Google Antigravity
+  (`agy`), not Claude Code; its session id is the Antigravity conversation id.
 - `"truncated":true` on a `show` chunk: a very long turn was cut. Search again
   with narrower terms rather than expecting more from the same chunk.
 - A `"note"` field: the index is still being built or is paused, so an empty or

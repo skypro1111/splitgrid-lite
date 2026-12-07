@@ -134,13 +134,13 @@ pub fn progress_line(p: &HistoryProgress) -> (String, Option<f64>) {
 pub fn estimate_headline(e: &HistoryEstimate) -> String {
     if e.transcript_files > 0 {
         format!(
-            "Found {} transcript file{} ({}) from Claude Code sessions in your workspace folders.",
+            "Found {} transcript file{} ({}) from Claude Code and Antigravity sessions in your workspace folders.",
             count(e.transcript_files),
             plural(e.transcript_files, "", "s"),
             format_bytes(e.transcript_bytes as f64)
         )
     } else {
-        "No Claude Code transcripts found in your workspace folders yet — new sessions are indexed as they happen.".into()
+        "No Claude Code or Antigravity transcripts found in your workspace folders yet — new sessions are indexed as they happen.".into()
     }
 }
 
@@ -802,7 +802,7 @@ impl AppView {
         let mut card = super::card("Workspace history", None).child(div().mt(px(14.)).child(toggle(
             "history",
             "Enable workspace history",
-            Some("Indexes the Claude Code sessions that ran in each workspace's folder so agents can search past decisions through the sg-history skill (requires Agent integrations). It is local and private: a local embedding model does the work and nothing is uploaded. Off by default — turning it on downloads the llama.cpp runtime and a ~310 MB model, after you confirm. Applies immediately."),
+            Some("Indexes the Claude Code and Antigravity sessions that ran in each workspace's folder so agents can search past decisions through the sg-history skill (requires Agent integrations). It is local and private: a local embedding model does the work and nothing is uploaded. Off by default — turning it on downloads the llama.cpp runtime and a ~310 MB model, after you confirm. Applies immediately."),
             on,
             ui.busy(),
             |this, _, cx| this.history_do(|ui, p| ui.toggle(p), cx),
@@ -1130,7 +1130,7 @@ mod tests {
         assert_eq!(ui.phase, Phase::Confirm);
         assert_eq!(
             estimate_headline(ui.estimate.as_ref().unwrap()),
-            "Found 1,234 transcript files (2.0 GB) from Claude Code sessions in your workspace folders."
+            "Found 1,234 transcript files (2.0 GB) from Claude Code and Antigravity sessions in your workspace folders."
         );
         assert_eq!(format_bytes(estimate().download_bytes as f64), "420 MB");
         assert_eq!(format_bytes(estimate().disk_bytes as f64), "1.5 GB");
@@ -1139,7 +1139,7 @@ mod tests {
         assert!(!ui.on(&p));
         assert_eq!(
             estimate_headline(&HistoryEstimate::default()),
-            "No Claude Code transcripts found in your workspace folders yet — new sessions are indexed as they happen."
+            "No Claude Code or Antigravity transcripts found in your workspace folders yet — new sessions are indexed as they happen."
         );
     }
 

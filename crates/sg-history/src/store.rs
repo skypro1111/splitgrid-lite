@@ -1403,7 +1403,7 @@ impl HistoryStore {
             ranked[limit.min(ranked.len()) - 1].score
         };
         let mut st = c.prepare_cached(
-            "SELECT c.id, c.session_id, c.ts, c.kind, c.text, s.title, m.note_kind, m.sources
+            "SELECT c.id, c.session_id, c.ts, c.kind, c.text, s.title, m.note_kind, m.sources, s.file
              FROM chunks c LEFT JOIN sessions s ON s.id = c.session_id
              LEFT JOIN note_meta m ON m.chunk_rid = c.rid WHERE c.rid = ?",
         )?;
@@ -1413,6 +1413,7 @@ impl HistoryStore {
             i64,
             String,
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -1433,6 +1434,7 @@ impl HistoryStore {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 })
                 .optional()?;
@@ -1451,7 +1453,7 @@ impl HistoryStore {
             .into_iter()
             .take(limit)
             .map(
-                |(h, (id, sid, ts, kind, text, title, note_kind, sources))| SearchHit {
+                |(h, (id, sid, ts, kind, text, title, note_kind, sources, file))| SearchHit {
                     chunk_id: id,
                     session_id: sid,
                     ts,
@@ -1460,6 +1462,7 @@ impl HistoryStore {
                     score: h.score,
                     session_title: title.filter(|t| !t.is_empty()),
                     note: note_ref(note_kind, sources),
+                    agent: file.as_deref().and_then(crate::antigravity::session_agent).map(str::to_string),
                 },
             )
             .collect())

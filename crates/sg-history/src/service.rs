@@ -23,11 +23,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use crate::antigravity::discover_antigravity_transcripts;
 use crate::distill::{
     ClaudeCliDistillRunner, DISTILL_MODEL_LABEL, DistillRunResult, DistillRunner, HAIKU_PRICE_LOW,
     resolve_claude_executable,
 };
 use crate::git_why::{commits_for_file, match_edits_to_commits};
+use crate::transcripts::transcript_belongs_to;
 use crate::indexer::{DistillScanResult, HistoryIndexer, IndexerOptions};
 use crate::runtime::{
     EmbedKind, EmbeddingRuntime, EmbeddingRuntimeOptions, InstallProgress, RuntimeLike,
@@ -218,6 +220,7 @@ impl Inner {
         slot.get_or_insert_with(|| {
             Arc::new(HistoryIndexer::new(IndexerOptions {
                 projects_dir: self.cfg.projects_dir.clone(),
+                antigravity_dirs: self.cfg.antigravity_dirs.clone(),
                 data_dir: self.cfg.root_dir.join("db"),
                 workspaces: self.cfg.workspaces.clone(),
                 embedder: self.runtime(),
@@ -342,9 +345,12 @@ impl Inner {
     // ─── Consent ───────────────────────────────────────────────────────────
 
     /// Stat-only: the slug of each workspace folder names Claude Code's project
-    /// dir for sessions started there. Reads no transcript, touches no network.
+    /// dir for sessions started there. Antigravity's folders come from its two
+    /// small cache files (conversation metadata), read here; its transcripts are
+    /// only stat()ed. Reads no transcript, touches no network.
     pub(crate) fn estimate(&self) -> Result<HistoryEstimate> {
         let mut slugs: Vec<String> = Vec::new();
+        let mut folders: Vec<String> = Vec::new();
         for w in (self.cfg.workspaces)() {
             if let Some(f) = w.working_directory.map(|p| path_str(&p)) {
                 let f = f.trim();
@@ -353,6 +359,7 @@ impl Inner {
                     if !slugs.contains(&slug) {
                         slugs.push(slug);
                     }
+                    folders.push(f.to_string());
                 }
             }
         }
@@ -369,6 +376,14 @@ impl Inner {
                 let (f, b) = jsonl_bytes(&d.path());
                 files += f;
                 bytes += b;
+            }
+        }
+        if !folders.is_empty() {
+            for conv in discover_antigravity_transcripts(&self.cfg.antigravity_dirs) {
+                if folders.iter().any(|f| transcript_belongs_to(&conv.dirs, Some(f), None)) {
+                    files += 1;
+                    bytes += conv.file.size;
+                }
             }
         }
         let rt = self.runtime();
@@ -653,20 +668,23 @@ impl Inner {
             use notify::Watcher;
             let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res
-                    && ev
-                        .paths
-                        .iter()
-                        .any(|p| p.extension().is_some_and(|e| e == "jsonl"))
+                    && ev.paths.iter().any(|p| {
+                        p.extension().is_some_and(|e| e == "jsonl")
+                            || p.file_name().is_some_and(|n| n == "conversation_metadata.json" || n == "last_conversations.json")
+                    })
                     && let Some(me) = weak.upgrade()
                 {
                     me.schedule_scan();
                 }
             })
             .ok()?;
-            // No projects dir yet (Claude Code never ran): the interval covers it.
-            w.watch(&self.cfg.projects_dir, notify::RecursiveMode::Recursive)
-                .ok()?;
-            Some(w)
+            // A dir that doesn't exist yet (the agent never ran) is not watched: the interval covers it.
+            let mut watching = w.watch(&self.cfg.projects_dir, notify::RecursiveMode::Recursive).is_ok();
+            for app in &self.cfg.antigravity_dirs {
+                watching |= w.watch(&app.join("brain"), notify::RecursiveMode::Recursive).is_ok();
+                watching |= w.watch(&app.join("cache"), notify::RecursiveMode::NonRecursive).is_ok();
+            }
+            watching.then_some(w)
         })();
         let stop = Arc::new(AtomicBool::new(false));
         {

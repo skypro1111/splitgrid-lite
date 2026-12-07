@@ -43,6 +43,7 @@ fn enable_index_and_search() {
     let svc = HistoryService::new(HistoryConfig {
         root_dir: root,
         projects_dir: projects,
+        antigravity_dirs: vec![],
         workspaces: Arc::new(move || vec![ws.clone()]),
         claude_binary: Arc::new(|| None),
         log: Arc::new(|m: &str| eprintln!("{m}")),
