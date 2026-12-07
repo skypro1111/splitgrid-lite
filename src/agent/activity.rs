@@ -165,6 +165,15 @@ pub fn apply(prev: Option<&TermActivity>, event: HookEvent, payload: &Value, now
                 }
             }
             (Some("PostToolUse"), _) => to(&owned, now, State::Working, clear, None),
+            // No approval shows any more (Antigravity's CLI state): a permission wait is over.
+            // Anything else stays as it is, a question waiting on its answer included.
+            (Some("PermissionResolved"), _) => {
+                let asking = owned.pending.as_ref().is_some_and(|p| p.tool_name == "AskUserQuestion");
+                if owned.state != State::Waiting || asking {
+                    return None;
+                }
+                to(&owned, now, State::Working, |_| {}, None)
+            }
             _ => to(&owned, now, State::Working, |a| a.awaiting_background = false, None),
         },
         HookEvent::Stop => {

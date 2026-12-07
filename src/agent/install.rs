@@ -64,11 +64,14 @@ const PLUGIN_RECORD_FILE: &str = "lite-plugin-skills.json";
 struct EventMap {
     agent_event: &'static str,
     splitgrid_event: &'static str,
-    matcher: bool,
+    /// The tool-name matcher of a grouped event; empty: none.
+    matcher: &'static str,
+    /// What the handler prints for the agent after reporting; empty: nothing.
+    reply: &'static str,
 }
 
 const fn ev(agent_event: &'static str, splitgrid_event: &'static str, matcher: bool) -> EventMap {
-    EventMap { agent_event, splitgrid_event, matcher }
+    EventMap { agent_event, splitgrid_event, matcher: if matcher { "*" } else { "" }, reply: "" }
 }
 
 /// How an agent's config file holds hooks.
@@ -134,7 +137,10 @@ pub const CODEX: HookDef = HookDef {
 /// Google Antigravity: its CLI (`agy`), 2.0 and IDE share `~/.gemini/config`, which
 /// Gemini CLI (also under `~/.gemini`) doesn't read. Its payloads are turned into
 /// Claude's by `agent::antigravity`, which picks the event from the payload.
-/// PreToolUse stays out: its handler must answer with a permission decision.
+/// PreToolUse runs only for `ask_question` (a question waits on the user) and
+/// answers `allow`, which leaves the call to the next hook and the default
+/// policy. Tool approvals have no hook event: the CLI's `title` command reports
+/// them ([`ANTIGRAVITY_TITLE`]).
 pub const ANTIGRAVITY: HookDef = HookDef {
     id: "antigravity",
     config_dir: ".gemini/config",
@@ -142,12 +148,25 @@ pub const ANTIGRAVITY: HookDef = HookDef {
     config_file: "hooks.json",
     hooks_key: "splitgrid",
     timeout_sec: 5,
-    events: &[ev("SessionStart", "session-start", false), ev("PreInvocation", "prompt", false), ev("PostToolUse", "tool", true), ev("Stop", "stop", false)],
+    events: &[
+        ev("SessionStart", "session-start", false),
+        ev("PreInvocation", "prompt", false),
+        EventMap { agent_event: "PreToolUse", splitgrid_event: "tool", matcher: "ask_question", reply: r#"{"decision":"allow"}"# },
+        ev("PostToolUse", "tool", true),
+        ev("Stop", "stop", false),
+    ],
     shape: Shape::Named,
     detect: &[".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide"],
 };
 
 pub const HOOK_DEFS: [&HookDef; 3] = [&CLAUDE, &CODEX, &ANTIGRAVITY];
+
+/// Antigravity CLI's settings, whose `title` command it runs, with its session
+/// state as JSON, whenever the agent's state changes. That state says when a
+/// tool approval is showing (`tool_confirmation_pending`), so Lite's helper
+/// reports it, then prints the window title. A `title` of the user's own is left alone.
+const ANTIGRAVITY_CLI_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+pub const ANTIGRAVITY_TITLE: &str = "title";
 
 /// Where things are: the user's home (and the agents' own overrides).
 #[derive(Clone, Debug)]
@@ -183,6 +202,11 @@ impl Env {
     }
 
     /// Whether `def`'s agent is on this machine.
+    fn antigravity_cli_settings(&self) -> Option<PathBuf> {
+        let file = self.home.join(ANTIGRAVITY_CLI_SETTINGS);
+        file.parent().is_some_and(Path::exists).then_some(file)
+    }
+
     fn present(&self, def: &HookDef) -> bool {
         if def.detect.is_empty() { self.config_dir(def).exists() } else { def.detect.iter().any(|p| self.home.join(p).exists()) }
     }
@@ -349,6 +373,13 @@ impl Installer {
                 Err(e) => log::error!("agent hooks: installing for {}: {e:#}", def.id),
             }
         }
+        if let Some(file) = self.env.antigravity_cli_settings() {
+            match edit_config(&file, |root| apply_title(root, &self.helper)) {
+                Ok(true) => log::info!("agent hooks: Antigravity CLI title command installed"),
+                Ok(false) => {}
+                Err(e) => log::error!("agent hooks: Antigravity CLI title command: {e:#}"),
+            }
+        }
         self.sync_skills(wanted);
         self.sync_plugin_skills_locked(true);
     }
@@ -358,6 +389,11 @@ impl Installer {
             if let Err(e) = remove_hooks_in_file(&self.config_file(def), def, HELPER_MARKER) {
                 log::error!("agent hooks: removing for {}: {e:#}", def.id);
             }
+        }
+        if let Some(file) = self.env.antigravity_cli_settings().filter(|f| f.exists())
+            && let Err(e) = edit_config(&file, |root| Ok(remove_title(root)))
+        {
+            log::error!("agent hooks: removing the Antigravity CLI title command: {e:#}");
         }
         for root in self.env.skill_roots() {
             let mut record = self.record(root.record_file);
@@ -798,7 +834,59 @@ fn named_commands(hook: &Value) -> impl Iterator<Item = &str> {
 
 /// The handler that runs our helper for one event.
 fn handler(def: &HookDef, e: &EventMap, helper: &Path) -> Value {
-    json!({ "type": "command", "command": format!("\"{}\" {}", helper.display(), e.splitgrid_event), "timeout": def.timeout_sec })
+    let mut command = format!("\"{}\" {}", helper.display(), e.splitgrid_event);
+    if !e.reply.is_empty() {
+        command.push_str(&format!("; printf '%s\\n' '{}'", e.reply));
+    }
+    json!({ "type": "command", "command": command, "timeout": def.timeout_sec })
+}
+
+/// Ours: the helper reports the state, then the title is the agent and its folder.
+fn title_command(helper: &Path) -> String {
+    format!("\"{}\" status; printf 'agy · %s' \"${{PWD##*/}}\"", helper.display())
+}
+
+/// Install our `title` command unless the user has one of their own; true when changed.
+fn apply_title(root: &mut Value, helper: &Path) -> Result<bool> {
+    let obj = root.as_object_mut().context("config is not a JSON object")?;
+    let current = obj.get(ANTIGRAVITY_TITLE);
+    let command = current.and_then(|t| t.get("command")).and_then(Value::as_str);
+    if current.is_some() && !command.is_some_and(|c| c.contains(HELPER_MARKER)) {
+        return Ok(false);
+    }
+    // Another install's helper that still exists keeps its entry.
+    if command.and_then(helper_of).is_some_and(|p| !same_file(&p, helper) && p.is_file()) {
+        return Ok(false);
+    }
+    let mut want = json!({ "type": "command", "command": title_command(helper) });
+    // The user may have switched it off with /title.
+    if let Some(enabled) = current.and_then(|t| t.get("enabled")) {
+        want["enabled"] = enabled.clone();
+    }
+    if current == Some(&want) {
+        return Ok(false);
+    }
+    obj.insert(ANTIGRAVITY_TITLE.to_owned(), want);
+    Ok(true)
+}
+
+/// Remove our `title` command; true when there was one.
+fn remove_title(root: &mut Value) -> bool {
+    let ours = root.get(ANTIGRAVITY_TITLE).and_then(|t| t.get("command")).and_then(Value::as_str).is_some_and(|c| c.contains(HELPER_MARKER));
+    if ours {
+        root.as_object_mut().unwrap().remove(ANTIGRAVITY_TITLE);
+    }
+    ours
+}
+
+/// Read, change and (only when changed) write a JSON config; a malformed one is left alone.
+fn edit_config(file: &Path, change: impl FnOnce(&mut Value) -> Result<bool>) -> Result<bool> {
+    let (mut root, _) = read_config(file)?;
+    if !change(&mut root)? {
+        return Ok(false);
+    }
+    write_config(file, &root)?;
+    Ok(true)
 }
 
 /// `"<helper>" <event>` → the helper path.
@@ -848,7 +936,7 @@ pub fn apply_hooks(root: &mut Value, def: &HookDef, helper: &Path) -> Result<()>
             .iter()
             .map(|e| {
                 let h = handler(def, e, helper);
-                let list = if e.matcher { json!([{ "matcher": "*", "hooks": [h] }]) } else { json!([h]) };
+                let list = if e.matcher.is_empty() { json!([h]) } else { json!([{ "matcher": e.matcher, "hooks": [h] }]) };
                 (e.agent_event.to_owned(), list)
             })
             .collect();
@@ -860,8 +948,8 @@ pub fn apply_hooks(root: &mut Value, def: &HookDef, helper: &Path) -> Result<()>
         let mut kept: Vec<Value> = hooks.get(e.agent_event).and_then(Value::as_array).cloned().unwrap_or_default();
         kept.retain(|entry| !is_owned(entry, HELPER_MARKER));
         let mut entry = Map::new();
-        if e.matcher {
-            entry.insert("matcher".into(), "*".into());
+        if !e.matcher.is_empty() {
+            entry.insert("matcher".into(), e.matcher.into());
         }
         entry.insert("hooks".into(), json!([handler(def, e, helper)]));
         kept.push(Value::Object(entry));
@@ -1376,9 +1464,11 @@ mod tests {
         let v = read(&file);
         assert_eq!(v["lint"], theirs["lint"], "the user's hook is kept");
         let ours = v["splitgrid"].as_object().unwrap();
-        assert_eq!(ours.keys().map(String::as_str).collect::<Vec<_>>(), ["SessionStart", "PreInvocation", "PostToolUse", "Stop"]);
-        assert!(ours.get("PreToolUse").is_none(), "PreToolUse must answer a permission decision");
+        assert_eq!(ours.keys().map(String::as_str).collect::<Vec<_>>(), ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]);
         let helper = f.inst.helper.to_string_lossy().into_owned();
+        // PreToolUse: questions only, answering `allow` (the default policy still decides).
+        assert_eq!(v["splitgrid"]["PreToolUse"][0]["matcher"], "ask_question");
+        assert_eq!(v["splitgrid"]["PreToolUse"][0]["hooks"][0]["command"], format!("\"{helper}\" tool; printf '%s\\n' '{{\"decision\":\"allow\"}}'"));
         assert_eq!(v["splitgrid"]["Stop"][0]["command"], format!("\"{helper}\" stop"), "flat handler");
         assert_eq!(v["splitgrid"]["PostToolUse"][0]["matcher"], "*");
         assert_eq!(v["splitgrid"]["PostToolUse"][0]["hooks"][0]["command"], format!("\"{helper}\" tool"));
@@ -1392,6 +1482,46 @@ mod tests {
         assert_eq!(read(&file), theirs);
         assert!(!config.join("skills/sg-browser").exists());
         assert!(!f.claude.join("skills/sg-browser").exists());
+    }
+
+    #[test]
+    fn antigravity_cli_title_command_is_ours_only_when_the_user_has_none() {
+        let f = fixture();
+        let home = f.inst.env.home.clone();
+        let file = home.join(ANTIGRAVITY_CLI_SETTINGS);
+        settings(&f, json!({"agentIntegrations": true}));
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        f.inst.apply();
+        assert!(!file.exists(), "no CLI, no settings");
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, json!({"trustedWorkspaces": ["/w"], "statusLine": {"command": "x"}}).to_string()).unwrap();
+        f.inst.apply();
+        let v = read(&file);
+        let helper = f.inst.helper.to_string_lossy().into_owned();
+        assert_eq!(v["title"]["command"], format!("\"{helper}\" status; printf 'agy · %s' \"${{PWD##*/}}\""));
+        assert_eq!((&v["trustedWorkspaces"][0], &v["statusLine"]["command"]), (&json!("/w"), &json!("x")), "the rest is kept");
+
+        // Switched off with /title: stays off on the next sync.
+        let mut off = v.clone();
+        off["title"]["enabled"] = false.into();
+        fs::write(&file, off.to_string()).unwrap();
+        f.inst.apply();
+        assert_eq!(read(&file)["title"]["enabled"], false);
+
+        // Integrations off: ours goes, the rest stays.
+        settings(&f, json!({"agentIntegrations": false}));
+        f.inst.apply();
+        assert_eq!(read(&file), json!({"trustedWorkspaces": ["/w"], "statusLine": {"command": "x"}}));
+
+        // The user's own title is never replaced or removed.
+        let theirs = json!({"title": {"type": "command", "command": "~/my-title.sh"}});
+        fs::write(&file, theirs.to_string()).unwrap();
+        settings(&f, json!({"agentIntegrations": true}));
+        f.inst.apply();
+        settings(&f, json!({"agentIntegrations": false}));
+        f.inst.apply();
+        assert_eq!(read(&file), theirs);
     }
 
     #[test]

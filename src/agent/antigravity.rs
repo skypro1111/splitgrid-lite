@@ -6,6 +6,11 @@
 //! taken from the payload rather than the helper's argument:
 //!   • the first `PreInvocation` of a turn (`invocationNum` 0) is the prompt,
 //!     later ones and `PostToolUse` are work;
+//!   • `PreToolUse` (installed for `ask_question` only) is Claude's
+//!     AskUserQuestion: the agent waits on the user;
+//!   • the CLI's `title` command state (snake_case, no `hookEventName`) is a
+//!     permission prompt while `tool_confirmation_pending` is set, and
+//!     otherwise says a shown approval was answered;
 //!   • `Stop` is Done after a normal end; a cancel or an error is back at the
 //!     prompt (Claude's idle notification), and unfinished background work keeps
 //!     it working (Claude's `background_tasks`).
@@ -22,9 +27,36 @@ use serde_json::{Map, Value, json};
 /// How much of a transcript's end is read for the final reply.
 const TAIL_BYTES: u64 = 256 * 1024;
 
-/// Whether the payload is Antigravity's.
+/// Whether the payload is Antigravity's: a hook's, or the CLI's title state.
 pub fn is_antigravity(payload: &Value) -> bool {
-    payload.get("hookEventName").is_some() && payload.get("conversationId").is_some()
+    (payload.get("hookEventName").is_some() && payload.get("conversationId").is_some()) || is_cli_state(payload)
+}
+
+fn is_cli_state(payload: &Value) -> bool {
+    payload.get("agent_state").is_some() && payload.get("conversation_id").is_some() && payload.get("hookEventName").is_none()
+}
+
+/// The CLI's state, sent by its `title` command on every change: a permission
+/// prompt while a tool approval shows, else word that none does.
+fn cli_state(payload: &Value, home: &Path) -> Option<(&'static str, Value)> {
+    let s = |k: &str| payload.get(k).and_then(Value::as_str);
+    let session = s("conversation_id").filter(|c| !c.is_empty())?;
+    let mut out = json!({ "session_id": session });
+    if let Some(t) = s("transcript_path") {
+        out["transcript_path"] = t.into();
+    }
+    if payload.get("tool_confirmation_pending").and_then(Value::as_bool) != Some(true) {
+        out["hook_event_name"] = "PermissionResolved".into();
+        return Some(("tool", out));
+    }
+    out["hook_event_name"] = "Notification".into();
+    out["notification_type"] = "permission_prompt".into();
+    out["message"] = "Antigravity needs your permission".into();
+    if let Some((tool, args)) = s("transcript_path").and_then(|t| last_tool_call(Path::new(t), home)) {
+        out["tool_name"] = tool.into();
+        out["tool_input"] = tool_input(&args);
+    }
+    Some(("notification", out))
 }
 
 /// The event and payload as Claude Code would have sent them; None when the
@@ -32,6 +64,9 @@ pub fn is_antigravity(payload: &Value) -> bool {
 pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> {
     if !is_antigravity(payload) {
         return None;
+    }
+    if is_cli_state(payload) {
+        return cli_state(payload, home);
     }
     let s = |k: &str| payload.get(k).and_then(Value::as_str);
     let conversation = s("conversationId")?;
@@ -50,13 +85,23 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
         "SessionStart" => ("session-start", "SessionStart"),
         "PreInvocation" if payload.get("invocationNum").and_then(Value::as_u64) == Some(0) => ("prompt", "UserPromptSubmit"),
         "PreInvocation" | "PostInvocation" => ("tool", "PreInvocation"),
-        "PostToolUse" => {
+        event @ ("PreToolUse" | "PostToolUse") => {
             let call = payload.get("toolCall");
-            if let Some(tool) = call.and_then(|c| c.get("name")).and_then(Value::as_str) {
-                out.insert("tool_name".into(), tool.into());
+            let args = call.and_then(|c| c.get("args")).cloned().unwrap_or(Value::Null);
+            match call.and_then(|c| c.get("name")).and_then(Value::as_str) {
+                Some("ask_question") => {
+                    out.insert("tool_name".into(), "AskUserQuestion".into());
+                    out.insert("tool_input".into(), question_input(&args));
+                }
+                Some(tool) => {
+                    out.insert("tool_name".into(), tool.into());
+                    out.insert("tool_input".into(), args);
+                }
+                None => {
+                    out.insert("tool_input".into(), args);
+                }
             }
-            out.insert("tool_input".into(), call.and_then(|c| c.get("args")).cloned().unwrap_or(Value::Null));
-            ("tool", "PostToolUse")
+            ("tool", if event == "PreToolUse" { "PreToolUse" } else { "PostToolUse" })
         }
         "Stop" => match s("terminationReason").unwrap_or_default() {
             "USER_CANCELED" | "ERROR" => {
@@ -78,10 +123,9 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
     Some((event, Value::Object(out)))
 }
 
-/// The last model reply with text in an Antigravity transcript (JSON lines).
-/// Only a `.jsonl` under `~/.gemini` is read: the path comes from a request
-/// that carries no token.
-fn final_reply(transcript: &Path, home: &Path) -> Option<String> {
+/// The tail of an Antigravity transcript (JSON lines). Only a `.jsonl` under
+/// `~/.gemini` is read: the path comes from a request that carries no token.
+fn transcript_tail(transcript: &Path, home: &Path) -> Option<String> {
     let gemini = home.join(".gemini").canonicalize().ok()?;
     let path = transcript.canonicalize().ok()?;
     if !path.starts_with(&gemini) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -92,7 +136,44 @@ fn final_reply(transcript: &Path, home: &Path) -> Option<String> {
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    last_reply(&String::from_utf8_lossy(&bytes))
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last model reply with text in a transcript.
+fn final_reply(transcript: &Path, home: &Path) -> Option<String> {
+    last_reply(&transcript_tail(transcript, home)?)
+}
+
+/// The last tool call in a transcript (the one awaiting approval): name and arguments.
+fn last_tool_call(transcript: &Path, home: &Path) -> Option<(String, Value)> {
+    let text = transcript_tail(transcript, home)?;
+    text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|step| {
+        let call = step.get("tool_calls")?.as_array()?.last()?.clone();
+        Some((call.get("name")?.as_str()?.to_owned(), call.get("args").cloned().unwrap_or(Value::Null)))
+    })
+}
+
+/// `ask_question` arguments in AskUserQuestion's shape (options as labels).
+fn question_input(args: &Value) -> Value {
+    let question = |q: &Value| {
+        let options: Vec<Value> = q.get("options").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).map(|l| json!({ "label": l })).collect()).unwrap_or_default();
+        json!({ "question": q.get("question").cloned().unwrap_or(Value::Null), "options": options })
+    };
+    json!({ "questions": args.get("questions").and_then(Value::as_array).map(|qs| qs.iter().map(question).collect::<Vec<_>>()).unwrap_or_default() })
+}
+
+/// A tool call's arguments under the keys Lite's one-line summary reads.
+fn tool_input(args: &Value) -> Value {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    if let Some(command) = s("CommandLine") {
+        json!({ "command": command })
+    } else if let Some(path) = s("Path").or(s("AbsolutePath")).or(s("TargetFile")) {
+        json!({ "file_path": path })
+    } else if let Some(url) = s("Url") {
+        json!({ "url": url })
+    } else {
+        json!({})
+    }
 }
 
 fn last_reply(text: &str) -> Option<String> {
@@ -181,6 +262,59 @@ mod tests {
         let w = apply(cur.as_ref(), hook_event("prompt").unwrap(), &norm(&turn[1]).unwrap().1, 10).unwrap().next;
         let (event, payload) = norm(&with(base("Stop"), json!({ "terminationReason": "USER_CANCELED" }))).unwrap();
         assert_eq!(apply(Some(&w), hook_event(event).unwrap(), &payload, 11).unwrap().next.state, State::Ready);
+    }
+
+    #[test]
+    fn a_question_waits_on_the_user_until_answered() {
+        use crate::agent::activity::{State, apply, hook_event};
+        let call = json!({ "toolCall": { "name": "ask_question", "args": { "questions": [{ "question": "Red or blue?", "options": ["Red", "Blue"] }] } } });
+        let (e, p) = norm(&with(base("PreToolUse"), call.clone())).unwrap();
+        assert_eq!((e, p["hook_event_name"].as_str(), p["tool_name"].as_str()), ("tool", Some("PreToolUse"), Some("AskUserQuestion")));
+        assert_eq!(p["tool_input"]["questions"][0]["options"][1]["label"], "Blue");
+
+        let prompt = norm(&with(base("PreInvocation"), json!({ "invocationNum": 0 }))).unwrap().1;
+        let w = apply(None, hook_event("prompt").unwrap(), &prompt, 1).unwrap().next;
+        let step = apply(Some(&w), hook_event(e).unwrap(), &p, 2).unwrap();
+        assert_eq!(step.emit, Some((State::Waiting, Some("Red or blue? Red / Blue".into()))));
+        // The CLI's state meanwhile shows no approval: still waiting on the answer.
+        let idle_state = json!({ "agent_state": "tool_use", "conversation_id": "c1" });
+        let (e2, p2) = norm(&idle_state).unwrap();
+        assert!(apply(Some(&step.next), hook_event(e2).unwrap(), &p2, 3).is_none());
+        let (e3, p3) = norm(&with(base("PostToolUse"), call)).unwrap();
+        assert_eq!(apply(Some(&step.next), hook_event(e3).unwrap(), &p3, 4).unwrap().next.state, State::Working);
+    }
+
+    #[test]
+    fn the_cli_state_shows_an_approval_as_a_permission_wait() {
+        use crate::agent::activity::{State, apply, hook_event};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("transcript_full.jsonl");
+        let run = json!({ "type": "PLANNER_RESPONSE", "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "rm -rf build" } }] });
+        std::fs::write(&t, format!("{run}\n")).unwrap();
+        let state = |pending: bool| {
+            let mut v = json!({ "agent_state": "tool_use", "conversation_id": "c1", "transcript_path": t, "email": "x@example.com" });
+            if pending {
+                v["tool_confirmation_pending"] = true.into();
+            }
+            v
+        };
+        let (e, p) = normalize(&state(true), home).unwrap();
+        assert_eq!((e, p["notification_type"].as_str(), &p["tool_input"]["command"]), ("notification", Some("permission_prompt"), &json!("rm -rf build")));
+        assert!(p.get("email").is_none(), "only what Lite needs is passed on");
+
+        let prompt = json!({ "session_id": "c1", "hook_event_name": "UserPromptSubmit" });
+        let w = apply(None, hook_event("prompt").unwrap(), &prompt, 1).unwrap().next;
+        let waiting = apply(Some(&w), hook_event(e).unwrap(), &p, 2).unwrap();
+        assert_eq!(waiting.emit, Some((State::Waiting, Some("Allow run_command: rm -rf build?".into()))));
+        let (e, p) = normalize(&state(false), home).unwrap();
+        assert_eq!(apply(Some(&waiting.next), hook_event(e).unwrap(), &p, 3).unwrap().next.state, State::Working);
+        // No approval and not waiting: nothing to do (an idle agent stays idle).
+        assert!(apply(Some(&w), hook_event(e).unwrap(), &p, 4).is_none());
+        // Before a conversation: nothing.
+        assert!(normalize(&json!({ "agent_state": "idle", "conversation_id": "" }), home).is_none());
     }
 
     #[test]
