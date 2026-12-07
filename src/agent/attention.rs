@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::activity::{self, State, TermActivity};
 
 /// The agent CLIs that get a status (SplitGrid's AGENT_COMMANDS).
-pub const AGENT_COMMANDS: [&str; 4] = ["claude", "codex", "cursor", "opencode"];
+pub const AGENT_COMMANDS: [&str; 5] = ["claude", "codex", "cursor", "opencode", "agy"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

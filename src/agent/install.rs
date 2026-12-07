@@ -1,7 +1,9 @@
 //! The agent artifacts Agent integrations put on the machine (the Electron
 //! app's agent-hooks/installer, agent-skills/installer and agent-integrations):
 //!   • lifecycle hooks merged into `~/.claude/settings.json` and `~/.codex/hooks.json`,
-//!   • the sg-* skills in `~/.claude/skills/<name>/SKILL.md`.
+//!     and Antigravity's (`agy`) `~/.gemini/config/hooks.json` (Lite only),
+//!   • the sg-* skills in `~/.claude/skills/<name>/SKILL.md`, and the same in
+//!     `~/.gemini/config/skills` for Antigravity.
 //!
 //! Same files, markers and semantics as Electron: nothing is installed unless
 //! `agentIntegrations` is on; on startup it only installs (never uninstalls);
@@ -21,6 +23,10 @@
 //!     is remembered by hash in `lite-agent-skills.json` in the data dir, so a
 //!     later Lite build refreshes its own copies only.
 //!
+//! An agent installed while Lite runs gets its share within seconds
+//! (`watch_new_agents`); an agent session that was already running reads its
+//! config again only when it starts next.
+//!
 //! Every path derives from `$HOME` (or `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME`,
 //! like the agents themselves) and the data dir.
 
@@ -28,6 +34,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
@@ -40,6 +48,7 @@ const LEGACY_HELPER_MARKER: &str = "swapit-hook";
 /// Skill dirs shipped under previous names.
 const LEGACY_SKILLS: [&str; 6] = ["swapit-browser", "swapit-terminal", "swapit-sql", "splitgrid-browser", "splitgrid-terminal", "splitgrid-sql"];
 const RECORD_FILE: &str = "lite-agent-skills.json";
+const ANTIGRAVITY_RECORD_FILE: &str = "lite-agent-skills-antigravity.json";
 
 struct EventMap {
     agent_event: &'static str,
@@ -51,6 +60,18 @@ const fn ev(agent_event: &'static str, splitgrid_event: &'static str, matcher: b
     EventMap { agent_event, splitgrid_event, matcher }
 }
 
+/// How an agent's config file holds hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// Claude Code, Codex: `{<hooks_key>: {Event: [{matcher?, hooks: [handler]}]}}`, every
+    /// tool's entries side by side in one list per event.
+    Shared,
+    /// Antigravity: `{<name>: {Event: [...]}}`, one named hook per tool. Ours is the
+    /// `hooks_key` entry, written and removed whole. Events with a matcher list
+    /// `{matcher, hooks}` groups, the rest list handlers directly.
+    Named,
+}
+
 pub struct HookDef {
     pub id: &'static str,
     config_dir: &'static str,
@@ -59,6 +80,9 @@ pub struct HookDef {
     hooks_key: &'static str,
     timeout_sec: u64,
     events: &'static [EventMap],
+    shape: Shape,
+    /// Paths under `$HOME` that show the agent is on this machine; empty: its config dir.
+    detect: &'static [&'static str],
 }
 
 /// Claude Code (agent-hooks/registry.ts CLAUDE).
@@ -79,6 +103,8 @@ pub const CLAUDE: HookDef = HookDef {
         ev("SessionStart", "session-start", false),
         ev("SessionEnd", "session-end", false),
     ],
+    shape: Shape::Shared,
+    detect: &[],
 };
 
 /// Codex (agent-hooks/registry.ts CODEX).
@@ -90,9 +116,27 @@ pub const CODEX: HookDef = HookDef {
     hooks_key: "hooks",
     timeout_sec: 5,
     events: &[ev("UserPromptSubmit", "prompt-submit", false), ev("Stop", "stop", false), ev("PermissionRequest", "notification", true)],
+    shape: Shape::Shared,
+    detect: &[],
 };
 
-pub const HOOK_DEFS: [&HookDef; 2] = [&CLAUDE, &CODEX];
+/// Google Antigravity: its CLI (`agy`), 2.0 and IDE share `~/.gemini/config`, which
+/// Gemini CLI (also under `~/.gemini`) doesn't read. Its payloads are turned into
+/// Claude's by `agent::antigravity`, which picks the event from the payload.
+/// PreToolUse stays out: its handler must answer with a permission decision.
+pub const ANTIGRAVITY: HookDef = HookDef {
+    id: "antigravity",
+    config_dir: ".gemini/config",
+    config_dir_env: "",
+    config_file: "hooks.json",
+    hooks_key: "splitgrid",
+    timeout_sec: 5,
+    events: &[ev("SessionStart", "session-start", false), ev("PreInvocation", "prompt", false), ev("PostToolUse", "tool", true), ev("Stop", "stop", false)],
+    shape: Shape::Named,
+    detect: &[".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide"],
+};
+
+pub const HOOK_DEFS: [&HookDef; 3] = [&CLAUDE, &CODEX, &ANTIGRAVITY];
 
 /// Where things are: the user's home (and the agents' own overrides).
 #[derive(Clone, Debug)]
@@ -125,6 +169,57 @@ impl Env {
 
     fn claude_dir(&self) -> PathBuf {
         self.config_dir(&CLAUDE)
+    }
+
+    /// Whether `def`'s agent is on this machine.
+    fn present(&self, def: &HookDef) -> bool {
+        if def.detect.is_empty() { self.config_dir(def).exists() } else { def.detect.iter().any(|p| self.home.join(p).exists()) }
+    }
+
+    /// Bit i set: `HOOK_DEFS[i]`'s agent is on this machine.
+    pub fn present_agents(&self) -> u8 {
+        HOOK_DEFS.iter().enumerate().filter(|(_, d)| self.present(d)).fold(0, |m, (i, _)| m | (1 << i))
+    }
+
+    /// Where agents read skills from, and the record of what Lite wrote there.
+    fn skill_roots(&self) -> [SkillRoot; 2] {
+        [
+            SkillRoot { dir: self.claude_dir(), record_file: RECORD_FILE, present: self.present(&CLAUDE) },
+            SkillRoot { dir: self.config_dir(&ANTIGRAVITY), record_file: ANTIGRAVITY_RECORD_FILE, present: self.present(&ANTIGRAVITY) },
+        ]
+    }
+}
+
+/// `<dir>/skills/<name>/SKILL.md`.
+struct SkillRoot {
+    dir: PathBuf,
+    record_file: &'static str,
+    present: bool,
+}
+
+/// The agents seen on this machine (`Env::present_agents`), for `watch_new_agents`.
+static SEEN_AGENTS: AtomicU8 = AtomicU8::new(0);
+const AGENT_POLL: Duration = Duration::from_secs(15);
+
+/// Install hooks and skills for an agent that appears while Lite runs (its
+/// config dir created by its installer or first start), as startup would have.
+pub fn watch_new_agents(data_dir: PathBuf) {
+    let env = Env::from_process();
+    SEEN_AGENTS.store(env.present_agents(), Ordering::Relaxed);
+    let spawned = std::thread::Builder::new().name("agent-watch".into()).spawn(move || {
+        loop {
+            std::thread::sleep(AGENT_POLL);
+            let now = env.present_agents();
+            let seen = SEEN_AGENTS.swap(now, Ordering::Relaxed);
+            if now & !seen != 0 {
+                let new: Vec<&str> = HOOK_DEFS.iter().enumerate().filter(|(i, _)| now & !seen & (1 << i) != 0).map(|(_, d)| d.id).collect();
+                log::info!("agent integrations: new on this machine: {}", new.join(", "));
+                Installer::new(&data_dir).startup();
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("agent integrations: watching for new agents: {e}");
     }
 }
 
@@ -233,7 +328,7 @@ impl Installer {
 
     pub fn sync(&self, wanted: Wanted) {
         for def in HOOK_DEFS {
-            if !self.env.config_dir(def).exists() {
+            if !self.env.present(def) {
                 continue; // that agent isn't on this machine
             }
             match self.sync_hooks(def) {
@@ -248,17 +343,18 @@ impl Installer {
 
     pub fn uninstall(&self) {
         for def in HOOK_DEFS {
-            if let Err(e) = remove_hooks_in_file(&self.config_file(def), HELPER_MARKER) {
+            if let Err(e) = remove_hooks_in_file(&self.config_file(def), def, HELPER_MARKER) {
                 log::error!("agent hooks: removing for {}: {e:#}", def.id);
             }
         }
-        let claude = self.env.claude_dir();
-        let mut record = self.record();
-        for name in SKILLS.iter().map(|s| s.name) {
-            remove_skill(&claude, name);
-            record.remove(name);
+        for root in self.env.skill_roots() {
+            let mut record = self.record(root.record_file);
+            for name in SKILLS.iter().map(|s| s.name) {
+                remove_skill(&root.dir, name);
+                record.remove(name);
+            }
+            self.save_record(root.record_file, &record);
         }
-        self.save_record(&record);
     }
 
     fn migrate_legacy(&self) {
@@ -269,7 +365,7 @@ impl Installer {
             }
         }
         for def in HOOK_DEFS {
-            if let Err(e) = remove_hooks_in_file(&self.config_file(def), LEGACY_HELPER_MARKER) {
+            if let Err(e) = remove_hooks_in_file(&self.config_file(def), def, LEGACY_HELPER_MARKER) {
                 log::warn!("agent hooks: legacy cleanup for {}: {e:#}", def.id);
             }
         }
@@ -296,35 +392,39 @@ impl Installer {
     // ── Skills ──────────────────────────────────────────────────────────────
 
     fn sync_skills(&self, wanted: Wanted) {
-        let claude = self.env.claude_dir();
-        if !claude.exists() {
-            return; // Claude Code isn't on this machine
-        }
-        for name in LEGACY_SKILLS {
-            remove_skill(&claude, name);
-        }
-        let mut record = self.record();
-        for skill in &SKILLS {
-            if wanted.installs(skill) {
-                match self.install_skill(&claude, skill, wanted, &mut record) {
-                    Ok(SkillOutcome::Written) => log::info!("agent skills: installed {}", skill.name),
-                    Ok(SkillOutcome::Foreign) => log::info!("agent skills: {} keeps the copy SplitGrid installed", skill.name),
-                    Ok(SkillOutcome::Unchanged) => {}
-                    Err(e) => log::error!("agent skills: installing {}: {e:#}", skill.name),
-                }
-            } else {
-                remove_skill(&claude, skill.name);
-                record.remove(skill.name);
+        for root in self.env.skill_roots() {
+            if !root.present {
+                continue; // that agent isn't on this machine
             }
+            if root.record_file == RECORD_FILE {
+                for name in LEGACY_SKILLS {
+                    remove_skill(&root.dir, name);
+                }
+            }
+            let mut record = self.record(root.record_file);
+            for skill in &SKILLS {
+                if wanted.installs(skill) {
+                    match self.install_skill(&root.dir, skill, wanted, &mut record) {
+                        Ok(SkillOutcome::Written) => log::info!("agent skills: installed {} in {}", skill.name, root.dir.display()),
+                        Ok(SkillOutcome::Foreign) => log::info!("agent skills: {} keeps the copy SplitGrid installed", skill.name),
+                        Ok(SkillOutcome::Unchanged) => {}
+                        Err(e) => log::error!("agent skills: installing {}: {e:#}", skill.name),
+                    }
+                } else {
+                    remove_skill(&root.dir, skill.name);
+                    record.remove(skill.name);
+                }
+            }
+            self.save_record(root.record_file, &record);
         }
-        self.save_record(&record);
     }
 
-    pub fn install_skill(&self, claude: &Path, skill: &Skill, wanted: Wanted, record: &mut BTreeMap<String, String>) -> Result<SkillOutcome> {
+    /// `root` is the agent's config dir (`~/.claude`): the skill goes to `<root>/skills/<name>`.
+    pub fn install_skill(&self, root: &Path, skill: &Skill, wanted: Wanted, record: &mut BTreeMap<String, String>) -> Result<SkillOutcome> {
         let source = self.skills_src.join(skill.name).join("SKILL.md");
         let text = fs::read_to_string(&source).with_context(|| format!("bundled skill missing at {}", source.display()))?;
         let desired = if skill.name == "sg-terminal" { render_terminal_skill(&text, wanted.long_running_in_panes) } else { text };
-        let dest_dir = claude.join("skills").join(skill.name);
+        let dest_dir = root.join("skills").join(skill.name);
         let dest = dest_dir.join("SKILL.md");
         let current = fs::read_to_string(&dest).ok();
         if current.as_deref() == Some(desired.as_str()) {
@@ -342,8 +442,8 @@ impl Installer {
         Ok(SkillOutcome::Written)
     }
 
-    fn record(&self) -> BTreeMap<String, String> {
-        fs::read(self.data_dir.join(RECORD_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn record(&self, file: &str) -> BTreeMap<String, String> {
+        fs::read(self.data_dir.join(file)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     /// What ~/.claude/skills holds of each bundled skill (Settings → Skills).
@@ -353,7 +453,7 @@ impl Installer {
         if !claude.exists() {
             return None;
         }
-        let record = self.record();
+        let record = self.record(RECORD_FILE);
         Some(
             SKILLS
                 .iter()
@@ -366,9 +466,9 @@ impl Installer {
         )
     }
 
-    fn save_record(&self, record: &BTreeMap<String, String>) {
-        let path = self.data_dir.join(RECORD_FILE);
-        if (record.is_empty() && !path.exists()) || self.record() == *record {
+    fn save_record(&self, file: &str, record: &BTreeMap<String, String>) {
+        let path = self.data_dir.join(file);
+        if (record.is_empty() && !path.exists()) || self.record(file) == *record {
             return;
         }
         if let Err(e) = serde_json::to_vec_pretty(record).map_err(anyhow::Error::from).and_then(|b| crate::model::store::write_atomic(&path, &b)) {
@@ -425,8 +525,8 @@ fn hash(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn remove_skill(claude: &Path, name: &str) {
-    let dir = claude.join("skills").join(name);
+fn remove_skill(root: &Path, name: &str) {
+    let dir = root.join("skills").join(name);
     if dir.exists() {
         match fs::remove_dir_all(&dir) {
             Ok(()) => log::info!("agent skills: removed {name}"),
@@ -535,6 +635,24 @@ fn is_owned(entry: &Value, marker: &str) -> bool {
     commands(entry).any(|c| c.contains(marker))
 }
 
+/// Every command of a named hook (Shape::Named): grouped events' and flat ones'.
+fn named_commands(hook: &Value) -> impl Iterator<Item = &str> {
+    hook.as_object()
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .flat_map(|item| match item.get("hooks") {
+            Some(_) => commands(item).collect::<Vec<_>>(),
+            None => item.get("command").and_then(Value::as_str).into_iter().collect(),
+        })
+}
+
+/// The handler that runs our helper for one event.
+fn handler(def: &HookDef, e: &EventMap, helper: &Path) -> Value {
+    json!({ "type": "command", "command": format!("\"{}\" {}", helper.display(), e.splitgrid_event), "timeout": def.timeout_sec })
+}
+
 /// `"<helper>" <event>` → the helper path.
 fn helper_of(command: &str) -> Option<PathBuf> {
     let path = match command.strip_prefix('"') {
@@ -551,13 +669,20 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The helper of a SplitGrid entry that calls an existing helper other than
 /// `own` — another SplitGrid install manages this config.
 fn foreign_helper(root: &Value, def: &HookDef, own: &Path) -> Option<PathBuf> {
-    let hooks = root.get(def.hooks_key)?.as_object()?;
-    def.events
-        .iter()
-        .filter_map(|e| hooks.get(e.agent_event)?.as_array())
-        .flatten()
-        .filter(|entry| is_owned(entry, HELPER_MARKER))
-        .flat_map(commands)
+    let ours: Vec<&str> = match def.shape {
+        Shape::Shared => {
+            let hooks = root.get(def.hooks_key)?.as_object()?;
+            def.events
+                .iter()
+                .filter_map(|e| hooks.get(e.agent_event)?.as_array())
+                .flatten()
+                .filter(|entry| is_owned(entry, HELPER_MARKER))
+                .flat_map(commands)
+                .collect()
+        }
+        Shape::Named => named_commands(root.get(def.hooks_key)?).collect(),
+    };
+    ours.into_iter()
         .filter(|c| c.contains(HELPER_MARKER))
         .filter_map(helper_of)
         .find(|p| !same_file(p, own) && p.is_file())
@@ -569,6 +694,19 @@ pub fn apply_hooks(root: &mut Value, def: &HookDef, helper: &Path) -> Result<()>
     if !root.is_object() {
         bail!("config is not a JSON object");
     }
+    if def.shape == Shape::Named {
+        let events: Map<String, Value> = def
+            .events
+            .iter()
+            .map(|e| {
+                let h = handler(def, e, helper);
+                let list = if e.matcher { json!([{ "matcher": "*", "hooks": [h] }]) } else { json!([h]) };
+                (e.agent_event.to_owned(), list)
+            })
+            .collect();
+        root.as_object_mut().unwrap().insert(def.hooks_key.to_owned(), Value::Object(events));
+        return Ok(());
+    }
     let hooks = hooks_obj(root, def.hooks_key);
     for e in def.events {
         let mut kept: Vec<Value> = hooks.get(e.agent_event).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -577,10 +715,7 @@ pub fn apply_hooks(root: &mut Value, def: &HookDef, helper: &Path) -> Result<()>
         if e.matcher {
             entry.insert("matcher".into(), "*".into());
         }
-        entry.insert(
-            "hooks".into(),
-            json!([{ "type": "command", "command": format!("\"{}\" {}", helper.display(), e.splitgrid_event), "timeout": def.timeout_sec }]),
-        );
+        entry.insert("hooks".into(), json!([handler(def, e, helper)]));
         kept.push(Value::Object(entry));
         hooks.insert(e.agent_event.to_owned(), Value::Array(kept));
     }
@@ -590,6 +725,14 @@ pub fn apply_hooks(root: &mut Value, def: &HookDef, helper: &Path) -> Result<()>
 /// Remove the entries carrying `marker`, keeping everything else; an emptied
 /// event list and an emptied hooks object go too. Returns whether anything changed.
 pub fn remove_hooks(root: &mut Value, def: &HookDef, marker: &str) -> bool {
+    if def.shape == Shape::Named {
+        // Our named entry, when it runs our helper (a user's own `splitgrid` hook stays).
+        let ours = root.get(def.hooks_key).is_some_and(|h| named_commands(h).any(|c| c.contains(marker)));
+        if ours {
+            root.as_object_mut().unwrap().remove(def.hooks_key);
+        }
+        return ours;
+    }
     let Some(hooks) = root.get_mut(def.hooks_key).and_then(Value::as_object_mut) else { return false };
     let mut changed = false;
     for e in def.events {
@@ -609,12 +752,11 @@ pub fn remove_hooks(root: &mut Value, def: &HookDef, marker: &str) -> bool {
     changed
 }
 
-fn remove_hooks_in_file(file: &Path, marker: &str) -> Result<()> {
+fn remove_hooks_in_file(file: &Path, def: &HookDef, marker: &str) -> Result<()> {
     if !file.exists() {
         return Ok(());
     }
     let (mut root, _) = read_config(file)?;
-    let def = HOOK_DEFS.iter().find(|d| file.file_name().and_then(|n| n.to_str()) == Some(d.config_file)).copied().unwrap_or(&CLAUDE);
     if remove_hooks(&mut root, def, marker) {
         write_config(file, &root)?;
         log::info!("agent hooks: removed {marker} entries from {}", file.display());
@@ -902,8 +1044,8 @@ mod tests {
         assert_eq!(fs::read_to_string(skills.join("sg-browser/SKILL.md")).unwrap(), "sg-browser v3\n");
 
         // The record persists across runs.
-        f.inst.save_record(&record);
-        assert_eq!(f.inst.record(), record);
+        f.inst.save_record(RECORD_FILE, &record);
+        assert_eq!(f.inst.record(RECORD_FILE), record);
     }
 
     #[test]
@@ -917,6 +1059,65 @@ mod tests {
         assert_eq!(read(&file), json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}));
         assert!(!f.claude.join("skills/swapit-browser").exists());
         assert!(f.claude.join("skills/my-skill").exists());
+    }
+
+    #[test]
+    fn antigravity_gets_its_named_hook_and_skills_and_loses_only_those() {
+        let f = fixture();
+        let home = f.inst.env.home.clone();
+        let config = home.join(".gemini/config");
+        let file = config.join("hooks.json");
+        settings(&f, json!({"agentIntegrations": true}));
+
+        // Gemini CLI's ~/.gemini alone is not Antigravity.
+        fs::create_dir_all(home.join(".gemini/tmp")).unwrap();
+        f.inst.apply();
+        assert!(!config.exists());
+        assert_eq!(f.inst.env.present_agents(), 0b011);
+
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        assert_eq!(f.inst.env.present_agents(), 0b111);
+        fs::create_dir_all(&config).unwrap();
+        let theirs = json!({"lint": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"command": "./lint.sh"}]}]}});
+        fs::write(&file, theirs.to_string()).unwrap();
+        f.inst.apply();
+        let v = read(&file);
+        assert_eq!(v["lint"], theirs["lint"], "the user's hook is kept");
+        let ours = v["splitgrid"].as_object().unwrap();
+        assert_eq!(ours.keys().map(String::as_str).collect::<Vec<_>>(), ["SessionStart", "PreInvocation", "PostToolUse", "Stop"]);
+        assert!(ours.get("PreToolUse").is_none(), "PreToolUse must answer a permission decision");
+        let helper = f.inst.helper.to_string_lossy().into_owned();
+        assert_eq!(v["splitgrid"]["Stop"][0]["command"], format!("\"{helper}\" stop"), "flat handler");
+        assert_eq!(v["splitgrid"]["PostToolUse"][0]["matcher"], "*");
+        assert_eq!(v["splitgrid"]["PostToolUse"][0]["hooks"][0]["command"], format!("\"{helper}\" tool"));
+        assert!(config.join("skills/sg-browser/SKILL.md").is_file());
+        assert!(f.claude.join("skills/sg-browser/SKILL.md").is_file());
+
+        // Idempotent; then switched off: ours go, theirs stay.
+        assert_eq!(f.inst.sync_hooks(&ANTIGRAVITY).unwrap(), HookOutcome::Unchanged);
+        settings(&f, json!({"agentIntegrations": false}));
+        f.inst.apply();
+        assert_eq!(read(&file), theirs);
+        assert!(!config.join("skills/sg-browser").exists());
+        assert!(!f.claude.join("skills/sg-browser").exists());
+    }
+
+    #[test]
+    fn antigravity_entries_of_another_install_are_left_alone() {
+        let f = fixture();
+        let other = f._tmp.path().join("Other.app/splitgrid-hook.sh");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "#!/bin/sh\n").unwrap();
+        let mut root = json!({});
+        apply_hooks(&mut root, &ANTIGRAVITY, &other).unwrap();
+        let file = f.inst.env.home.join(".gemini/config/hooks.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, root.to_string()).unwrap();
+        assert_eq!(f.inst.sync_hooks(&ANTIGRAVITY).unwrap(), HookOutcome::Foreign(other));
+        // A user's own hook that happens to be called `splitgrid` is not ours to remove.
+        let mut mine = json!({"splitgrid": {"Stop": [{"command": "say hi"}]}});
+        assert!(!remove_hooks(&mut mine, &ANTIGRAVITY, HELPER_MARKER));
+        assert_eq!(mine["splitgrid"]["Stop"][0]["command"], "say hi");
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub fn foreground(master: RawFd) -> Option<Process> {
 }
 
 /// Agent CLIs recognised anywhere in the command line (SplitGrid's AGENT_COMMANDS).
-const KNOWN_AGENTS: [&str; 4] = ["claude", "codex", "cursor", "opencode"];
+const KNOWN_AGENTS: [&str; 5] = ["claude", "codex", "cursor", "opencode", "agy"];
 const INTERPRETERS: [&str; 14] = ["node", "nodejs", "bun", "deno", "python", "python3", "ruby", "php", "npx", "pnpm", "yarn", "sh", "bash", "zsh"];
 
 /// A short name for a command line, as the Electron app derives it

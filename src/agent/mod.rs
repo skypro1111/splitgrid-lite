@@ -8,6 +8,7 @@
 //! live in `app-settings.json` shared with the Electron app.
 
 pub mod activity;
+pub mod antigravity;
 pub mod attention;
 pub mod browser_cmd;
 pub mod ext_channel;
@@ -371,8 +372,17 @@ impl crate::app::AppView {
             // Agent lifecycle hooks: no token (they only report state).
             "hook" => {
                 let terminal = req.query("terminal").map(str::to_owned).or_else(|| req.body["terminal"].as_str().map(str::to_owned));
-                let event = req.query("event").map(str::to_owned).or_else(|| req.body["event"].as_str().map(str::to_owned));
+                let mut event = req.query("event").map(str::to_owned).or_else(|| req.body["event"].as_str().map(str::to_owned));
                 req.respond(json!({}));
+                // Antigravity's payloads read as Claude's; one Lite doesn't follow is dropped.
+                let mut req_body = req_body;
+                if antigravity::is_antigravity(&req_body) {
+                    let home = std::env::home_dir().unwrap_or_default();
+                    match antigravity::normalize(&req_body, &home) {
+                        Some((e, body)) => (event, req_body) = (Some(e.to_owned()), body),
+                        None => return,
+                    }
+                }
                 if let (Some(terminal), Some(event)) = (terminal, event)
                     && self.state.workspaces.iter().any(|w| w.container(&terminal).is_some())
                 {

@@ -22,7 +22,7 @@ pub const RESUME_SETTING: &str = "claudeResumeCommand";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resume {
-    /// "claude" or "codex".
+    /// "claude", "codex" or "agy" (Antigravity).
     pub agent: String,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,7 +41,13 @@ impl Resume {
             return None;
         }
         let transcript = payload.get("transcript_path").and_then(Value::as_str).unwrap_or_default();
-        let agent = if transcript.contains("/.codex/") { "codex" } else { "claude" };
+        let agent = if transcript.contains("/.codex/") {
+            "codex"
+        } else if transcript.contains("/.gemini/") {
+            "agy"
+        } else {
+            "claude"
+        };
         let cwd = payload.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned);
         Some(Resume { agent: agent.into(), session_id: sid.into(), cwd, launcher: None })
     }
@@ -70,6 +76,7 @@ impl Resume {
         let resume = match (template, self.agent.as_str()) {
             (Some(t), _) => t.replace("{id}", &self.session_id),
             (None, "codex") => format!("{} resume {}", self.launcher.as_deref().unwrap_or("codex"), self.session_id),
+            (None, "agy") => format!("{} --conversation {}", self.launcher.as_deref().unwrap_or("agy"), self.session_id),
             (None, _) => format!("{} --resume {}", self.launcher.as_deref().unwrap_or("claude"), self.session_id),
         };
         match self.cwd.as_deref() {
@@ -116,6 +123,7 @@ fn agent_run(command: &str) -> Option<(&'static str, bool)> {
     match program.as_str() {
         "claude" => Some(("claude", args.iter().any(|a| *a == "-p" || *a == "--print"))),
         "codex" => Some(("codex", args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| *a == "exec" || *a == "e"))),
+        "agy" => Some(("agy", args.iter().any(|a| matches!(*a, "-p" | "--print" | "--prompt")))),
         _ => None,
     }
 }
@@ -166,6 +174,17 @@ mod tests {
         assert_eq!(codex.command(None, None), "cd /srv/app && codex resume abc");
         let p = json!({ "session_id": "abc", "transcript_path": "/Users/me/.codex/sessions/a.jsonl" });
         assert_eq!(Resume::from_hook(&p, None).unwrap().agent, "codex");
+    }
+
+    #[test]
+    fn antigravity_conversations_resume_with_agy() {
+        let p = json!({ "session_id": SID, "cwd": "/srv/app", "transcript_path": "/Users/me/.gemini/antigravity-cli/brain/x/.system_generated/logs/transcript_full.jsonl" });
+        let r = Resume::from_hook(&p, None).unwrap();
+        assert_eq!(r.agent, "agy");
+        assert_eq!(r.command(Some("/srv/app"), Some("ccc --resume {id}")), format!("agy --conversation {SID}"), "Claude's template is Claude's");
+        assert!(only_one_shot(["zsh", "agy -p hello"]));
+        assert!(only_one_shot(["zsh", "/Users/me/.local/bin/agy --prompt hi"]));
+        assert!(!only_one_shot(["zsh", "agy --conversation abc"]));
     }
 
     #[test]

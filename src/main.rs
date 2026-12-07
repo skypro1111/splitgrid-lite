@@ -112,6 +112,7 @@ fn main() {
     // The agent hooks and skills Agent integrations ask for (off: nothing is touched).
     let installer = agent::install::Installer::new(&data_dir);
     std::thread::spawn(move || installer.startup());
+    agent::install::watch_new_agents(data_dir.clone());
 
     let connections = match model::connections::ConnectionStore::open(&data_dir) {
         Ok(c) => c,

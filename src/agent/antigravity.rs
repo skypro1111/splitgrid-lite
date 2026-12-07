@@ -1,0 +1,222 @@
+//! Google Antigravity's (`agy`) hook payloads, read as Claude Code's, so the
+//! activity machine, resume and notifications need nothing of their own.
+//!
+//! Antigravity sends camelCase JSON (`conversationId`, `hookEventName`,
+//! `toolCall`) and has no prompt-submit or notification event. The event is
+//! taken from the payload rather than the helper's argument:
+//!   • the first `PreInvocation` of a turn (`invocationNum` 0) is the prompt,
+//!     later ones and `PostToolUse` are work;
+//!   • `Stop` is Done after a normal end; a cancel or an error is back at the
+//!     prompt (Claude's idle notification), and unfinished background work keeps
+//!     it working (Claude's `background_tasks`).
+//!
+//! Sessions follow `rootConversationId`; a subagent's own conversation comes as
+//! Claude's `agent_id`. The final reply, which the payload lacks, is read from
+//! the tail of its transcript.
+
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+/// How much of a transcript's end is read for the final reply.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// Whether the payload is Antigravity's.
+pub fn is_antigravity(payload: &Value) -> bool {
+    payload.get("hookEventName").is_some() && payload.get("conversationId").is_some()
+}
+
+/// The event and payload as Claude Code would have sent them; None when the
+/// payload isn't Antigravity's or its event is one Lite doesn't follow.
+pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> {
+    if !is_antigravity(payload) {
+        return None;
+    }
+    let s = |k: &str| payload.get(k).and_then(Value::as_str);
+    let conversation = s("conversationId")?;
+    let root = s("rootConversationId").filter(|r| !r.is_empty()).unwrap_or(conversation);
+    let mut out = Map::new();
+    out.insert("session_id".into(), root.into());
+    if root != conversation {
+        out.insert("agent_id".into(), conversation.into());
+    }
+    for (from, to) in [("cwd", "cwd"), ("transcriptPath", "transcript_path")] {
+        if let Some(v) = s(from) {
+            out.insert(to.into(), v.into());
+        }
+    }
+    let (event, name) = match s("hookEventName")? {
+        "SessionStart" => ("session-start", "SessionStart"),
+        "PreInvocation" if payload.get("invocationNum").and_then(Value::as_u64) == Some(0) => ("prompt", "UserPromptSubmit"),
+        "PreInvocation" | "PostInvocation" => ("tool", "PreInvocation"),
+        "PostToolUse" => {
+            let call = payload.get("toolCall");
+            if let Some(tool) = call.and_then(|c| c.get("name")).and_then(Value::as_str) {
+                out.insert("tool_name".into(), tool.into());
+            }
+            out.insert("tool_input".into(), call.and_then(|c| c.get("args")).cloned().unwrap_or(Value::Null));
+            ("tool", "PostToolUse")
+        }
+        "Stop" => match s("terminationReason").unwrap_or_default() {
+            "USER_CANCELED" | "ERROR" => {
+                out.insert("notification_type".into(), "idle_prompt".into());
+                ("notification", "Notification")
+            }
+            _ => {
+                if payload.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
+                    out.insert("background_tasks".into(), json!([{ "type": "subagent" }]));
+                } else if let Some(reply) = s("transcriptPath").and_then(|t| final_reply(Path::new(t), home)) {
+                    out.insert("last_assistant_message".into(), reply.into());
+                }
+                ("stop", "Stop")
+            }
+        },
+        _ => return None,
+    };
+    out.insert("hook_event_name".into(), name.into());
+    Some((event, Value::Object(out)))
+}
+
+/// The last model reply with text in an Antigravity transcript (JSON lines).
+/// Only a `.jsonl` under `~/.gemini` is read: the path comes from a request
+/// that carries no token.
+fn final_reply(transcript: &Path, home: &Path) -> Option<String> {
+    let gemini = home.join(".gemini").canonicalize().ok()?;
+    let path = transcript.canonicalize().ok()?;
+    if !path.starts_with(&gemini) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    last_reply(&String::from_utf8_lossy(&bytes))
+}
+
+fn last_reply(text: &str) -> Option<String> {
+    text.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|step| {
+        let reply = step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE");
+        let content = step.get("content").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty());
+        reply.then_some(content).flatten().map(str::to_owned)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base(event: &str) -> Value {
+        json!({ "conversationId": "c1", "rootConversationId": "c1", "hookEventName": event, "cwd": "/w", "transcriptPath": "/nowhere/t.jsonl" })
+    }
+
+    fn with(mut v: Value, extra: Value) -> Value {
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    }
+
+    fn norm(v: &Value) -> Option<(&'static str, Value)> {
+        normalize(v, Path::new("/nowhere"))
+    }
+
+    #[test]
+    fn claude_payloads_are_left_alone() {
+        assert!(norm(&json!({ "session_id": "s", "hook_event_name": "Stop" })).is_none());
+    }
+
+    #[test]
+    fn a_turn_reads_as_claudes() {
+        let (e, p) = norm(&base("SessionStart")).unwrap();
+        assert_eq!((e, p["hook_event_name"].as_str(), p["session_id"].as_str(), p["cwd"].as_str()), ("session-start", Some("SessionStart"), Some("c1"), Some("/w")));
+        assert_eq!(p["transcript_path"], "/nowhere/t.jsonl");
+
+        let (e, p) = norm(&with(base("PreInvocation"), json!({ "invocationNum": 0 }))).unwrap();
+        assert_eq!((e, p["hook_event_name"].as_str()), ("prompt", Some("UserPromptSubmit")));
+        let (e, _) = norm(&with(base("PreInvocation"), json!({ "invocationNum": 2 }))).unwrap();
+        assert_eq!(e, "tool");
+
+        let call = json!({ "toolCall": { "id": "x", "name": "run_command", "args": { "CommandLine": "npm test" } } });
+        let (e, p) = norm(&with(base("PostToolUse"), call)).unwrap();
+        assert_eq!((e, p["tool_name"].as_str(), &p["tool_input"]["CommandLine"]), ("tool", Some("run_command"), &json!("npm test")));
+
+        let (e, p) = norm(&with(base("Stop"), json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": true }))).unwrap();
+        assert_eq!((e, p["hook_event_name"].as_str()), ("stop", Some("Stop")));
+        assert!(p.get("background_tasks").is_none() && p.get("notification_type").is_none());
+        assert!(p.get("agent_id").is_none());
+        assert!(norm(&base("SomethingNew")).is_none());
+    }
+
+    #[test]
+    fn a_cancel_is_back_at_the_prompt_and_background_work_keeps_it_working() {
+        for reason in ["USER_CANCELED", "ERROR"] {
+            let (e, p) = norm(&with(base("Stop"), json!({ "terminationReason": reason }))).unwrap();
+            assert_eq!((e, p["notification_type"].as_str()), ("notification", Some("idle_prompt")), "{reason}");
+        }
+        let (e, p) = norm(&with(base("Stop"), json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": false }))).unwrap();
+        assert_eq!((e, p["background_tasks"][0]["type"].as_str()), ("stop", Some("subagent")));
+    }
+
+    #[test]
+    fn the_activity_machine_follows_a_turn() {
+        use crate::agent::activity::{State, apply, hook_event};
+        let turn = [
+            base("SessionStart"),
+            with(base("PreInvocation"), json!({ "invocationNum": 0 })),
+            with(base("PostToolUse"), json!({ "toolCall": { "name": "run_command", "args": {} } })),
+            with(base("PreInvocation"), json!({ "invocationNum": 1 })),
+            with(base("Stop"), json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": true })),
+        ];
+        let mut cur = None;
+        let mut states = Vec::new();
+        for (i, raw) in turn.iter().enumerate() {
+            let (event, payload) = norm(raw).unwrap();
+            let step = apply(cur.as_ref(), hook_event(event).unwrap(), &payload, i as u64 + 1).unwrap();
+            states.push(step.next.state);
+            cur = Some(step.next);
+        }
+        assert_eq!(states, [State::Ready, State::Working, State::Working, State::Working, State::Idle]);
+
+        // Cancelled mid-turn: back at the prompt, nothing announced as done.
+        let w = apply(cur.as_ref(), hook_event("prompt").unwrap(), &norm(&turn[1]).unwrap().1, 10).unwrap().next;
+        let (event, payload) = norm(&with(base("Stop"), json!({ "terminationReason": "USER_CANCELED" }))).unwrap();
+        assert_eq!(apply(Some(&w), hook_event(event).unwrap(), &payload, 11).unwrap().next.state, State::Ready);
+    }
+
+    #[test]
+    fn a_subagent_reports_under_its_root() {
+        let v = json!({ "conversationId": "sub", "rootConversationId": "root", "hookEventName": "PostToolUse" });
+        let (_, p) = norm(&v).unwrap();
+        assert_eq!((p["session_id"].as_str(), p["agent_id"].as_str()), (Some("root"), Some("sub")));
+    }
+
+    #[test]
+    fn the_final_reply_comes_from_the_transcript_under_gemini_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            json!({ "type": "USER_INPUT", "content": "hi" }),
+            json!({ "type": "PLANNER_RESPONSE", "content": "All **green**." }),
+            json!({ "type": "PLANNER_RESPONSE", "tool_calls": [{ "name": "run_command" }] }),
+            json!({ "type": "GENERIC", "content": "Command output" }),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let t = dir.join("transcript_full.jsonl");
+        std::fs::write(&t, &text).unwrap();
+        let stop = json!({ "conversationId": "c1", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "transcriptPath": t });
+        let (_, p) = normalize(&stop, home).unwrap();
+        assert_eq!(p["last_assistant_message"], "All **green**.");
+
+        // Anywhere else, or not a transcript: not read.
+        let outside = home.join("t.jsonl");
+        std::fs::write(&outside, &text).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, &text).unwrap();
+        for path in [outside, notes] {
+            let stop = with(stop.clone(), json!({ "transcriptPath": path }));
+            assert!(normalize(&stop, home).unwrap().1.get("last_assistant_message").is_none(), "{path:?}");
+        }
+    }
+}
