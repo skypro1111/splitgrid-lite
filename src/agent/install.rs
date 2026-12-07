@@ -1243,7 +1243,7 @@ mod tests {
         f.inst.sync_plugin_skills();
         assert_eq!(fs::read_to_string(skill("sg-forma")).unwrap(), "forma v1\n");
         assert!(f.inst.record(PLUGIN_RECORD_FILE).contains_key("sg-forma"));
-        assert!(!f.inst.record().contains_key("sg-forma"), "the bundled skills' record is separate");
+        assert!(!f.inst.record(RECORD_FILE).contains_key("sg-forma"), "the bundled skills' record is separate");
         f.inst.sync_plugin_skills();
         assert_eq!(fs::read_to_string(skill("sg-forma")).unwrap(), "forma v1\n");
 
