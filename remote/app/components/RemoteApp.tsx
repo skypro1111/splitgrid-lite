@@ -74,7 +74,9 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
     const done: string[] = [];
     for (const [k, sp] of Object.entries(spawns)) {
       if (spawnStatus(sp).status === 'error') continue;
-      const appeared = (state.producers[sp.producerId]?.sessions ?? []).some((x) => x.workspaceId === sp.workspaceId && x.parentId === undefined && !sp.known.includes(x.id));
+      const appeared = (state.producers[sp.producerId]?.sessions ?? []).find((x) => x.workspaceId === sp.workspaceId && x.parentId === undefined && !sp.known.includes(x.id));
+      // The agent started from here: open its session (the window's own sessions list is newest first).
+      if (appeared && spawnStatus(sp).status === 'starting') follow({ producerId: sp.producerId, sessionId: appeared.id });
       if (appeared || now - sp.at >= SPAWN_HINT_MS) done.push(k);
       else next = Math.min(next, sp.at + SPAWN_HINT_MS - now);
     }
@@ -103,6 +105,34 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
     writeHash(s);
     setDrawer(false);
   }, []);
+
+  /** Switch to a session without closing the drawer (the user didn't pick it: the pane moved on). */
+  const follow = useCallback((s: Selection) => {
+    selRef.current = s;
+    setSel(s);
+    writeHash(s);
+  }, []);
+
+  // The selected session is its pane's current one: when the pane moves on to another session (`/resume`,
+  // `/clear`, the agent restarted), follow it, so the chat stays on the pane.
+  const paneRef = useRef<{ producerId: string; paneId: string; current: string } | null>(null);
+  useEffect(() => {
+    const s = selRef.current;
+    const p = s ? state.producers[s.producerId] : undefined;
+    if (!s || !p) return;
+    const panes = p.workspaces.flatMap((w) => w.panes);
+    const f = paneRef.current;
+    if (f && f.producerId === s.producerId && f.current === s.sessionId) {
+      const next = panes.find((x) => x.id === f.paneId)?.sessionIds[0];
+      if (next && next !== s.sessionId && p.sessions.some((x) => x.id === next)) {
+        paneRef.current = { ...f, current: next };
+        follow({ producerId: s.producerId, sessionId: next });
+        return;
+      }
+    }
+    const owner = panes.find((x) => x.sessionIds.includes(s.sessionId));
+    paneRef.current = owner && owner.sessionIds[0] === s.sessionId ? { producerId: s.producerId, paneId: owner.id, current: s.sessionId } : f && f.current === s.sessionId ? f : null;
+  }, [state.producers, sel, follow]);
 
   const devices = useMemo(() => buildTree(state.producers), [state.producers]);
   const producer = sel ? state.producers[sel.producerId] : undefined;

@@ -168,23 +168,22 @@ class FakeWindow {
       this.patch(sid, { state: 'ready', detail: undefined });
       return;
     }
+    // As Claude Code does: the pane moves on to the resumed session (its own id); the one it left ends.
     this.resumed.add(sid);
     this.goneSubs(sid);
-    this.patch(sid, { state: 'working', detail: 'Resuming…', pending: null, tasks: [] });
+    this.patch(sid, { state: 'ended', detail: undefined, pending: null, tasks: [] });
     await sleep(800);
-    const left: Resumable = { id: `5e55left-${Date.now().toString(16)}`, title: s.title ?? 'Untitled session', updatedAt: Date.now(), prompts: this.items.get(sid)?.filter((x) => x.kind === 'user').length };
-    this.resumable.set(sid, [left, ...list.filter((x) => x.id !== rid)]);
-    this.sendCommands(sid);
-    this.items.set(sid, []);
-    this.seq.set(sid, 0);
-    this.send({ t: 'items', sessionId: sid, reset: true, items: [] });
+    const left: Resumable = { id: sid, title: s.title ?? 'Untitled session', updatedAt: Date.now(), prompts: this.items.get(sid)?.filter((x) => x.kind === 'user').length };
+    const nid = rid;
+    this.resumable.set(nid, [left, ...list.filter((x) => x.id !== rid)]);
+    this.setTree(this.workspaces.map((w) => ({ ...w, panes: w.panes.map((p) => (p.sessionIds.includes(sid) ? { ...p, sessionIds: [nid, ...p.sessionIds.filter((x) => x !== nid)] } : p)) })));
+    this.upsert({ ...s, id: nid, title: r.title, state: 'ready', detail: 'Resumed', pending: null, tasks: [], startedAt: r.updatedAt, updatedAt: Date.now() });
     const n = Math.min(r.prompts ?? 1, 3);
     for (let i = 1; i <= n; i++) {
-      this.add(sid, { kind: 'user', text: i === 1 ? r.title : `Follow-up ${i} on "${r.title}" (synthetic)` });
-      this.add(sid, { kind: 'assistant', text: `Earlier reply ${i} of the resumed session (fake producer).` });
+      this.add(nid, { kind: 'user', text: i === 1 ? r.title : `Follow-up ${i} on "${r.title}" (synthetic)` });
+      this.add(nid, { kind: 'assistant', text: `Earlier reply ${i} of the resumed session (fake producer).` });
     }
-    this.add(sid, { kind: 'notice', text: `Resumed session ${rid}` });
-    this.patch(sid, { title: r.title, state: 'ready', detail: 'Resumed', startedAt: r.updatedAt });
+    this.add(nid, { kind: 'notice', text: `Resumed session ${rid}` });
   }
 
   patch(id: string, p: Partial<Session>) {
