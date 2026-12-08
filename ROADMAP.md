@@ -108,5 +108,46 @@ its permission prompts and questions, resume and close it.
 
 ## SplitGrid for iPhone (native Swift)
 
-**Goal:** a native iPhone app with everything the web viewer does, plus what only a native app can do well. Its
-plan, work and status are tracked in the iPhone section of this file as it starts.
+**Goal:** a native iPhone app (SwiftUI, no web views, no third-party packages) with everything the web viewer does.
+It connects to the same relay as one more viewer.
+
+**Decisions:**
+- **Login.** The app uses WorkOS PKCE in an `ASWebAuthenticationSession`, with the same public client and the same
+  `workos-auth://callback` redirect that Lite already uses.
+  - Tokens are kept in the Keychain and refreshed like `src/remote/auth.rs` does.
+  - The relay accepts `Authorization: Bearer <access token>` on `/ws/viewer`. The Origin check applies only to cookie
+    sessions.
+- **No push for now.** There is no paid Apple Developer Program account, so there is no APNs. While the app is alive,
+  it raises local notifications for "needs you" and "done". Push is a later stage once there is an account; it would
+  be sent from the relay.
+- **Testing.** Unit tests run in a Swift package with `swift test`. The UI is checked in the iOS Simulator against a
+  local relay with `DEV_FAKE_AUTH` and the fake producer. On the phone, the app installs with free signing; such a
+  build expires after 7 days.
+
+**Layout:**
+- `ios/project.yml` (XcodeGen) generates `SplitGrid.xcodeproj`.
+- `ios/SplitGridKit` is a Swift package with the logic: protocol models, the view store (a port of
+  `remote/lib/viewstore.ts`), answers, slash commands, tasks, folder paths, the relay socket and auth.
+- `ios/App` holds the SwiftUI screens.
+
+**Parity checklist** (the web viewer as of commit 7353736):
+- Login and logout.
+- Windows (producers), online and offline.
+- Tree: workspaces (active marker, folder), panes, sessions (idle ones included) and subagents (read-only).
+- Chat:
+  - live items, markdown, tool calls;
+  - backlog on open;
+  - prompt and interrupt.
+- Agent prompts:
+  - permission options;
+  - questions: single choice, multiple choice, "Other" text, several questions.
+- Slash commands and the skills menu, and the `/resume` picker.
+- Starting an agent (spawn with a launcher in a workspace); the app opens the new session and follows a pane to its
+  next session after resume.
+- Closing a pane (two taps).
+- Workspaces: create, rename, set folder, make active, close, and the folder picker (`listDir`).
+- States and errors:
+  - control on or off;
+  - command errors (`cmdErrorText`);
+  - reconnect with backoff, and on return to the foreground.
+
