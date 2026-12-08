@@ -439,6 +439,8 @@ pub enum Action {
     Answer { key: String, answers: Vec<Answer> },
     /// Open a terminal in a workspace and run one of the window's launchers there (no session).
     Spawn { workspace_id: String, launcher: String },
+    /// Close one of the window's agent panes (its terminal and what runs in it end; no session).
+    Close { pane_id: String },
 }
 
 /// One question's answer: 1-based option numbers, or (single choice only) text for "Type something else".
@@ -457,6 +459,7 @@ impl Action {
             Action::Permission { .. } => "permission",
             Action::Answer { .. } => "answer",
             Action::Spawn { .. } => "spawn",
+            Action::Close { .. } => "close",
         }
     }
 
@@ -485,6 +488,10 @@ pub fn parse_cmd(v: &Value) -> Result<Cmd, (Option<String>, &'static str)> {
         let workspace_id = s("workspaceId").filter(|w| !w.is_empty()).ok_or((Some(id.clone()), "unknown_workspace"))?;
         let launcher = s("launcher").filter(|l| super::launch::valid(l)).ok_or((Some(id.clone()), "unknown_launcher"))?;
         return Ok(Cmd { id, session_id: String::new(), action: Action::Spawn { workspace_id, launcher } });
+    }
+    if s("action").as_deref() == Some("close") {
+        let pane_id = s("paneId").filter(|p| !p.is_empty()).ok_or((Some(id.clone()), "unknown_pane"))?;
+        return Ok(Cmd { id, session_id: String::new(), action: Action::Close { pane_id } });
     }
     let session_id = s("sessionId").filter(|i| !i.is_empty()).ok_or((Some(id.clone()), "missing_session"))?;
     let action = match s("action").as_deref() {
@@ -566,7 +573,7 @@ pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
         // Typed step by step instead ([`permission_steps`], [`answer_steps`]); a spawn types into a new pane.
-        Action::Permission { .. } | Action::Answer { .. } | Action::Spawn { .. } => (None, b""),
+        Action::Permission { .. } | Action::Answer { .. } | Action::Spawn { .. } | Action::Close { .. } => (None, b""),
     }
 }
 

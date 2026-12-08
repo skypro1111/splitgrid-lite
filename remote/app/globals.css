@@ -1561,3 +1561,26 @@ a {
 .msg-user .md code {
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
+
+/* Close pane: two taps (the second confirms). */
+.close-pane {
+  flex: none;
+  padding: 4px 10px;
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted, #8b93a3);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  min-height: 32px;
+}
+.close-pane:hover {
+  color: #f0a3a3;
+  border-color: #8a3b3b;
+}
+.close-pane.armed {
+  color: #fff;
+  background: #a33a3a;
+  border-color: #a33a3a;
+}

@@ -176,13 +176,14 @@ export const ViewerCmdSchema = z.object({
   id: z.string().min(1).max(128),
   producerId: id,
   sessionId: z.string().max(512), // empty for `spawn`
-  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn']),
+  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn', 'close']),
   text: z.string().max(64 * 1024).optional(),
   key: pendingKey.optional(), // permission, answer
   option: optionNo.optional(), // permission
   answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
   workspaceId: id.optional(), // spawn
   launcher: z.string().max(64).optional(), // spawn: a `cmd` of the window's hello.launchers
+  paneId: id.optional(), // close: a pane of the window's tree
 });
 const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
 
@@ -215,7 +216,8 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' }
   | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
   | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] }
-  | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string };
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'close'; paneId: string };
 
 export type ProducerState = {
   producerId: string;

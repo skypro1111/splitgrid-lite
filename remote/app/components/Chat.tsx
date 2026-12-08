@@ -487,13 +487,39 @@ export interface ChatProps {
   onInterrupt: () => string | null;
   onPermission: (key: string, option: number) => string | null;
   onAnswer: (key: string, answers: Answer[]) => string | null;
+  /** Close the session's pane in Lite (its terminal and agent end). */
+  onClosePane: () => string | null;
   /** Opens another session of the same window (a subagent's, or a subagent's parent). */
   onOpenSession: (sessionId: string) => void;
 }
 
-const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer', spawn: 'New agent' };
+const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer', spawn: 'New agent', close: 'Close pane' };
 
-export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmds, onPrompt, onInterrupt, onPermission, onAnswer, onOpenSession }: ChatProps) {
+/** "Close pane", then a second tap within a few seconds to confirm: it ends the terminal and its agent. */
+function ClosePane({ onClose }: { onClose: () => string | null }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 4000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={`close-pane${armed ? ' armed' : ''}`}
+      title="Close this pane in SplitGrid Lite: its terminal and the agent in it end"
+      onClick={() => {
+        if (!armed) return setArmed(true);
+        setArmed(false);
+        onClose();
+      }}
+    >
+      {armed ? 'Tap again to close' : 'Close pane'}
+    </button>
+  );
+}
+
+export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmds, onPrompt, onInterrupt, onPermission, onAnswer, onClosePane, onOpenSession }: ChatProps) {
   const rows = useMemo(() => buildRows(items ?? []), [items]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -660,6 +686,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
           <h1 className="chat-title" title={session.title}>
             {session.title || `${agentLabel(session.agent)} session`}
           </h1>
+          {!isSub && canControl && <ClosePane key={session.id} onClose={onClosePane} />}
           <StateBadge state={session.state} />
         </div>
         <div className="chat-sub">

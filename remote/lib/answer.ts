@@ -63,6 +63,7 @@ export function cmdErrorText(error: string | undefined): string {
   if (e.startsWith('unsupported_agent')) return 'Answering from the web works only for Claude Code sessions.';
   if (e.startsWith('unknown_launcher')) return 'The window no longer offers this launcher. Check Settings → Remote in SplitGrid Lite.';
   if (e.startsWith('unknown_workspace')) return 'This workspace is no longer open in the window.';
+  if (e.startsWith('unknown_pane')) return 'This pane is no longer open in the window.';
   if (e.startsWith('session_ended')) return "This session no longer runs in its pane (the agent exited or switched to another session). Open the pane's current session.";
   if (e.startsWith('pane_gone')) return 'Its pane was closed in SplitGrid Lite.';
   if (e.startsWith('control_disabled')) return 'Control is off for this window (Settings → Remote in SplitGrid Lite).';

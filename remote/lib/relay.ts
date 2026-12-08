@@ -365,6 +365,12 @@ export class Relay {
       if (!rec.workspaces.some((w) => w.id === workspaceId)) return fail('unknown_workspace');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawn', workspaceId, launcher });
     }
+    if (msg.action === 'close') {
+      // Not tied to a session: only a pane the window's tree shows (one with agent sessions).
+      const paneId = msg.paneId ?? '';
+      if (!rec.workspaces.some((w) => w.panes.some((p) => p.id === paneId))) return fail('unknown_pane');
+      return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
+    }
     const sess = rec.sessions.get(msg.sessionId);
     if (!sess) return fail('unknown session');
     if (sess.parentId !== undefined) return fail('a subagent session is read only');

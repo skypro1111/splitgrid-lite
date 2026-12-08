@@ -3,7 +3,7 @@ import { mergeItems } from './items';
 import { BACKLOG_CAP, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
 
 export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
-export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn';
+export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn' | 'close';
 export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: CmdAction; at: number };
 
 export interface ViewState {

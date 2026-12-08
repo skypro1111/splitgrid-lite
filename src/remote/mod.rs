@@ -604,6 +604,21 @@ impl AppView {
             let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
             return;
         }
+        if let Action::Close { pane_id } = &cmd.action {
+            // Only a pane the web is shown (one with an agent session), never any other of the window's.
+            let result = if !control {
+                Err("control_disabled")
+            } else if !self.remote.pane_sessions.contains_key(pane_id) || !self.state.workspaces.iter().any(|w| w.container(pane_id).is_some()) {
+                Err("unknown_pane")
+            } else {
+                log::info!("[remote] env={}: closing {pane_id}", self.env_id);
+                self.close_pane(pane_id, cx);
+                Ok(())
+            };
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
         let published = run.sent.contains_key(&cmd.session_id);
         let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
         let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
@@ -626,7 +641,7 @@ impl AppView {
                     });
                 }
             }
-            Action::Spawn { .. } => unreachable!("handled above"),
+            Action::Spawn { .. } | Action::Close { .. } => unreachable!("handled above"),
             Action::Permission { .. } | Action::Answer { .. } => {
                 let steps = self.remote_pending_steps(&cmd, cx);
                 result = steps.as_ref().map(|_| ()).map_err(|e| *e);

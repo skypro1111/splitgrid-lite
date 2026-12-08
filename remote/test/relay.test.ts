@@ -777,6 +777,22 @@ describe('launchers and spawn', () => {
     expect(snap.producers[0].launchers).toHaveLength(50);
   });
 
+  it('forwards close for a pane of the tree only', () => {
+    const { p, v } = ready();
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [{ id: 'pane1', title: 'claude', sessionIds: ['s1'] }] }] });
+    v.conn.take();
+    p.conn.take();
+    v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: 's1', action: 'close', paneId: 'pane1' });
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: '', action: 'close', paneId: 'pane1' }]);
+    v.send({ t: 'cmd', id: 'c2', producerId: 'dev1:env1', sessionId: '', action: 'close', paneId: 'other' });
+    v.send({ t: 'cmd', id: 'c3', producerId: 'dev1:env1', sessionId: '', action: 'close' });
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c2', ok: false, error: 'unknown_pane' },
+      { t: 'cmdResult', id: 'c3', ok: false, error: 'unknown_pane' },
+    ]);
+    expect(p.conn.take()).toEqual([]);
+  });
+
   it('forwards spawn with a relay id and an empty sessionId, and routes the result back', () => {
     const { p, v } = ready();
     v.conn.take();

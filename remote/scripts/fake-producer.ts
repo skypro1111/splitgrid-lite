@@ -260,6 +260,7 @@ class FakeWindow {
   onCmd(cmd: RelayCmd) {
     if (cmd.t !== 'cmd') return;
     if (cmd.action === 'spawn') return this.spawn(cmd);
+    if (cmd.action === 'close') return this.closePane(cmd.paneId, cmd.id);
     const s = this.sessions.get(cmd.sessionId);
     if (!this.control || !s || s.parentId) {
       const error = !this.control ? 'control is off' : !s ? 'unknown session' : 'a subagent session is read only';
@@ -293,6 +294,26 @@ class FakeWindow {
 
   /** Lite's `spawn`: a new terminal pane in the workspace running the launcher; its session shows up with the
    *  agent's first hook, a couple of seconds later. */
+  /** As Lite does: the pane leaves the tree and its sessions are gone. */
+  closePane(paneId: string, cmdId: string) {
+    const pane = this.workspaces.flatMap((w) => w.panes).find((p) => p.id === paneId);
+    if (!this.control || !pane) {
+      this.send({ t: 'cmdResult', id: cmdId, ok: false, error: !this.control ? 'control_disabled' : 'unknown_pane' });
+      return;
+    }
+    this.send({ t: 'cmdResult', id: cmdId, ok: true });
+    for (const sid of pane.sessionIds) {
+      this.resumed.add(sid);
+      this.goneSubs(sid);
+      this.sessions.delete(sid);
+      this.items.delete(sid);
+      this.commands.delete(sid);
+      this.send({ t: 'gone', sessionId: sid });
+    }
+    this.setTree(this.workspaces.map((w) => ({ ...w, panes: w.panes.filter((p) => p.id !== paneId) })));
+    console.log(`[${this.envName}] closed ${paneId}`);
+  }
+
   spawn(cmd: Extract<RelayCmd, { action: 'spawn' }>) {
     const l = LAUNCHERS.find((x) => x.cmd === cmd.launcher && !REFUSED_LAUNCHERS.has(x.cmd));
     const w = this.workspaces.find((x) => x.id === cmd.workspaceId);

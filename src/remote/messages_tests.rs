@@ -472,3 +472,12 @@ fn spawn_parses_without_a_session_and_is_gated() {
     assert_eq!(gate_spawn(true, false, false), Err("unknown_launcher"));
     assert_eq!(gate_spawn(true, true, false), Err("unknown_workspace"));
 }
+
+#[test]
+fn close_parses_without_a_session() {
+    let ok = parse_cmd(&json!({ "t": "cmd", "id": "k1", "sessionId": "", "action": "close", "paneId": "c-1" })).unwrap();
+    assert_eq!(ok.action, Action::Close { pane_id: "c-1".into() });
+    assert_eq!((ok.action.name(), ok.action.key(), keystrokes(&ok.action)), ("close", None, (None, &b""[..])));
+    let bad = parse_cmd(&json!({ "t": "cmd", "id": "k2", "sessionId": "", "action": "close" })).unwrap_err();
+    assert_eq!(bad, (Some("k2".into()), "unknown_pane"));
+}

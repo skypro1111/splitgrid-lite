@@ -160,7 +160,8 @@ type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: st
          | { t: "cmd"; id: string; sessionId: string; action: "interrupt" }
          | { t: "cmd"; id: string; sessionId: string; action: "permission"; key: string; option: number }
          | { t: "cmd"; id: string; sessionId: string; action: "answer"; key: string; answers: Answer[] }
-         | { t: "cmd"; id: string; sessionId: ""; action: "spawn"; workspaceId: string; launcher: string };
+         | { t: "cmd"; id: string; sessionId: ""; action: "spawn"; workspaceId: string; launcher: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "close"; paneId: string };
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
@@ -189,6 +190,11 @@ the web), the workspace must exist (`unknown_workspace`), and control must be on
 created (`ok: true`); the agent's session shows up like any other, with its first hook. Launchers are the
 window's Settings → Remote "Launch commands" list; by default the wrappers its panes' saved sessions were
 started with (`agentResume.launcher`, e.g. `ccc`) plus `claude`, `agy` and `codex`.
+
+`close` (no session) closes pane `paneId` in Lite, as its close button does: the terminal and what runs in it
+end. Only a pane of the window's `tree` (one with agent sessions) can be closed (else `unknown_pane`, also from
+the relay), and only with control on. Its sessions are then `gone` and the pane leaves the tree. The web asks for
+a second tap to confirm.
 
 `commands` (Claude Code and Antigravity sessions): sent after the session's first `session` frame and again only
 when the list changes; at most 300, sorted by name. Claude Code: a fixed list of built-ins that work without a
@@ -235,9 +241,9 @@ Viewer → relay:
 ```ts
 type Open = { t: "open"; producerId: string; sessionId: string };     // ask for the backlog of a session
 type ViewerCmd = { t: "cmd"; id: string; producerId: string; sessionId: string;
-                   action: "prompt" | "interrupt" | "permission" | "answer" | "spawn";
+                   action: "prompt" | "interrupt" | "permission" | "answer" | "spawn" | "close";
                    text?: string; key?: string; option?: number; answers?: Answer[];
-                   workspaceId?: string; launcher?: string };   // spawn: sessionId is ""
+                   workspaceId?: string; launcher?: string; paneId?: string };   // spawn: sessionId is ""
 ```
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item

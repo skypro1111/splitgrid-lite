@@ -28,7 +28,8 @@ type CmdBody =
   | { action: 'prompt'; text: string }
   | { action: 'interrupt' }
   | { action: 'permission'; key: string; option: number }
-  | { action: 'answer'; key: string; answers: Answer[] };
+  | { action: 'answer'; key: string; answers: Answer[] }
+  | { action: 'close'; paneId: string };
 
 /** A "New agent" sent from a workspace row. `known`: the workspace's sessions at the time, so the hint ends when a
  *  new one shows up there (its agent's first hook), or after SPAWN_HINT_MS. */
@@ -157,7 +158,8 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
   const sendCmd = (cmd: CmdBody): string | null => {
     if (!sel) return null;
     const id = newCmdId();
-    const ok = send({ t: 'cmd', id, producerId: sel.producerId, sessionId: sel.sessionId, ...cmd });
+    // `close` is about the pane, not the session.
+    const ok = send({ t: 'cmd', id, producerId: sel.producerId, sessionId: cmd.action === 'close' ? '' : sel.sessionId, ...cmd });
     if (!ok) return null;
     dispatch({ type: 'cmdSent', id, action: cmd.action, at: Date.now() });
     lastCmdBySession.current[key] = id;
@@ -232,6 +234,7 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
             onInterrupt={() => sendCmd({ action: 'interrupt' })}
             onPermission={(pkey, option) => sendCmd({ action: 'permission', key: pkey, option })}
             onAnswer={(pkey, answers) => sendCmd({ action: 'answer', key: pkey, answers })}
+            onClosePane={() => sendCmd({ action: 'close', paneId: session.paneId })}
             onOpenSession={(sessionId) => select({ producerId: producer.producerId, sessionId })}
           />
         ) : (
