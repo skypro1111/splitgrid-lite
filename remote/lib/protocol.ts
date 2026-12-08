@@ -44,6 +44,8 @@ export const TaskSchema = z.object({
   startedAt: ms.optional(),
   endedAt: ms.optional(),
   background: z.boolean().optional(),
+  // A subagent whose transcript is streamed as a session of its own: that session's id.
+  sessionId: id.optional(),
 });
 
 export const SessionSchema = z.object({
@@ -60,6 +62,9 @@ export const SessionSchema = z.object({
   pending: PendingSchema.nullable(),
   // Running ones and the last finished; absent from older producers. A malformed list is dropped, not the session.
   tasks: z.array(TaskSchema).max(200).optional().catch(undefined),
+  // Set on a subagent's own session: its parent session and the parent's task. Never in a pane's `sessionIds`.
+  parentId: id.optional(),
+  taskId: id.optional(),
 });
 
 export const ItemSchema = z.object({

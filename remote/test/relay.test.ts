@@ -240,6 +240,75 @@ describe('backlog', () => {
   });
 });
 
+describe('subagent sessions', () => {
+  const tasks = [{ id: 'toolu_1', kind: 'subagent', title: 'Explore (Explore)', state: 'running', startedAt: 3, sessionId: 'p1/a1' }];
+  function withChild() {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('p1', { tasks }) });
+    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 'toolu_1' }) });
+    p.send({ t: 'session', session: session('p1/a2', { parentId: 'p1', taskId: 'toolu_2', state: 'done' }) });
+    p.send({ t: 'session', session: session('other') });
+    p.send({ t: 'items', sessionId: 'p1/a1', reset: true, items: [item(1)] });
+    p.send({ t: 'items', sessionId: 'p1/a2', reset: true, items: [item(1)] });
+    const v = connectViewer(relay);
+    return { relay, p, v };
+  }
+  const goneIds = (msgs: ToViewer[]) => msgs.map((m) => (m.t === 'fwd' && m.msg.t === 'gone' ? m.msg.sessionId : `?${m.t}`));
+
+  it('keeps parentId, taskId and the task sessionId; sessions without them stay valid', () => {
+    const { v, p } = withChild();
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
+    expect(byId['p1/a1']).toMatchObject({ parentId: 'p1', taskId: 'toolu_1' });
+    expect(byId.p1.tasks?.[0].sessionId).toBe('p1/a1');
+    expect(byId.other.parentId).toBeUndefined();
+    expect(byId.other.taskId).toBeUndefined();
+    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 'toolu_1', state: 'done' }) });
+    const [fwd] = v.conn.take();
+    expect(fwd.t === 'fwd' && fwd.msg.t === 'session' && fwd.msg.session.parentId).toBe('p1');
+  });
+
+  it("a parent's gone also drops its subagent sessions and their items, children first", () => {
+    const { relay, p, v } = withChild();
+    v.conn.take();
+    p.send({ t: 'gone', sessionId: 'p1' });
+    expect(goneIds(v.conn.take())).toEqual(['p1/a1', 'p1/a2', 'p1']);
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'p1/a1' });
+    expect(v.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 'p1/a1', items: [] });
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0].sessions.map((x) => x.id)).toEqual(['other']);
+  });
+
+  it('is idempotent when Lite sends the children gone first', () => {
+    const { p, v } = withChild();
+    v.conn.take();
+    p.send({ t: 'gone', sessionId: 'p1/a1' });
+    p.send({ t: 'gone', sessionId: 'p1/a2' });
+    p.send({ t: 'gone', sessionId: 'p1' });
+    expect(goneIds(v.conn.take())).toEqual(['p1/a1', 'p1/a2', 'p1']);
+    // A child's own gone leaves the parent alone.
+    const w = withChild();
+    w.v.conn.take();
+    w.p.send({ t: 'gone', sessionId: 'p1/a1' });
+    expect(goneIds(w.v.conn.take())).toEqual(['p1/a1']);
+    const snap = connectViewer(w.relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0].sessions.map((x) => x.id).sort()).toEqual(['other', 'p1', 'p1/a2']);
+  });
+
+  it('refuses commands for a subagent session without forwarding them', () => {
+    const { p, v } = withChild();
+    v.conn.take();
+    p.conn.take();
+    v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'interrupt' });
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: false, error: 'a subagent session is read only' }]);
+    expect(p.conn.take()).toEqual([]);
+  });
+});
+
 describe('producer lifecycle', () => {
   it('rejects anything before hello and a mismatched producerId', () => {
     const { relay } = setup();

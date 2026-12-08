@@ -252,6 +252,32 @@ a {
 .t-older:hover {
   color: var(--text);
 }
+/* Subagent sessions, indented under their parent's row. */
+.t-subs {
+  margin: 0 0 2px 14px;
+  padding-left: 4px;
+  border-left: 1px solid var(--border);
+}
+.t-session.t-sub {
+  gap: 6px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-size: 12.5px;
+}
+.t-session.t-sub .t-title {
+  color: var(--text-dim);
+}
+.t-session.t-sub.active .t-title {
+  color: var(--text);
+}
+.t-sub-mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-faint);
+}
+.t-sub-fold {
+  margin-left: 4px;
+}
 
 .count-waiting {
   min-width: 18px;
@@ -869,8 +895,49 @@ a {
   padding: 4px 10px;
   font-size: 12.5px;
 }
-.task + .task {
+.tasks-list > li + li {
   border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+/* A subagent whose own session is streamed: the row opens its chat. */
+.task-open {
+  width: 100%;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.task-open:hover {
+  background: var(--bg-hover);
+}
+.task-open .task-title {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--text-dim) 40%, transparent);
+  text-underline-offset: 2px;
+}
+.task-go {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 14px;
+  line-height: 1;
+}
+.chat-parent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.chat-parent-link {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .task-title {
   flex: 1;
@@ -988,6 +1055,13 @@ a {
   .t-session {
     padding-top: 8px;
     padding-bottom: 8px;
+  }
+  .t-session.t-sub {
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+  .t-sub-fold {
+    padding: 6px;
   }
   .tasks-toggle {
     min-height: 30px;

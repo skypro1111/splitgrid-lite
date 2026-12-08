@@ -211,6 +211,9 @@ pub struct WindowRemote {
     pane_sessions: HashMap<String, Vec<String>>,
     /// Each session's transcript, as its hooks named it (checked by the producer before it is read).
     transcripts: HashMap<String, PathBuf>,
+    /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
+    /// was idle since Lite started): shown as ready until a hook says more.
+    seeded: std::collections::HashSet<String>,
     /// This Mac's id, read when streaming starts.
     device: String,
     running: Option<Running>,
@@ -275,8 +278,10 @@ impl AppView {
         let kept: std::collections::HashSet<&String> = r.pane_sessions.values().flatten().collect();
         r.sessions.retain(|id, _| kept.contains(id));
         r.transcripts.retain(|id, _| kept.contains(id));
+        r.seeded.retain(|id| kept.contains(id));
 
         self.remote_reconcile(cx);
+        self.remote_seed();
         let Some(run) = &self.remote.running else { return };
         let tx = run.tx.clone();
 
@@ -320,6 +325,40 @@ impl AppView {
         }
     }
 
+    /// Panes whose agent runs but sent no hook since Lite started: their saved session (the one "Resume" offers),
+    /// with its transcript when it can be found, so the web shows them before the agent next does something.
+    fn remote_seed(&mut self) {
+        let home = std::env::home_dir().unwrap_or_default();
+        let mut found = Vec::new();
+        for c in self.state.workspaces.iter().flat_map(|w| &w.containers) {
+            if self.remote.pane_sessions.contains_key(&c.id) {
+                continue;
+            }
+            let Some(process) = self.process_name(&c.id) else { continue };
+            let Some(saved) = crate::agent::resume::Resume::load(&c.content.extra) else { continue };
+            if saved.agent != process {
+                continue;
+            }
+            let agent = if saved.agent == "agy" { "antigravity" } else { saved.agent.as_str() };
+            found.push((c.id.clone(), agent.to_owned(), saved.session_id.clone(), saved.cwd.clone()));
+        }
+        for (pane, agent, sid, cwd) in found {
+            let r = &mut self.remote;
+            if r.sessions.contains_key(&sid) {
+                continue;
+            }
+            log::info!("[remote] env={}: showing {agent} session of {pane} from its saved resume", self.env_id);
+            r.sessions.insert(sid.clone(), Known { pane: pane.clone(), agent: agent.clone(), cwd, started_at: now_ms() });
+            r.pane_sessions.insert(pane, vec![sid.clone()]);
+            r.seeded.insert(sid.clone());
+            let Some(path) = messages::find_transcript(&agent, &sid, &home) else { continue };
+            r.transcripts.insert(sid.clone(), path.clone());
+            if let Some(run) = &r.running {
+                let _ = run.tx.send(ToProducer::Transcript { session_id: sid, agent, path, settle: false });
+            }
+        }
+    }
+
     /// The window's workspaces with their agent panes (newest session first).
     fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
         self.state
@@ -350,7 +389,11 @@ impl AppView {
                 let activity = self.attention.activity(&c.id);
                 for id in ids {
                     let Some(k) = self.remote.sessions.get(id) else { continue };
-                    let current = activity.is_some_and(|a| a.session.as_deref() == Some(id.as_str()));
+                    // A seeded session is the pane's while its agent runs and no hook named another.
+                    let seeded = self.remote.seeded.contains(id)
+                        && activity.is_none_or(|a| a.session.is_none())
+                        && self.process_name(&c.id).is_some_and(|p| crate::agent::attention::AGENT_COMMANDS.contains(&p));
+                    let current = seeded || activity.is_some_and(|a| a.session.as_deref() == Some(id.as_str()));
                     let state = messages::state_name(activity.map_or(crate::agent::activity::State::Ready, |a| a.state), current);
                     let detail = current.then(|| self.attention.current_detail(&c.id)).flatten();
                     let pending = messages::pending(state, activity.filter(|_| current).and_then(|a| a.pending.as_ref()), detail);
@@ -385,6 +428,7 @@ impl AppView {
             self.remote.sessions.clear();
             self.remote.pane_sessions.clear();
             self.remote.transcripts.clear();
+            self.remote.seeded.clear();
             self.remote.user = None;
             self.remote.user_known = false;
             self.remote.login_started = None;

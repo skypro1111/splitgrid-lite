@@ -215,10 +215,18 @@ export class Relay {
         rec.items.set(msg.sessionId, mergeItems(prev, msg.items, BACKLOG_CAP));
         return this.fwd(room, pid, msg);
       }
-      case 'gone':
+      case 'gone': {
+        // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
+        const children = [...rec.sessions.values()].filter((x) => x.parentId === msg.sessionId).map((x) => x.id);
+        for (const cid of children) {
+          rec.sessions.delete(cid);
+          rec.items.delete(cid);
+          this.fwd(room, pid, { t: 'gone', sessionId: cid });
+        }
         rec.sessions.delete(msg.sessionId);
         rec.items.delete(msg.sessionId);
         return this.fwd(room, pid, msg);
+      }
       case 'control':
         rec.control = msg.control;
         return this.fwd(room, pid, msg);
@@ -334,7 +342,9 @@ export class Relay {
     if (!rec) return fail('unknown window');
     if (!rec.link) return fail('the window is offline');
     if (!rec.control) return fail('control is off in this window');
-    if (!rec.sessions.has(msg.sessionId)) return fail('unknown session');
+    const sess = rec.sessions.get(msg.sessionId);
+    if (!sess) return fail('unknown session');
+    if (sess.parentId !== undefined) return fail('a subagent session is read only');
     let out: RelayCmd;
     const relayId = this.newId();
     if (msg.action === 'prompt') {

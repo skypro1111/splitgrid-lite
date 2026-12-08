@@ -137,8 +137,9 @@ function useTick(ms: number | null): number {
   return now;
 }
 
-/** The session's subagents and background shells: counts that open into a list. */
-function TaskStrip({ session }: { session: Session }) {
+/** The session's subagents and background shells: counts that open into a list. A subagent whose own session is
+ *  streamed opens that session's chat. */
+function TaskStrip({ session, canOpen, onOpen }: { session: Session; canOpen: (sessionId: string) => boolean; onOpen: (sessionId: string) => void }) {
   const [open, setOpen] = useState(false);
   const tasks = session.tasks ?? [];
   const c = taskCounts(session);
@@ -174,14 +175,32 @@ function TaskStrip({ session }: { session: Session }) {
           {tasks.map((t) => {
             const label = taskStateLabel(t, session);
             const time = elapsed(t, now, session.state === 'ended');
-            return (
-              <li key={t.id} className={`task task-${label}`}>
+            const body = (
+              <>
                 <TaskIcon kind={t.kind} />
                 <span className="task-title" title={t.title}>
                   {t.title || (t.kind === 'subagent' ? 'Subagent' : 'Shell')}
                 </span>
                 <span className="task-state">{label}</span>
                 <span className="task-time">{time ?? ''}</span>
+              </>
+            );
+            const sid = t.sessionId;
+            if (sid && canOpen(sid)) {
+              return (
+                <li key={t.id}>
+                  <button type="button" className={`task task-${label} task-open`} onClick={() => onOpen(sid)} title={`Open this subagent's chat: ${t.title}`}>
+                    {body}
+                    <span className="task-go" aria-hidden="true">
+                      ›
+                    </span>
+                  </button>
+                </li>
+              );
+            }
+            return (
+              <li key={t.id} className={`task task-${label}`}>
+                {body}
               </li>
             );
           })}
@@ -199,9 +218,11 @@ export interface ChatProps {
   lastCmd: CmdState | undefined;
   onPrompt: (text: string) => boolean;
   onInterrupt: () => void;
+  /** Opens another session of the same window (a subagent's, or a subagent's parent). */
+  onOpenSession: (sessionId: string) => void;
 }
 
-export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onInterrupt }: ChatProps) {
+export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onInterrupt, onOpenSession }: ChatProps) {
   const rows = useMemo(() => buildRows(items ?? []), [items]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -252,7 +273,12 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
     submit();
   };
 
-  const working = session.state === 'working';
+  // A subagent's own session is read only: Lite refuses commands for it.
+  const isSub = session.parentId !== undefined;
+  const parent = isSub ? producer.sessions.find((x) => x.id === session.parentId) : undefined;
+  // An ended parent's transcript is no longer read, so its subagent's last "working" is not known to be true.
+  const working = session.state === 'working' && parent?.state !== 'ended';
+  const canOpen = (sid: string) => producer.sessions.some((x) => x.id === sid);
   return (
     <div className="chat">
       <header className="chat-head">
@@ -267,7 +293,20 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
           {session.cwd && <span className="mono" title={session.cwd}>{session.cwd}</span>}
           {session.detail && <span className="chat-detail">{session.detail}</span>}
         </div>
-        <TaskStrip session={session} />
+        {isSub && (
+          <div className="chat-parent">
+            <span className="chip" title="A subagent's transcript: it takes no prompts">
+              <TaskIcon kind="subagent" />
+              Subagent — read only
+            </span>
+            {parent && (
+              <button type="button" className="link-btn chat-parent-link" onClick={() => onOpenSession(parent.id)} title={parent.title}>
+                ← {parent.title || `${agentLabel(parent.agent)} session`}
+              </button>
+            )}
+          </div>
+        )}
+        <TaskStrip session={session} canOpen={canOpen} onOpen={onOpenSession} />
       </header>
 
       <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
@@ -291,36 +330,38 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
         </button>
       )}
 
-      {session.pending && <PendingPanel pending={session.pending} />}
+      {!isSub && session.pending && <PendingPanel pending={session.pending} />}
 
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
-      >
-        {why && <div className="composer-hint">{why}</div>}
-        {lastCmd?.state === 'error' && <div className="composer-err">{lastCmd.action === 'interrupt' ? 'Interrupt' : 'Prompt'} failed: {lastCmd.error ?? 'refused'}</div>}
-        <div className="composer-row">
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={onKey}
-            placeholder={canControl ? `Message ${agentLabel(session.agent)}…` : 'Sending is disabled'}
-            disabled={!canControl}
-            rows={1}
-            aria-label="Prompt"
-            enterKeyHint="send"
-          />
-          <button type="button" className="btn btn-stop" onClick={onInterrupt} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
-            Stop
-          </button>
-          <button type="submit" className="btn btn-send" disabled={!canControl || !draft.trim()}>
-            {lastCmd?.state === 'pending' && lastCmd.action === 'prompt' ? '…' : 'Send'}
-          </button>
-        </div>
-      </form>
+      {!isSub && (
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          {why && <div className="composer-hint">{why}</div>}
+          {lastCmd?.state === 'error' && <div className="composer-err">{lastCmd.action === 'interrupt' ? 'Interrupt' : 'Prompt'} failed: {lastCmd.error ?? 'refused'}</div>}
+          <div className="composer-row">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={onKey}
+              placeholder={canControl ? `Message ${agentLabel(session.agent)}…` : 'Sending is disabled'}
+              disabled={!canControl}
+              rows={1}
+              aria-label="Prompt"
+              enterKeyHint="send"
+            />
+            <button type="button" className="btn btn-stop" onClick={onInterrupt} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
+              Stop
+            </button>
+            <button type="submit" className="btn btn-send" disabled={!canControl || !draft.trim()}>
+              {lastCmd?.state === 'pending' && lastCmd.action === 'prompt' ? '…' : 'Send'}
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }

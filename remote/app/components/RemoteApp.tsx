@@ -145,6 +145,7 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
             lastCmd={lastCmd}
             onPrompt={(text) => sendCmd('prompt', text)}
             onInterrupt={() => sendCmd('interrupt')}
+            onOpenSession={(sessionId) => select({ producerId: producer.producerId, sessionId })}
           />
         ) : (
           <div className="placeholder">

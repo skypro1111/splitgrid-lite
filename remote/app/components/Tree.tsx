@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import type { Session } from '@/lib/protocol';
 import { runningTasks, taskSummary } from '@/lib/tasks';
-import type { DeviceNode, EnvNode, PaneNode } from '@/lib/viewstore';
+import { splitSubs, type DeviceNode, type EnvNode, type PaneNode } from '@/lib/viewstore';
 import { agentLabel, relTime, StateDot, TaskIcon } from './bits';
 
 export interface Selection {
@@ -34,38 +34,83 @@ function RunningTasks({ s }: { s: Session }) {
   );
 }
 
-function SessionRow({ s, producerId, sel, onSelect, now }: { s: Session; producerId: string; sel: Selection | null; onSelect: (s: Selection) => void; now: number }) {
-  const active = sel?.producerId === producerId && sel.sessionId === s.id;
+type RowProps = { producerId: string; sel: Selection | null; onSelect: (s: Selection) => void; now: number };
+
+const isSel = (sel: Selection | null, producerId: string, id: string) => sel?.producerId === producerId && sel.sessionId === id;
+
+function SessionRow({ s, producerId, sel, onSelect, now, sub }: RowProps & { s: Session; sub?: boolean }) {
+  const active = isSel(sel, producerId, s.id);
   return (
     <button
       type="button"
-      className={`t-session${active ? ' active' : ''}${s.state === 'ended' ? ' ended' : ''}`}
+      className={`t-session${sub ? ' t-sub' : ''}${active ? ' active' : ''}${s.state === 'ended' ? ' ended' : ''}`}
       onClick={() => onSelect({ producerId, sessionId: s.id })}
       aria-current={active ? 'true' : undefined}
+      title={sub ? `Subagent: ${s.title ?? ''}` : undefined}
     >
       <StateDot state={s.state} />
-      <span className="t-title">{s.title || `${agentLabel(s.agent)} session`}</span>
+      {sub && (
+        <span className="t-sub-mark" aria-label="subagent">
+          <TaskIcon kind="subagent" />
+        </span>
+      )}
+      <span className="t-title">{s.title || (sub ? 'Subagent' : `${agentLabel(s.agent)} session`)}</span>
       <RunningTasks s={s} />
       <span className="t-meta">{relTime(s.updatedAt, now)}</span>
     </button>
   );
 }
 
+/** A parent's subagent sessions: the running ones, then the finished ones folded behind a toggle. */
+function SubList({ parent, subs, ...row }: RowProps & { parent: Session; subs: Session[] }) {
+  const [showFinished, setShowFinished] = useState(false);
+  const { running, finished } = splitSubs(subs, parent);
+  const finishedHasSel = finished.some((x) => isSel(row.sel, row.producerId, x.id));
+  const open = showFinished || finishedHasSel;
+  return (
+    <div className="t-subs">
+      {running.map((x) => (
+        <SessionRow key={x.id} s={x} sub {...row} />
+      ))}
+      {finished.length > 0 && (
+        <>
+          {open && finished.map((x) => <SessionRow key={x.id} s={x} sub {...row} />)}
+          <button type="button" className="t-older t-sub-fold" onClick={() => setShowFinished(!open)} disabled={finishedHasSel && open} aria-expanded={open}>
+            {open ? 'Hide finished' : `${finished.length} finished ${finished.length === 1 ? 'subagent' : 'subagents'}`}
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** A session row with its subagent sessions under it. */
+function SessionBlock({ s, subs, ...row }: RowProps & { s: Session; subs: Session[] | undefined }) {
+  return (
+    <>
+      <SessionRow s={s} {...row} />
+      {subs && subs.length > 0 && <SubList parent={s} subs={subs} {...row} />}
+    </>
+  );
+}
+
 function PaneGroup({ pane, producerId, sel, onSelect, now }: { pane: PaneNode; producerId: string; sel: Selection | null; onSelect: (s: Selection) => void; now: number }) {
   const [showOlder, setShowOlder] = useState(false);
   const [first, ...older] = pane.sessions;
-  const olderHasSel = older.some((s) => sel?.producerId === producerId && sel.sessionId === s.id);
+  // Also open when a subagent session of an older session is selected.
+  const olderHasSel = older.some((s) => isSel(sel, producerId, s.id) || (pane.subs[s.id] ?? []).some((x) => isSel(sel, producerId, x.id)));
   const open = showOlder || olderHasSel;
+  const row = { producerId, sel, onSelect, now };
   return (
     <div className="t-pane">
       <div className="t-pane-head">
         <span className="t-pane-title">{pane.title || 'Pane'}</span>
         <Waiting n={pane.waiting} />
       </div>
-      <SessionRow s={first} producerId={producerId} sel={sel} onSelect={onSelect} now={now} />
+      <SessionBlock s={first} subs={pane.subs[first.id]} {...row} />
       {older.length > 0 && (
         <>
-          {open && older.map((s) => <SessionRow key={s.id} s={s} producerId={producerId} sel={sel} onSelect={onSelect} now={now} />)}
+          {open && older.map((s) => <SessionBlock key={s.id} s={s} subs={pane.subs[s.id]} {...row} />)}
           <button type="button" className="t-older" onClick={() => setShowOlder(!open)} disabled={olderHasSel && open}>
             {open ? 'Hide older' : `${older.length} older`}
           </button>

@@ -66,6 +66,8 @@ type Session = {
   startedAt: number; updatedAt: number;                        // unix ms
   pending: Pending | null;                                     // what the agent is waiting on, if anything
   tasks?: Task[];                                              // subagents and background shells; absent: none known
+  parentId?: string;                                           // set on a subagent's session: its parent session's id
+  taskId?: string;                                             // and the parent's task (Task.id) it belongs to
 };
 type Task = {
   id: string;                                                  // the launching tool call's id (Antigravity: its task id)
@@ -74,6 +76,7 @@ type Task = {
   state: "running" | "done" | "failed" | "killed" | string;
   startedAt?: number; endedAt?: number;                        // unix ms, from the transcript (endedAt: the Mac's clock on a settle)
   background?: boolean;                                        // runs in the background (true is the only value sent)
+  sessionId?: string;                                          // a subagent whose transcript is streamed: its session
 };
 type Pending =
   | { kind: "question"; questions: { question: string; header?: string; multi?: boolean;
@@ -122,6 +125,20 @@ Rules for Lite:
     no subagents. Codex sends no tasks.
   - Viewers treat unknown `kind`/`state` values as text, and a session in state `ended` as having nothing
     running (its transcript is no longer read). The relay drops a malformed `tasks` list, not the session.
+- Subagent sessions (Claude Code only). Each `subagent` task in the parent's `tasks` whose transcript Lite finds
+  is also sent as a session of its own, with its own `items`:
+  - Its transcript is `<parent transcript minus .jsonl>/subagents/agent-<agentId>.jsonl`; the matching
+    `agent-<agentId>.meta.json` has `toolUseId` equal to the task's `id`. Read whenever the parent's is (a
+    subagent's hooks carry the parent's `session_id`), through the same path gate.
+  - Its id is `` `${parentId}/${agentId}` ``; the task carries it as `sessionId`. `parentId`, `taskId` are set;
+    `paneId`, `workspaceId`, `agent`, `cwd` are the parent's; `title` is the task's title; `state` follows the
+    task (`running` → `working`, `done` → `done`, anything else → `ended`); `startedAt` is the task's (else
+    the time Lite first saw it); `pending: null`; no `tasks`. It is never in a pane's `sessionIds`.
+  - Sent after its parent; `gone` when its task leaves the parent's list, and before the parent's own `gone`.
+    The relay also drops a parent's subagent sessions when the parent is `gone`.
+  - Read only: commands for it are refused (`cmdResult` `ok: false`). The relay refuses them too, without forwarding.
+- A pane whose agent runs but sent no hook since Lite started shows the session it saved for "Resume" (state
+  `ready`, its transcript found from the id) until a hook names the current one.
 - A session appears once Lite has seen a hook for it in one of the window's panes; sessions outside Lite panes
   are not sent. `items` for a session not yet announced with `session` are dropped by the relay.
 

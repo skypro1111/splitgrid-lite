@@ -99,7 +99,38 @@ class FakeWindow {
 
   endTask(sessionId: string, id: string, state: 'done' | 'failed' | 'killed') {
     const t = this.sessions.get(sessionId)?.tasks?.find((x) => x.id === id);
-    if (t) this.task(sessionId, { ...t, state, endedAt: Date.now() });
+    if (!t) return;
+    this.task(sessionId, { ...t, state, endedAt: Date.now() });
+    // A subagent's own session follows its task (running → working, done → done, else ended).
+    if (t.sessionId) this.patch(t.sessionId, { state: state === 'done' ? 'done' : 'ended' });
+  }
+
+  /** Starts a subagent task of `parentId` and streams it as a session of its own (`<parentId>/<agentId>`). */
+  subagent(parentId: string, taskId: string, agentId: string, title: string, startedAt = Date.now()): string {
+    const parent = this.sessions.get(parentId);
+    if (!parent) throw new Error(`no parent ${parentId}`);
+    const id = `${parentId}/${agentId}`;
+    this.task(parentId, { id: taskId, kind: 'subagent', title, state: 'running', startedAt, background: true, sessionId: id });
+    this.upsert({
+      id,
+      paneId: parent.paneId,
+      workspaceId: parent.workspaceId,
+      agent: parent.agent,
+      cwd: parent.cwd,
+      title,
+      state: 'working',
+      startedAt,
+      updatedAt: startedAt,
+      pending: null,
+      parentId,
+      taskId,
+    });
+    return id;
+  }
+
+  /** Drops the subagent sessions of `parentId` (before the parent's task list forgets them). */
+  goneSubs(parentId: string) {
+    for (const s of [...this.sessions.values()]) if (s.parentId === parentId) this.gone(s.id);
   }
 
   gone(sessionId: string) {
@@ -116,8 +147,9 @@ class FakeWindow {
   onCmd(cmd: RelayCmd) {
     if (cmd.t !== 'cmd') return;
     const s = this.sessions.get(cmd.sessionId);
-    if (!this.control || !s) {
-      this.send({ t: 'cmdResult', id: cmd.id, ok: false, error: !this.control ? 'control is off' : 'unknown session' });
+    if (!this.control || !s || s.parentId) {
+      const error = !this.control ? 'control is off' : !s ? 'unknown session' : 'a subagent session is read only';
+      this.send({ t: 'cmdResult', id: cmd.id, ok: false, error });
       return;
     }
     this.send({ t: 'cmdResult', id: cmd.id, ok: true });
@@ -168,11 +200,21 @@ function seed() {
     },
   ];
   // Ended while a shell still ran: the UI shows its state as unknown.
-  const oldTasks: Task[] = [
-    { id: 'old-b1', kind: 'shell', title: 'npm run watch', state: 'running', startedAt: now - 3 * 3600e3 + 60e3, background: true },
-    { id: 'old-c1', kind: 'subagent', title: 'Find every caller of loadCfg (Explore)', state: 'done', startedAt: now - 3 * 3600e3, endedAt: now - 3 * 3600e3 + 95e3 },
-  ];
+  const oldTasks: Task[] = [{ id: 'old-b1', kind: 'shell', title: 'npm run watch', state: 'running', startedAt: now - 3 * 3600e3 + 60e3, background: true }];
   main.upsert({ id: S_OLD, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Rename the config loader', state: 'ended', startedAt: now - 3 * 3600e3, updatedAt: now - 2 * 3600e3, pending: null, tasks: oldTasks });
+  // Its finished subagents, streamed as sessions of their own (folded under "2 finished subagents").
+  for (const [taskId, agentId, title, state] of [
+    ['old-c1', 'agent-old1', 'Find every caller of loadCfg (Explore)', 'done'],
+    ['old-c2', 'agent-old2', 'Check the docs mention loadCfg (general-purpose)', 'killed'],
+  ] as const) {
+    const t0 = now - 3 * 3600e3 + 10e3;
+    const child = main.subagent(S_OLD, taskId, agentId, title, t0);
+    main.add(child, { kind: 'user', text: `${title.replace(/ \(.*\)$/, '')}. Report file paths and line numbers.` });
+    const g = main.add(child, { kind: 'tool_call', callId: `${agentId}-g`, tool: { name: 'Grep', summary: '"loadCfg" in src/', input: { pattern: 'loadCfg', path: 'src/' } } });
+    main.add(child, { kind: 'tool_result', callId: g.callId, text: 'src/demo/config.ts:3\nsrc/demo/server.ts:18\nsrc/demo/cli.ts:7\ntest/demo/config.test.ts:5' });
+    main.add(child, { kind: 'assistant', text: 'Found **4** uses:\n\n- `src/demo/config.ts:3` (definition)\n- `src/demo/server.ts:18`\n- `src/demo/cli.ts:7`\n- `test/demo/config.test.ts:5`' });
+    main.endTask(S_OLD, taskId, state);
+  }
   main.add(S_OLD, { kind: 'user', text: 'Rename `loadCfg` to `loadConfig` everywhere.' });
   main.add(S_OLD, { kind: 'assistant', text: 'Renamed in 4 files. Tests pass.' });
   main.add(S_OLD, { kind: 'notice', text: 'Session ended' });
@@ -211,6 +253,7 @@ async function playClaude() {
   const sid = S_CLAUDE;
   const step = (ms: number) => sleep(ms);
   for (;;) {
+    w.goneSubs(sid);
     w.items.set(sid, []);
     w.seq.set(sid, 0);
     w.send({ t: 'items', sessionId: sid, reset: true, items: [] });
@@ -218,14 +261,18 @@ async function playClaude() {
     w.add(sid, { kind: 'user', text: 'The `retry` test in `test/client.test.ts` fails about one run in five. Find out why and fix it.' });
     await step(1200);
     w.add(sid, { kind: 'assistant', text: "I'll look at the test and the retry helper first, and have two subagents check the other callers meanwhile." });
+    const subs: Record<string, string> = {};
     for (const [id, title] of [
       ['ag1', 'Find other callers of retry (Explore)'],
       ['ag2', 'Check the CI logs for the same failure (general-purpose)'],
     ]) {
       const c = w.add(sid, { kind: 'tool_call', callId: id, tool: { name: 'Agent', summary: title, input: { description: title, run_in_background: true } } });
       w.add(sid, { kind: 'tool_result', callId: c.callId, text: 'Async agent launched successfully.' });
-      w.task(sid, { id, kind: 'subagent', title, state: 'running', startedAt: Date.now(), background: true });
+      const child = (subs[id] = w.subagent(sid, id, `agent-${id}`, title));
+      w.add(child, { kind: 'user', text: `${title.replace(/ \(.*\)$/, '')}. Keep it short.` });
     }
+    const g1 = w.add(subs.ag1, { kind: 'tool_call', callId: 'ag1-g', tool: { name: 'Grep', summary: '"retry(" in src/', input: { pattern: 'retry\\(', path: 'src/' } } });
+    const g2 = w.add(subs.ag2, { kind: 'tool_call', callId: 'ag2-b', tool: { name: 'Bash', summary: 'gh run list --limit 20', input: { command: 'gh run list --limit 20' } } });
     const r1 = w.add(sid, { kind: 'tool_call', callId: 't1', tool: { name: 'Read', summary: 'test/client.test.ts', input: { file_path: 'test/client.test.ts' } } });
     await step(900);
     w.add(sid, { kind: 'tool_result', callId: r1.callId, text: "it('retries 3 times', async () => {\n  const start = Date.now();\n  await client.get('/flaky');\n  expect(Date.now() - start).toBeLessThan(300);\n});" });
@@ -265,6 +312,9 @@ async function playClaude() {
         '```',
       ].join('\n'),
     });
+    w.add(subs.ag1, { kind: 'tool_result', callId: g1.callId, text: 'src/client.ts:22\nsrc/demo/queue.ts:9' });
+    w.add(subs.ag2, { kind: 'tool_result', callId: g2.callId, isError: true, text: 'error: not authorized (synthetic)' });
+    w.add(subs.ag2, { kind: 'assistant', text: 'I could not read the CI runs: the token has no access.' });
     await step(1500);
     w.endTask(sid, 'ag2', 'failed');
     w.add(sid, { kind: 'notice', text: 'Agent "Check the CI logs for the same failure" failed: no CI access (synthetic)' });
@@ -274,6 +324,7 @@ async function playClaude() {
     const r4 = w.add(sid, { kind: 'tool_call', callId: 't4', tool: { name: 'Edit', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts', old_string: 'await sleep(', new_string: 'await wait(' } } });
     await step(700);
     w.add(sid, { kind: 'tool_result', callId: r4.callId, text: 'The file src/retry.ts has been updated.' });
+    w.add(subs.ag1, { kind: 'assistant', text: 'Two other callers:\n\n- `src/client.ts:22` (`retry(() => fetch(url))`)\n- `src/demo/queue.ts:9`\n\nNeither depends on the timing.' });
     w.endTask(sid, 'ag1', 'done');
     w.add(sid, { kind: 'notice', text: 'Agent "Find other callers of retry" finished' });
     const r5 = w.add(sid, { kind: 'tool_call', callId: 't5', tool: { name: 'Bash', summary: 'npm test', input: { command: 'npm test' } } });

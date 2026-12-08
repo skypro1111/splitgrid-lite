@@ -8,9 +8,10 @@
 //! dropped. A relay that refuses the token is not a sign-out (only WorkOS can say that): it is retried.
 //! Commands from the relay go to the window ([`super::Event::Cmd`]), whose answer comes back as a `cmdResult`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::net::{TcpStream, ToSocketAddrs as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use tungstenite::{Message, WebSocket};
 
 use super::auth::{self, TokenError};
 use super::messages;
-use super::tail::Tail;
+use super::tail::{self, Tail};
+use super::tasks::Kind;
 use super::{ConnStatus, Event};
 use crate::secrets::SecretBox;
 
@@ -67,8 +69,57 @@ pub struct Producer {
     events: UnboundedSender<Event>,
     hello: Option<Value>,
     tree: Option<Value>,
+    /// Parents' and their subagents' (`<parent>/<agentId>`, with `parentId`) sessions, as last sent.
     sessions: BTreeMap<String, Value>,
     tails: HashMap<String, Tail>,
+    /// Per Claude session: its subagents streamed as sessions of their own.
+    subagents: HashMap<String, Subagents>,
+    /// Transcripts are read only under this folder's agent homes (the user's home; a temp dir in tests).
+    home: PathBuf,
+}
+
+/// A Claude session's subagents (remote/PROTOCOL.md, "Subagent sessions"). Each `subagent` task in the
+/// session's list whose transcript is found gets a tail and a session of its own; one whose task left the
+/// list (pruned, or the transcript started over) is dropped.
+#[derive(Default)]
+struct Subagents {
+    /// From the meta files read so far: the launching tool call's id → the agent's id.
+    agents: HashMap<String, String>,
+    /// Meta files already read (each is parsed once).
+    metas: HashSet<OsString>,
+    /// Task id → child session id, for the tasks whose transcript was found.
+    linked: BTreeMap<String, String>,
+    /// Child id → when Lite first saw it (its `startedAt` when the task has none).
+    first_seen: HashMap<String, u64>,
+}
+
+/// A meta file bigger than this is not a subagent's meta.
+const META_MAX: u64 = 64 * 1024;
+
+/// Read the meta files of `dir` not read before: `agent-<agentId>.meta.json` with the launching `toolUseId`.
+fn scan_metas(dir: &Path, subs: &mut Subagents) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        if subs.metas.contains(&name) {
+            continue;
+        }
+        let Some(agent) = name.to_str().and_then(|n| n.strip_prefix("agent-")).and_then(|n| n.strip_suffix(".meta.json")).filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let agent = agent.to_owned();
+        if e.metadata().is_ok_and(|m| !m.is_file() || m.len() > META_MAX) {
+            subs.metas.insert(name);
+            continue;
+        }
+        // Unreadable or half written: tried again on the next read.
+        let Ok(meta) = std::fs::read(e.path()).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
+        subs.metas.insert(name);
+        if let Some(tool) = meta.get("toolUseId").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            subs.agents.insert(tool.to_owned(), agent);
+        }
+    }
 }
 
 enum Exit {
@@ -99,7 +150,8 @@ pub fn producer_url(relay: &str) -> Option<String> {
 
 impl Producer {
     pub fn new(id: u64, env: String, url: String, dir: PathBuf, keys: Arc<SecretBox>, rx: Receiver<ToProducer>, events: UnboundedSender<Event>) -> Self {
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions: BTreeMap::new(), tails: HashMap::new() }
+        let home = std::env::home_dir().unwrap_or_default();
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions: BTreeMap::new(), tails: HashMap::new(), subagents: HashMap::new(), home }
     }
 
     fn status(&self, s: ConnStatus) {
@@ -205,12 +257,17 @@ impl Producer {
                 if new && let Some(tail) = self.tails.get(&id) {
                     out.extend(messages::items_frames(&id, true, tail.backlog()));
                 }
+                // Its subagents after it (their copies of the pane, cwd, … may have changed).
+                out.extend(self.refresh_children(&id));
                 out
             }
             ToProducer::Gone(id) => {
+                // Its subagents go first.
+                let mut out = self.drop_children(&id);
                 self.sessions.remove(&id);
                 self.tails.remove(&id);
-                vec![messages::gone(&id)]
+                out.push(messages::gone(&id));
+                out
             }
             ToProducer::Control(on) => {
                 if let Some(h) = &mut self.hello {
@@ -231,19 +288,122 @@ impl Producer {
         }
     }
 
-    /// The session's tasks (the window's session object never has them).
+    /// The session's tasks (the window's session object never has them); a subagent streamed as a session of
+    /// its own carries its id as `sessionId`.
     fn with_tasks(&self, id: &str, s: &mut Value) {
         let Some(o) = s.as_object_mut() else { return };
         match self.tails.get(id).and_then(|t| t.tasks().json()) {
-            Some(tasks) => o.insert("tasks".into(), tasks),
+            Some(mut tasks) => {
+                if let (Some(subs), Some(list)) = (self.subagents.get(id), tasks.as_array_mut()) {
+                    for t in list {
+                        if let Some(child) = t.get("id").and_then(Value::as_str).and_then(|i| subs.linked.get(i)) {
+                            t["sessionId"] = child.clone().into();
+                        }
+                    }
+                }
+                o.insert("tasks".into(), tasks)
+            }
             None => o.remove("tasks"),
         };
     }
 
+    /// Forget a session's subagents (tails, sessions, what was read of their folder): `gone` for each announced.
+    fn drop_children(&mut self, id: &str) -> Vec<Value> {
+        let Some(subs) = self.subagents.remove(id) else { return Vec::new() };
+        subs.linked.values().filter_map(|child| self.forget_child(child)).collect()
+    }
+
+    fn forget_child(&mut self, child: &str) -> Option<Value> {
+        self.tails.remove(child);
+        self.sessions.remove(child).map(|_| messages::gone(child))
+    }
+
+    /// After a Claude session's transcript was read: drop the children whose task left its list, link its
+    /// subagent tasks to their transcripts (`<transcript minus .jsonl>/subagents/agent-<agentId>.jsonl`, through
+    /// the path gate) and read the children's. The `gone` frames, the new items of children already announced,
+    /// and whether the set of children changed.
+    fn read_children(&mut self, id: &str, parent_path: &Path) -> (Vec<Value>, Vec<Value>, bool) {
+        let Some(tail) = self.tails.get(id) else { return Default::default() };
+        let tasks: Vec<String> = tail.tasks().list().iter().filter(|t| t.kind == Kind::Subagent).map(|t| t.id.clone()).collect();
+        let mut subs = self.subagents.remove(id).unwrap_or_default();
+        let (mut gone, mut changed) = (Vec::new(), false);
+        let left: Vec<String> = subs.linked.keys().filter(|t| !tasks.contains(t)).cloned().collect();
+        for task in left {
+            if let Some(child) = subs.linked.remove(&task) {
+                subs.first_seen.remove(&child);
+                gone.extend(self.forget_child(&child));
+                changed = true;
+            }
+        }
+        let dir = parent_path.with_extension("").join("subagents");
+        if tasks.iter().any(|t| !subs.linked.contains_key(t) && !subs.agents.contains_key(t)) {
+            scan_metas(&dir, &mut subs);
+        }
+        for task in &tasks {
+            if subs.linked.contains_key(task) {
+                continue;
+            }
+            let Some(agent) = subs.agents.get(task) else { continue };
+            // Not written yet: tried again on the next read.
+            let Some(path) = tail::allowed_transcript(&dir.join(format!("agent-{agent}.jsonl")), &self.home) else { continue };
+            let child = format!("{id}/{agent}");
+            subs.first_seen.entry(child.clone()).or_insert_with(now_ms);
+            self.tails.insert(child.clone(), Tail::new(&child, "claude", path));
+            subs.linked.insert(task.clone(), child);
+            changed = true;
+        }
+        let mut items = Vec::new();
+        for child in subs.linked.values() {
+            let announced = self.sessions.contains_key(child);
+            let Some(tail) = self.tails.get_mut(child) else { continue };
+            match tail.read() {
+                // Like the parent's: items only after the session; until then they wait in the backlog.
+                Ok(Some((reset, new))) if announced => items.extend(messages::items_frames(child, reset, new)),
+                Ok(_) => {}
+                Err(e) => log::debug!("[remote] reading a subagent's transcript: {e}"),
+            }
+        }
+        self.subagents.insert(id.to_owned(), subs);
+        (gone, items, changed)
+    }
+
+    /// Each linked subagent's session, built from its parent's as last sent (nothing before the parent is
+    /// announced): sent when new or changed, a new one with its backlog.
+    fn refresh_children(&mut self, id: &str) -> Vec<Value> {
+        let (Some(parent), Some(subs)) = (self.sessions.get(id), self.subagents.get(id)) else { return Vec::new() };
+        let tasks = parent.get("tasks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut changed = Vec::new();
+        for (task_id, child) in &subs.linked {
+            let Some(task) = tasks.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(task_id)) else { continue };
+            let first_seen = subs.first_seen.get(child).copied().unwrap_or_else(now_ms);
+            let s = messages::child_session(parent, id, child, task, first_seen);
+            let old = self.sessions.get(child);
+            let same = old.is_some_and(|o| {
+                let mut o = o.clone();
+                if let Some(m) = o.as_object_mut() {
+                    m.remove("updatedAt");
+                }
+                o == s
+            });
+            if !same {
+                changed.push((child.clone(), s, old.is_none()));
+            }
+        }
+        let mut out = Vec::new();
+        for (child, mut s, new) in changed {
+            s["updatedAt"] = now_ms().into();
+            self.sessions.insert(child.clone(), s.clone());
+            out.push(messages::session_frame(s));
+            if new && let Some(tail) = self.tails.get(&child) {
+                out.extend(messages::items_frames(&child, true, tail.backlog()));
+            }
+        }
+        out
+    }
+
     fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         // The path came from a hook (no token) and what is read leaves the machine.
-        let home = std::env::home_dir().unwrap_or_default();
-        let Some(path) = super::tail::allowed_transcript(&path, &home) else {
+        let Some(path) = tail::allowed_transcript(&path, &self.home) else {
             log::debug!("[remote] not reading a transcript outside the agents' folders");
             return Vec::new();
         };
@@ -252,10 +412,13 @@ impl Producer {
 
     /// [`Self::read_transcript`] past the path gate.
     fn read_allowed(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
-        let tail = match self.tails.get(&id) {
-            Some(t) if t.path() == path => self.tails.get_mut(&id).expect("present"),
-            _ => self.tails.entry(id.clone()).insert_entry(Tail::new(&id, &agent, path)).into_mut(),
-        };
+        let mut gone = Vec::new();
+        if self.tails.get(&id).is_none_or(|t| t.path() != path) {
+            // Another transcript: its subagents are in another folder.
+            gone = self.drop_children(&id);
+            self.tails.insert(id.clone(), Tail::new(&id, &agent, path.clone()));
+        }
+        let tail = self.tails.get_mut(&id).expect("present");
         let had_title = tail.title().is_some();
         let announced = self.sessions.contains_key(&id);
         let mut out = match tail.read() {
@@ -274,24 +437,32 @@ impl Producer {
             tail.tasks_mut().settle(now_ms());
         }
         let tasks_changed = tail.tasks_mut().take_changed();
-        // A title just learnt, or the tasks changed: the session again, with them.
         let has_title = tail.title().is_some();
+        // Subagents are read whenever their parent is (their hooks carry its session id).
+        let (more_gone, child_items, children_changed) = if agent == "claude" { self.read_children(&id, &path) } else { Default::default() };
+        gone.extend(more_gone);
+        // A title just learnt, or the tasks or the subagents streamed changed: the session again, with them.
         if let Some(mut s) = self.sessions.get(&id).cloned() {
             let new_title = !had_title && has_title && s.get("title").is_none();
-            if new_title || tasks_changed {
+            if new_title || tasks_changed || children_changed {
                 self.with_title(&id, &mut s);
                 self.with_tasks(&id, &mut s);
                 self.sessions.insert(id.clone(), s.clone());
                 out.insert(0, messages::session_frame(s));
             }
         }
+        out.extend(gone);
+        out.extend(self.refresh_children(&id));
+        out.extend(child_items);
         out
     }
 
-    /// Everything, after a (re)connect: hello, tree, sessions, then each session's backlog.
+    /// Everything, after a (re)connect: hello, tree, sessions (subagents after the parents), then each session's
+    /// backlog.
     fn snapshot(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
-        out.extend(self.sessions.values().cloned().map(messages::session_frame));
+        let (children, parents): (Vec<&Value>, Vec<&Value>) = self.sessions.values().partition(|s| s.get("parentId").is_some());
+        out.extend(parents.into_iter().chain(children).cloned().map(messages::session_frame));
         for (id, tail) in &self.tails {
             if self.sessions.contains_key(id) {
                 out.extend(messages::items_frames(id, true, tail.backlog()));
@@ -531,6 +702,155 @@ mod tests {
         p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
         let frames = p.read_allowed("s1".into(), "claude".into(), path, true);
         assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
+    }
+
+    /// A producer whose home is `dir` (transcripts are read through the real path gate under `dir/.claude`), and
+    /// a Claude session `s1` at `dir/.claude/projects/p/s1.jsonl` with its `subagents/` folder.
+    fn subagent_home(dir: &Path) -> (Producer, PathBuf, PathBuf) {
+        let keys = Arc::new(SecretBox::open(dir).unwrap());
+        // The producer is driven directly; its window channel is never read.
+        let (_, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.into(), keys, rx, etx);
+        p.home = dir.into();
+        let project = dir.join(".claude/projects/p");
+        let subs = project.join("s1/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        (p, project.join("s1.jsonl"), subs)
+    }
+
+    fn write_lines(path: &Path, lines: &[Value]) {
+        std::fs::write(path, lines.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+    }
+
+    fn append(path: &Path, v: Value) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(f, "{v}").unwrap();
+    }
+
+    fn agent_call(id: &str, desc: &str) -> Value {
+        json!({ "type": "assistant", "uuid": format!("a-{id}"), "message": { "model": "m", "content": [{ "type": "tool_use", "id": id, "name": "Agent",
+                "input": { "description": desc, "subagent_type": "general-purpose", "prompt": "…" } }] } })
+    }
+
+    fn agent_result(id: &str) -> Value {
+        json!({ "type": "user", "uuid": format!("r-{id}"), "toolUseResult": { "status": "completed" },
+                "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "found it" }] } })
+    }
+
+    fn sidechain(uuid: &str, kind: &str, text: &str) -> Value {
+        json!({ "type": kind, "uuid": uuid, "isSidechain": true, "agentId": "a1", "message": { "model": "m", "content": text } })
+    }
+
+    fn kinds(frames: &[Value]) -> Vec<String> {
+        frames.iter().map(|f| format!("{}:{}", f["t"].as_str().unwrap(), f["session"]["id"].as_str().or(f["sessionId"].as_str()).unwrap_or(""))).collect()
+    }
+
+    /// A subagent with a transcript is a session of its own, after its parent: its items, its state from its task,
+    /// the parent's pane and cwd; the parent's task names it. Parent and children go in that order.
+    #[test]
+    fn subagents_are_sessions_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } }), agent_call("t1", "Find the bug")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "agentType": "general-purpose", "description": "Find the bug", "toolUseId": "t1" }).to_string()).unwrap();
+        let child_path = subs.join("agent-a1.jsonl");
+        write_lines(&child_path, &[sidechain("c1", "user", "Find the bug in the parser"), sidechain("c2", "assistant", "Looking at it")]);
+
+        let parent = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "cwd": "/w", "state": "working", "pending": null });
+        p.apply(ToProducer::Session("s1".into(), parent.clone()));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1", "items:s1/a1"]);
+        assert_eq!(frames[0]["session"]["tasks"][0]["sessionId"], "s1/a1", "the parent's task names its session");
+        let child = &frames[2]["session"];
+        assert_eq!((child["parentId"].as_str(), child["taskId"].as_str()), (Some("s1"), Some("t1")));
+        assert_eq!((child["paneId"].as_str(), child["workspaceId"].as_str(), child["cwd"].as_str()), (Some("pane-1"), Some("w1"), Some("/w")));
+        assert_eq!((child["state"].as_str(), child["title"].as_str()), (Some("working"), Some("Find the bug (general-purpose)")));
+        assert!(child["pending"].is_null() && child.get("tasks").is_none() && child["startedAt"].as_u64().is_some() && child["updatedAt"].as_u64().is_some());
+        assert_eq!((frames[3]["reset"].as_bool(), frames[3]["items"].as_array().unwrap().len()), (Some(true), 2), "sidechain lines are items");
+
+        // A hook from the subagent: only its new items.
+        append(&child_path, sidechain("c3", "assistant", "Found it"));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["items:s1/a1"]);
+        assert_eq!((frames[0]["reset"].as_bool(), frames[0]["items"][0]["id"].as_str()), (None, Some("c3")));
+        assert!(p.read_transcript("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing new, nothing sent");
+
+        // Its task ends: the child's state follows.
+        append(&path, agent_result("t1"));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1"]);
+        assert_eq!((frames[0]["session"]["tasks"][0]["state"].as_str(), frames[2]["session"]["state"].as_str()), (Some("done"), Some("done")));
+
+        // The window moves the parent to another pane: the child's copy follows; an unchanged upsert leaves it.
+        let mut moved = parent.clone();
+        moved["paneId"] = "pane-2".into();
+        let frames = p.apply(ToProducer::Session("s1".into(), moved.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "session:s1/a1"]);
+        assert_eq!(frames[1]["session"]["paneId"], "pane-2");
+        moved["state"] = "done".into();
+        assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), moved))), ["session:s1"]);
+
+        // A reconnect: the parent, then its child, then the backlogs.
+        let snapshot = p.snapshot();
+        let order = kinds(&snapshot);
+        assert_eq!(&order[..2], ["session:s1", "session:s1/a1"]);
+        let mut items: Vec<&str> = order[2..].iter().map(String::as_str).collect();
+        items.sort_unstable();
+        assert_eq!(items, ["items:s1", "items:s1/a1"]);
+        assert_eq!(snapshot.iter().find(|f| f["sessionId"] == "s1/a1").unwrap()["items"].as_array().unwrap().len(), 3);
+
+        // The parent goes: its child first.
+        assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1/a1", "gone:s1"]);
+        assert!(p.sessions.is_empty() && p.tails.is_empty() && p.subagents.is_empty());
+    }
+
+    /// A transcript read before its session is announced (Lite's startup): the session then brings its subagents.
+    #[test]
+    fn subagents_wait_for_their_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } }), agent_call("t1", "Find the bug")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "toolUseId": "t1" }).to_string()).unwrap();
+        write_lines(&subs.join("agent-a1.jsonl"), &[sidechain("c1", "user", "Find the bug")]);
+        assert!(p.read_transcript("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing before the session");
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "paneId": "pane-1", "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1", "items:s1/a1"]);
+        assert_eq!(frames[0]["session"]["tasks"][0]["sessionId"], "s1/a1");
+
+        // A meta file that names no task of the list, and a task without a transcript: no session.
+        append(&path, agent_call("t2", "Write the docs"));
+        std::fs::write(subs.join("agent-a2.meta.json"), json!({ "toolUseId": "t2" }).to_string()).unwrap();
+        std::fs::write(subs.join("agent-zz.meta.json"), json!({ "toolUseId": "nope" }).to_string()).unwrap();
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1"]);
+        assert!(frames[0]["session"]["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "t2" && t.get("sessionId").is_none()));
+        // Its transcript shows up later: linked then.
+        write_lines(&subs.join("agent-a2.jsonl"), &[json!({ "type": "user", "uuid": "d1", "isSidechain": true, "message": { "content": "Write the docs" } })]);
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "session:s1/a2", "items:s1/a2"]);
+    }
+
+    /// A subagent whose task leaves the parent's list (only the last 20 finished are kept) is gone.
+    #[test]
+    fn subagents_go_with_their_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[agent_call("t1", "First"), agent_result("t1")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "toolUseId": "t1" }).to_string()).unwrap();
+        write_lines(&subs.join("agent-a1.jsonl"), &[sidechain("c1", "user", "First")]);
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "paneId": "pane-1", "state": "working" })));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(frames.iter().find(|f| f["session"]["id"] == "s1/a1").unwrap()["session"]["state"], "done");
+
+        for i in 0..crate::remote::tasks::FINISHED_KEPT {
+            append(&path, agent_call(&format!("n{i}"), "Later"));
+            append(&path, agent_result(&format!("n{i}")));
+        }
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "gone:s1/a1"]);
+        assert!(!p.sessions.contains_key("s1/a1") && !p.tails.contains_key("s1/a1"));
+        assert!(frames[0]["session"]["tasks"].as_array().unwrap().iter().all(|t| t["id"] != "t1"));
     }
 
     /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.

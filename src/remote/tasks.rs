@@ -115,7 +115,6 @@ fn unquote(v: Option<&Value>) -> Option<String> {
 }
 
 impl Tasks {
-    #[cfg(test)]
     pub fn list(&self) -> &[Task] {
         &self.list
     }

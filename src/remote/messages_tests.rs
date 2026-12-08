@@ -210,3 +210,24 @@ fn only_a_main_stop_with_an_empty_background_list_settles_tasks() {
     assert!(!stop(json!({ "background_tasks": [], "agent_id": "a1" })), "a subagent's stop");
     assert!(!stop_without_background(&json!({ "hook_event_name": "PostToolUse", "background_tasks": [] })));
 }
+
+#[test]
+fn transcripts_are_found_from_a_saved_session() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let claude = h.join(".claude/projects/-work-demo/abc-123.jsonl");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(&claude, "").unwrap();
+    std::fs::create_dir_all(h.join(".claude/projects/-other")).unwrap();
+    assert_eq!(find_transcript("claude", "abc-123", h), Some(claude));
+    assert_eq!(find_transcript("claude", "missing", h), None);
+    assert_eq!(find_transcript("claude", "../abc-123", h), None, "not a path");
+
+    let logs = h.join(".gemini/antigravity-cli/brain/c1/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("transcript.jsonl"), "").unwrap();
+    assert_eq!(find_transcript("antigravity", "c1", h), Some(logs.join("transcript.jsonl")));
+    std::fs::write(logs.join("transcript_full.jsonl"), "").unwrap();
+    assert_eq!(find_transcript("antigravity", "c1", h), Some(logs.join("transcript_full.jsonl")));
+    assert_eq!(find_transcript("codex", "c1", h), None);
+}

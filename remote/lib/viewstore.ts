@@ -98,9 +98,12 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
     case 'session':
       return withProducer(s, pid, (p) => ({ ...p, sessions: upsertSession(p.sessions, msg.session) }));
     case 'gone': {
-      const k = itemKey(pid, msg.sessionId);
-      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => x.id !== msg.sessionId) }));
-      return { ...next, items: dropKeys(next.items, (x) => x === k), loaded: dropKeys(next.loaded, (x) => x === k) };
+      // The relay also sends a `gone` for each of a parent's subagent sessions; drop them here too, just in case.
+      const ids = new Set([msg.sessionId]);
+      for (const x of s.producers[pid]?.sessions ?? []) if (x.parentId === msg.sessionId) ids.add(x.id);
+      const keys = new Set([...ids].map((id) => itemKey(pid, id)));
+      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => !ids.has(x.id)) }));
+      return { ...next, items: dropKeys(next.items, (x) => keys.has(x)), loaded: dropKeys(next.loaded, (x) => keys.has(x)) };
     }
     case 'items': {
       const k = itemKey(pid, msg.sessionId);
@@ -126,7 +129,9 @@ function upsertSession(list: Session[], sess: Session): Session[] {
 export interface PaneNode {
   id: string;
   title: string;
-  sessions: Session[]; // newest first
+  sessions: Session[]; // newest first; subagent sessions are not here but in `subs`
+  /** Subagent sessions by their parent's id: running ones first, then newest first. */
+  subs: Record<string, Session[]>;
   waiting: number;
 }
 export interface WorkspaceNode {
@@ -139,6 +144,7 @@ export interface EnvNode {
   producer: ProducerState;
   workspaces: WorkspaceNode[];
   waiting: number;
+  /** Sessions shown as rows of their own (subagent sessions not counted). */
   sessionCount: number;
 }
 export interface DeviceNode {
@@ -151,12 +157,40 @@ export interface DeviceNode {
 
 const newestFirst = (a: Session, b: Session) => b.startedAt - a.startedAt || b.updatedAt - a.updatedAt;
 const isWaiting = (x: Session) => x.state === 'waiting';
+const runningFirst = (a: Session, b: Session) => Number(b.state === 'working') - Number(a.state === 'working') || newestFirst(a, b);
+
+/** Splits a parent's subagent sessions into the running ones (always shown) and the finished ones (folded). An
+ *  ended parent's transcript is no longer read, so none of its subagents counts as running. */
+export function splitSubs(subs: Session[], parent?: Session): { running: Session[]; finished: Session[] } {
+  if (parent?.state === 'ended') return { running: [], finished: subs };
+  return { running: subs.filter((x) => x.state === 'working'), finished: subs.filter((x) => x.state !== 'working') };
+}
 
 export function buildTree(producers: Record<string, ProducerState>): DeviceNode[] {
   const devices = new Map<string, DeviceNode>();
   const prods = Object.values(producers).sort((a, b) => a.deviceName.localeCompare(b.deviceName) || a.envName.localeCompare(b.envName));
   for (const p of prods) {
     const byId = new Map(p.sessions.map((x) => [x.id, x]));
+    // A subagent session hangs under its parent's row; one whose parent is not (or no longer) known is shown as a
+    // row of its own, so it stays reachable.
+    const isSub = (x: Session) => x.parentId !== undefined && x.parentId !== x.id && byId.has(x.parentId);
+    const subsOf = new Map<string, Session[]>();
+    for (const x of p.sessions) {
+      if (!isSub(x)) continue;
+      const list = subsOf.get(x.parentId!);
+      if (list) list.push(x);
+      else subsOf.set(x.parentId!, [x]);
+    }
+    for (const list of subsOf.values()) list.sort(runningFirst);
+    const subsFor = (list: Session[]) => {
+      const out: Record<string, Session[]> = {};
+      for (const x of list) {
+        const subs = subsOf.get(x.id);
+        if (subs) out[x.id] = subs;
+      }
+      return out;
+    };
+    const top = p.sessions.filter((x) => !isSub(x));
     const placed = new Set<string>();
     const workspaces: WorkspaceNode[] = [];
     for (const w of p.workspaces) {
@@ -165,12 +199,12 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
         const sessions: Session[] = [];
         for (const sid of pane.sessionIds) {
           const sess = byId.get(sid);
-          if (sess && !placed.has(sid)) {
+          if (sess && !isSub(sess) && !placed.has(sid)) {
             sessions.push(sess);
             placed.add(sid);
           }
         }
-        for (const sess of p.sessions) {
+        for (const sess of top) {
           if (sess.paneId === pane.id && !placed.has(sess.id)) {
             sessions.push(sess);
             placed.add(sess.id);
@@ -178,18 +212,20 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
         }
         if (!sessions.length) continue;
         sessions.sort(newestFirst);
-        panes.push({ id: pane.id, title: pane.title, sessions, waiting: sessions.filter(isWaiting).length });
+        panes.push({ id: pane.id, title: pane.title, sessions, subs: subsFor(sessions), waiting: sessions.filter(isWaiting).length });
       }
       if (panes.length) workspaces.push({ id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0) });
     }
     // Sessions whose pane is not (yet) in the tree.
-    const rest = p.sessions.filter((x) => !placed.has(x.id)).sort(newestFirst);
+    const rest = top.filter((x) => !placed.has(x.id)).sort(newestFirst);
     if (rest.length) {
       const panes = new Map<string, PaneNode>();
       for (const sess of rest) {
         let pn = panes.get(sess.paneId);
-        if (!pn) panes.set(sess.paneId, (pn = { id: sess.paneId, title: 'Pane', sessions: [], waiting: 0 }));
+        if (!pn) panes.set(sess.paneId, (pn = { id: sess.paneId, title: 'Pane', sessions: [], subs: {}, waiting: 0 }));
         pn.sessions.push(sess);
+        const subs = subsOf.get(sess.id);
+        if (subs) pn.subs[sess.id] = subs;
         if (isWaiting(sess)) pn.waiting++;
       }
       const list = [...panes.values()];
@@ -199,7 +235,7 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
       producer: p,
       workspaces,
       waiting: workspaces.reduce((n, x) => n + x.waiting, 0),
-      sessionCount: p.sessions.length,
+      sessionCount: top.length,
     };
     let d = devices.get(p.deviceId);
     if (!d) devices.set(p.deviceId, (d = { deviceId: p.deviceId, deviceName: p.deviceName, envs: [], waiting: 0, online: false }));

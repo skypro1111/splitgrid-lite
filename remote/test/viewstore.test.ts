@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item, ProducerState, Session, ToViewer } from '../lib/protocol';
-import { buildTree, initialView, itemKey, viewReducer, type ViewState } from '../lib/viewstore';
+import { buildTree, initialView, itemKey, splitSubs, viewReducer, type ViewState } from '../lib/viewstore';
 
 const sess = (id: string, over: Partial<Session> = {}): Session => ({
   id,
@@ -68,6 +68,15 @@ describe('view reducer', () => {
     expect(s.producers['d:e'].sessions.find((x) => x.id === 's1')?.tasks?.[0].state).toBe('done');
   });
 
+  it("a parent's gone also drops its subagent sessions and their items", () => {
+    const sessions = [sess('s1'), sess('s1/a', { parentId: 's1', taskId: 't1' }), sess('s2')];
+    let s = run([{ t: 'snapshot', producers: [producer({ sessions })] }, { t: 'backlog', producerId: 'd:e', sessionId: 's1/a', items: [item(1)] }]);
+    s = run([{ t: 'fwd', producerId: 'd:e', msg: { t: 'gone', sessionId: 's1' } }], s);
+    expect(s.producers['d:e'].sessions.map((x) => x.id)).toEqual(['s2']);
+    expect(s.items[itemKey('d:e', 's1/a')]).toBeUndefined();
+    expect(s.loaded[itemKey('d:e', 's1/a')]).toBeUndefined();
+  });
+
   it('matches command results to sent commands', () => {
     let s = viewReducer(initialView, { type: 'cmdSent', id: 'c1', action: 'prompt', at: 0 });
     s = run([{ t: 'cmdResult', id: 'c1', ok: false, error: 'control is off' }, { t: 'cmdResult', id: 'zz', ok: true }], s);
@@ -92,5 +101,41 @@ describe('tree grouping', () => {
     expect(pane.sessions.map((s) => s.id)).toEqual(['s2', 's1']);
     expect(pane.waiting).toBe(1);
     expect(dev.envs[1].workspaces[0].name).toBe('Other');
+  });
+
+  it('nests subagent sessions under their parent, never as rows of their own', () => {
+    const sessions = [
+      // A snapshot is sorted by updatedAt, so children can come before their parent.
+      sess('s1/b', { parentId: 's1', taskId: 'tb', startedAt: 9, state: 'done' }),
+      sess('s1/a', { parentId: 's1', taskId: 'ta', startedAt: 5, state: 'working' }),
+      sess('s1/c', { parentId: 's1', taskId: 'tc', startedAt: 7, state: 'working' }),
+      sess('s1', { startedAt: 1 }),
+      sess('s2', { startedAt: 2, state: 'waiting' }),
+      sess('x/a', { parentId: 'x', taskId: 'tx', startedAt: 3, paneId: 'p1' }),
+    ];
+    const [dev] = buildTree({ 'd:e': producer({ sessions }) });
+    const env = dev.envs[0];
+    const pane = env.workspaces[0].panes[0];
+    // The orphan (parent unknown) stays reachable as a row; the children of s1 do not become rows.
+    expect(pane.sessions.map((s) => s.id)).toEqual(['x/a', 's2', 's1']);
+    expect(pane.subs.s1.map((s) => s.id)).toEqual(['s1/c', 's1/a', 's1/b']);
+    expect(pane.subs.s2).toBeUndefined();
+    expect(env.workspaces).toHaveLength(1);
+    expect(env.sessionCount).toBe(3);
+    expect(pane.waiting).toBe(1);
+    const { running, finished } = splitSubs(pane.subs.s1);
+    expect(running.map((s) => s.id)).toEqual(['s1/c', 's1/a']);
+    expect(finished.map((s) => s.id)).toEqual(['s1/b']);
+    // An ended parent's subagents are no longer read: all of them fold, whatever their last state.
+    expect(splitSubs(pane.subs.s1, sess('s1', { state: 'ended' })).running).toEqual([]);
+  });
+
+  it('nests subagent sessions of a parent whose pane is not in the tree', () => {
+    const sessions = [sess('s1', { paneId: 'gone' }), sess('s1/a', { parentId: 's1', taskId: 'ta', paneId: 'gone', startedAt: 4 })];
+    const [dev] = buildTree({ 'd:e': producer({ workspaces: [], sessions }) });
+    const ws = dev.envs[0].workspaces;
+    expect(ws.map((w) => w.name)).toEqual(['Other']);
+    expect(ws[0].panes[0].sessions.map((s) => s.id)).toEqual(['s1']);
+    expect(ws[0].panes[0].subs.s1.map((s) => s.id)).toEqual(['s1/a']);
   });
 });

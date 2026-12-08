@@ -176,6 +176,32 @@ pub fn session(s: &SessionInfo) -> Value {
     Value::Object(o)
 }
 
+/// A subagent's own session (without `updatedAt`): the parent's pane, workspace, agent and cwd, the rest from
+/// its task (`task` as in the parent's `tasks`). `first_seen`: its `startedAt` when the task has none.
+pub fn child_session(parent: &Value, parent_id: &str, child_id: &str, task: &Value, first_seen: u64) -> Value {
+    let mut o = Map::new();
+    o.insert("id".into(), child_id.into());
+    for k in ["paneId", "workspaceId", "agent", "cwd"] {
+        if let Some(v) = parent.get(k) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(t) = task.get("title") {
+        o.insert("title".into(), t.clone());
+    }
+    let state = match task.get("state").and_then(Value::as_str) {
+        Some("running") => "working",
+        Some("done") => "done",
+        _ => "ended",
+    };
+    o.insert("state".into(), state.into());
+    o.insert("startedAt".into(), task.get("startedAt").and_then(Value::as_u64).unwrap_or(first_seen).into());
+    o.insert("pending".into(), Value::Null);
+    o.insert("parentId".into(), parent_id.into());
+    o.insert("taskId".into(), task.get("id").cloned().unwrap_or_default());
+    Value::Object(o)
+}
+
 /// A main-thread Stop hook that lists its background work and has none (`background_tasks: []`): nothing the
 /// session started still runs. Absent (older Claude Code) or from a subagent (`agent_id`): unknown.
 pub fn stop_without_background(payload: &Value) -> bool {
@@ -354,6 +380,29 @@ pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
     match action {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
+    }
+}
+
+/// Where a session's transcript is, from its agent and id alone (a pane's saved session, before any hook named
+/// it): Claude Code's `~/.claude/projects/<slug>/<id>.jsonl`, Antigravity's
+/// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`).
+/// Codex sends no items, so none. The producer still checks the path before reading it.
+pub fn find_transcript(agent: &str, session_id: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    // The id becomes a path component: nothing but an id's characters.
+    if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    match agent {
+        "claude" => std::fs::read_dir(home.join(".claude/projects"))
+            .ok()?
+            .flatten()
+            .map(|d| d.path().join(format!("{session_id}.jsonl")))
+            .find(|p| p.is_file()),
+        "antigravity" => {
+            let logs = home.join(".gemini/antigravity-cli/brain").join(session_id).join(".system_generated/logs");
+            ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
+        }
+        _ => None,
     }
 }
 
