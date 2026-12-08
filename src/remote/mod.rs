@@ -287,6 +287,20 @@ impl AppView {
 
     /// Bring the producer and what it was told in line with the window (after hooks, on the poll, on events).
     pub(crate) fn remote_sync(&mut self, cx: &mut Context<Self>) {
+        // A session the pane left without a word (an agent started, then `/resume`d or `/clear`ed) has no
+        // transcript: nothing to show, so it leaves the list.
+        let empty: Vec<(String, String)> = self
+            .remote
+            .pane_sessions
+            .iter()
+            .flat_map(|(pane, list)| list.iter().map(move |id| (pane.clone(), id.clone())))
+            .filter(|(pane, id)| !self.remote_is_current(pane, id) && self.remote.transcripts.get(id).is_none_or(|t| !t.exists()))
+            .collect();
+        for (pane, id) in empty {
+            if let Some(list) = self.remote.pane_sessions.get_mut(&pane) {
+                list.retain(|s| *s != id);
+            }
+        }
         // Closed panes take their sessions with them.
         let r = &mut self.remote;
         r.pane_sessions.retain(|pane, list| !list.is_empty() && self.state.workspaces.iter().any(|w| w.container(pane).is_some()));
