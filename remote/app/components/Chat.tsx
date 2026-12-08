@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Item, Pending, ProducerState, Session } from '@/lib/protocol';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { answerable, buildAnswers, canTypeOther, chooseOther, cmdErrorText, emptyForm, isAnswered, toggle, utf8Bytes, type QuestionForm as QForm } from '@/lib/answer';
+import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Session } from '@/lib/protocol';
 import { elapsed, taskCounts, taskStateLabel, taskSummary } from '@/lib/tasks';
-import type { CmdState } from '@/lib/viewstore';
+import type { CmdAction, CmdState } from '@/lib/viewstore';
 import { agentLabel, clock, StateBadge, TaskIcon } from './bits';
 import { Markdown } from './Markdown';
 
@@ -89,14 +90,14 @@ function Message({ item }: { item: Item }) {
   );
 }
 
-function PendingPanel({ pending }: { pending: Pending }) {
+function PendingPanel({ pending, hint }: { pending: Pending; hint?: string | null }) {
   if (pending.kind === 'permission') {
     return (
       <div className="pending" role="status">
         <div className="pending-head">Waiting for permission</div>
         <div className="pending-tool">{pending.tool}</div>
         <pre className="pending-sum">{pending.summary}</pre>
-        <div className="pending-hint">Approve or deny it in SplitGrid Lite.</div>
+        <div className="pending-hint">{hint ?? 'Approve or deny it in SplitGrid Lite.'}</div>
       </div>
     );
   }
@@ -120,8 +121,173 @@ function PendingPanel({ pending }: { pending: Pending }) {
           {q.multi && <div className="pending-hint">Several choices allowed.</div>}
         </div>
       ))}
-      <div className="pending-hint">Pick an option in SplitGrid Lite, or type an answer below.</div>
+      <div className="pending-hint">{hint ?? 'Pick an option in SplitGrid Lite, or type an answer below.'}</div>
     </div>
+  );
+}
+
+/** What happened to the answer sent from the panel: sending, sent, or why it failed. */
+type SendStatus = { state: 'pending' | 'ok' | 'error' | 'offline'; error?: string } | null;
+
+function SendLine({ status, okText }: { status: SendStatus; okText: string }) {
+  if (!status) return null;
+  if (status.state === 'pending') return <div className="ans-status">Sending…</div>;
+  if (status.state === 'ok') return <div className="ans-status ans-ok">{okText}</div>;
+  const text = status.state === 'offline' ? 'Not connected to the relay. Try again once the page reconnects.' : cmdErrorText(status.error);
+  return (
+    <div className="ans-status ans-err" role="alert">
+      {text}
+    </div>
+  );
+}
+
+function PermissionForm({
+  pending,
+  status,
+  onOption,
+  onNo,
+}: {
+  pending: Extract<Pending, { kind: 'permission' }>;
+  status: SendStatus;
+  onOption: (n: number) => void;
+  onNo: () => void;
+}) {
+  // Which button was pressed last, to mark it while it is sent.
+  const [chosen, setChosen] = useState<number | 'no' | null>(null);
+  const busy = status?.state === 'pending' || status?.state === 'ok';
+  const options = pending.options?.length ? pending.options : [{ n: 1, label: 'Yes' }];
+  return (
+    <div className="pending pending-live" role="group" aria-label="Permission request">
+      <div className="pending-head">Permission needed</div>
+      <div className="pending-tool">{pending.tool}</div>
+      <pre className="pending-sum">{pending.summary}</pre>
+      <div className="ans-list">
+        {options.map((o) => (
+          <button
+            key={o.n}
+            type="button"
+            className="ans-btn"
+            data-chosen={chosen === o.n || undefined}
+            disabled={busy}
+            onClick={() => {
+              setChosen(o.n);
+              onOption(o.n);
+            }}
+          >
+            <span className="ans-n" aria-hidden="true">
+              {o.n}
+            </span>
+            <span className="ans-label">{o.label}</span>
+          </button>
+        ))}
+        <button
+          type="button"
+          className="ans-btn ans-no"
+          data-chosen={chosen === 'no' || undefined}
+          disabled={busy}
+          title="Sends Esc, which rejects the tool call"
+          onClick={() => {
+            setChosen('no');
+            onNo();
+          }}
+        >
+          <span className="ans-n" aria-hidden="true">
+            Esc
+          </span>
+          <span className="ans-label">No</span>
+        </button>
+      </div>
+      <SendLine status={status} okText={chosen === 'no' ? 'Rejected. Claude stops this tool call.' : 'Sent. Waiting for Claude to go on…'} />
+    </div>
+  );
+}
+
+function QuestionForm({ pending, status, onSubmit }: { pending: Extract<Pending, { kind: 'question' }>; status: SendStatus; onSubmit: (answers: Answer[]) => void }) {
+  const qs = pending.questions;
+  const uid = useId();
+  const [form, setForm] = useState(() => emptyForm(qs.length));
+  const busy = status?.state === 'pending' || status?.state === 'ok';
+  const answers = buildAnswers(qs, form);
+  const set = (i: number, f: QForm) => setForm((prev) => prev.map((x, j) => (j === i ? f : x)));
+  const left = qs.filter((q, i) => !isAnswered(q, form[i])).length;
+  const tooLong = form.some((f) => f.other && utf8Bytes(f.otherText) > MAX_OTHER_BYTES);
+  return (
+    <form
+      className="pending pending-live"
+      aria-label="Questions from Claude"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (answers && !busy) onSubmit(answers);
+      }}
+    >
+      <div className="pending-head">{qs.length > 1 ? `${qs.length} questions` : 'Question'}</div>
+      {qs.map((q, i) => {
+        const f = form[i];
+        const name = `q${i}`;
+        return (
+          <fieldset key={i} className="ans-q" disabled={busy} aria-labelledby={`${uid}-q${i}`}>
+            <div className="ans-legend" id={`${uid}-q${i}`}>
+              {q.header && <span className="ans-qh">{q.header}</span>}
+              <span className="pending-qt">{q.question}</span>
+              <span className="ans-kind">{q.multi ? 'Choose any' : 'Choose one'}</span>
+            </div>
+            <div className="ans-list" role={q.multi ? 'group' : 'radiogroup'} aria-label={q.question}>
+              {q.options.map((o, j) => {
+                const n = j + 1;
+                const on = !f.other && f.picks.includes(n);
+                return (
+                  <button
+                    key={j}
+                    type="button"
+                    role={q.multi ? 'checkbox' : 'radio'}
+                    aria-checked={on}
+                    className={`ans-btn ans-choice${q.multi ? ' ans-multi' : ''}`}
+                    data-on={on || undefined}
+                    onClick={() => set(i, toggle(q, f, n))}
+                  >
+                    <span className="ans-mark" aria-hidden="true" />
+                    <span className="ans-text">
+                      <span className="ans-label">{o.label}</span>
+                      {o.description && <span className="ans-desc">{o.description}</span>}
+                    </span>
+                  </button>
+                );
+              })}
+              {canTypeOther(q) && (
+                <div className="ans-btn ans-choice ans-other" data-on={f.other || undefined}>
+                  <button type="button" role="radio" aria-checked={f.other} className="ans-other-pick" onClick={() => set(i, chooseOther(f))} aria-label="Other">
+                    <span className="ans-mark" aria-hidden="true" />
+                  </button>
+                  <input
+                    name={name}
+                    type="text"
+                    className="ans-other-input"
+                    placeholder="Other…"
+                    aria-label={`Other answer: ${q.question}`}
+                    value={f.otherText}
+                    maxLength={MAX_OTHER_BYTES}
+                    onFocus={() => !f.other && set(i, chooseOther(f))}
+                    onChange={(e) => set(i, { ...chooseOther(f), otherText: e.target.value })}
+                    enterKeyHint="done"
+                  />
+                </div>
+              )}
+            </div>
+          </fieldset>
+        );
+      })}
+      <div className="ans-foot">
+        <button type="submit" className="btn btn-send ans-submit" disabled={!answers || busy}>
+          {status?.state === 'pending' ? 'Sending…' : 'Submit'}
+        </button>
+        {!answers && !busy && (
+          <span className="ans-left">
+            {tooLong ? 'The "Other" text is longer than 2 KiB' : left === 1 && qs.length === 1 ? 'Pick an answer' : `${left} of ${qs.length} unanswered`}
+          </span>
+        )}
+        <SendLine status={status} okText="Sent. Waiting for Claude to go on…" />
+      </div>
+    </form>
   );
 }
 
@@ -216,13 +382,20 @@ export interface ChatProps {
   items: Item[] | undefined;
   loaded: boolean;
   lastCmd: CmdState | undefined;
+  lastCmdId: string | undefined;
+  cmds: Record<string, CmdState>;
   onPrompt: (text: string) => boolean;
-  onInterrupt: () => void;
+  /** These return the command's id, or null when it could not be sent (socket closed). */
+  onInterrupt: () => string | null;
+  onPermission: (key: string, option: number) => string | null;
+  onAnswer: (key: string, answers: Answer[]) => string | null;
   /** Opens another session of the same window (a subagent's, or a subagent's parent). */
   onOpenSession: (sessionId: string) => void;
 }
 
-export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onInterrupt, onOpenSession }: ChatProps) {
+const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer' };
+
+export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmds, onPrompt, onInterrupt, onPermission, onAnswer, onOpenSession }: ChatProps) {
   const rows = useMemo(() => buildRows(items ?? []), [items]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -279,6 +452,20 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
   // An ended parent's transcript is no longer read, so its subagent's last "working" is not known to be true.
   const working = session.state === 'working' && parent?.state !== 'ended';
   const canOpen = (sid: string) => producer.sessions.some((x) => x.id === sid);
+
+  // The dialog's answer form: only for a waiting Claude Code session with a keyed pending, when control is allowed.
+  // A command sent from it belongs to the pending it answered; once that changes or clears, the form starts over.
+  const pending = isSub ? null : session.pending;
+  const pendingSig = pending ? JSON.stringify(pending) : '';
+  const [panelCmd, setPanelCmd] = useState<{ sig: string; id: string | null } | null>(null);
+  useEffect(() => setPanelCmd(null), [pendingSig]);
+  const live = !!pending && session.state === 'waiting' && canControl && answerable(pending);
+  const panelCmdId = panelCmd && panelCmd.sig === pendingSig ? panelCmd.id : undefined;
+  const panelStatus: SendStatus =
+    panelCmdId === undefined ? null : panelCmdId === null ? { state: 'offline' } : cmds[panelCmdId] ? { state: cmds[panelCmdId].state, error: cmds[panelCmdId].error } : null;
+  const track = (id: string | null) => setPanelCmd({ sig: pendingSig, id });
+  // Errors of commands sent from the form show there, not under the composer.
+  const composerErr = lastCmd?.state === 'error' && !(panelCmdId && lastCmdId === panelCmdId) ? lastCmd : undefined;
   return (
     <div className="chat">
       <header className="chat-head">
@@ -330,7 +517,22 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
         </button>
       )}
 
-      {!isSub && session.pending && <PendingPanel pending={session.pending} />}
+      {pending &&
+        (live && pending.key ? (
+          pending.kind === 'permission' ? (
+            <PermissionForm
+              key={pendingSig}
+              pending={pending}
+              status={panelStatus}
+              onOption={(n) => track(onPermission(pending.key!, n))}
+              onNo={() => track(onInterrupt())}
+            />
+          ) : (
+            <QuestionForm key={pendingSig} pending={pending} status={panelStatus} onSubmit={(answers) => track(onAnswer(pending.key!, answers))} />
+          )
+        ) : (
+          <PendingPanel pending={pending} hint={pending.key && session.state === 'waiting' && why ? `${why} Answer it in SplitGrid Lite.` : null} />
+        ))}
 
       {!isSub && (
         <form
@@ -341,7 +543,11 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
           }}
         >
           {why && <div className="composer-hint">{why}</div>}
-          {lastCmd?.state === 'error' && <div className="composer-err">{lastCmd.action === 'interrupt' ? 'Interrupt' : 'Prompt'} failed: {lastCmd.error ?? 'refused'}</div>}
+          {composerErr && (
+            <div className="composer-err">
+              {actionWord[composerErr.action]} failed: {composerErr.error ?? 'refused'}
+            </div>
+          )}
           <div className="composer-row">
             <textarea
               value={draft}
@@ -353,7 +559,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
               aria-label="Prompt"
               enterKeyHint="send"
             />
-            <button type="button" className="btn btn-stop" onClick={onInterrupt} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
+            <button type="button" className="btn btn-stop" onClick={() => onInterrupt()} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
               Stop
             </button>
             <button type="submit" className="btn btn-send" disabled={!canControl || !draft.trim()}>

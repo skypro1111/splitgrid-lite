@@ -356,6 +356,12 @@ impl TerminalView {
         (cols, rows)
     }
 
+    /// Only the visible screen as text, one line per row (no scrollback): cheap enough to scrape a dialog from
+    /// on every poll.
+    pub fn screen_text(&self) -> String {
+        self.screen_rows().1.join("\n")
+    }
+
     /// Scrollback and screen as plain text: wrapped rows joined, trailing
     /// blanks trimmed (what an agent reads with `sg-terminal read`).
     pub fn text(&self) -> String {

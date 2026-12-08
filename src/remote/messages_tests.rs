@@ -69,16 +69,17 @@ fn states_and_pending() {
     assert_eq!(state_name(State::Working, false), "ended");
 
     let bash = activity::Pending { tool_name: "Bash".into(), tool_input: json!({ "command": "rm -rf build" }) };
-    assert_eq!(pending("working", Some(&bash), None), Value::Null, "a tool in flight is not a wait");
-    assert_eq!(pending("waiting", Some(&bash), None), json!({ "kind": "permission", "tool": "Bash", "summary": "Bash: rm -rf build" }));
-    assert_eq!(pending("waiting", None, Some("Claude needs your permission")), json!({ "kind": "permission", "tool": "", "summary": "Claude needs your permission" }));
+    assert_eq!(pending("working", Some(&bash), None, None), Value::Null, "a tool in flight is not a wait");
+    assert_eq!(pending("working", Some(&bash), None, Some(&[])), Value::Null, "no key without a wait");
+    assert_eq!(pending("waiting", Some(&bash), None, None), json!({ "kind": "permission", "tool": "Bash", "summary": "Bash: rm -rf build" }));
+    assert_eq!(pending("waiting", None, Some("Claude needs your permission"), None), json!({ "kind": "permission", "tool": "", "summary": "Claude needs your permission" }));
     let ask = activity::Pending {
         tool_name: "AskUserQuestion".into(),
         tool_input: json!({ "questions": [{ "question": "Which DB?", "header": "DB", "multiSelect": false,
                                             "options": [{ "label": "Postgres", "description": "the usual" }, { "label": "SQLite" }] }] }),
     };
     assert_eq!(
-        pending("waiting", Some(&ask), None),
+        pending("waiting", Some(&ask), None, None),
         json!({ "kind": "question", "questions": [{ "question": "Which DB?", "header": "DB", "multi": false,
                                                     "options": [{ "label": "Postgres", "description": "the usual" }, { "label": "SQLite" }] }] })
     );
@@ -104,7 +105,7 @@ fn a_session_built_from_an_antigravity_hook_carries_no_email() {
         detail: waiting.emit.and_then(|e| e.1),
         started_at: 1,
         updated_at: 2,
-        pending: pending(state, waiting.next.pending.as_ref(), None),
+        pending: pending(state, waiting.next.pending.as_ref(), None, None),
     };
     let text = session_frame(session(&info)).to_string();
     assert_eq!(state, "waiting");
@@ -230,4 +231,216 @@ fn transcripts_are_found_from_a_saved_session() {
     std::fs::write(logs.join("transcript_full.jsonl"), "").unwrap();
     assert_eq!(find_transcript("antigravity", "c1", h), Some(logs.join("transcript_full.jsonl")));
     assert_eq!(find_transcript("codex", "c1", h), None);
+}
+
+#[test]
+fn a_claude_pending_carries_a_stable_key_and_the_screen_options() {
+    let bash = activity::Pending { tool_name: "Bash".into(), tool_input: json!({ "command": "rm -rf build", "description": "clean" }) };
+    let opts = vec![(1, "Yes".to_owned()), (2, "No".to_owned())];
+    let p = pending("waiting", Some(&bash), None, Some(&opts));
+    let key = p["key"].as_str().unwrap().to_owned();
+    assert_eq!(key.len(), 16);
+    assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(p["options"], json!([{ "n": 1, "label": "Yes" }, { "n": 2, "label": "No" }]));
+    // The same call with its keys in another order (another hook's payload) has the same key; another call doesn't.
+    let reordered = activity::Pending { tool_name: "Bash".into(), tool_input: json!({ "description": "clean", "command": "rm -rf build" }) };
+    assert_eq!(pending_key(Some(&reordered), None), key);
+    assert_eq!(pending("waiting", Some(&bash), Some("other detail"), Some(&[]))["key"], key.as_str(), "the detail doesn't count with a call");
+    let other = activity::Pending { tool_name: "Bash".into(), tool_input: json!({ "command": "rm -rf dist", "description": "clean" }) };
+    assert_ne!(pending_key(Some(&other), None), key);
+    let write = activity::Pending { tool_name: "Write".into(), tool_input: bash.tool_input.clone() };
+    assert_ne!(pending_key(Some(&write), None), key);
+    // No options read: omitted. No call: keyed by the status line.
+    assert!(pending("waiting", Some(&bash), None, Some(&[])).get("options").is_none());
+    let bare = pending("waiting", None, Some("Claude needs your permission"), Some(&[]));
+    assert_eq!(bare["key"], pending_key(None, Some("Claude needs your permission")).as_str());
+    assert_ne!(bare["key"], pending_key(None, Some("something else")).as_str());
+
+    // A question gets a key, never options.
+    let ask = activity::Pending { tool_name: "AskUserQuestion".into(), tool_input: json!({ "questions": [{ "question": "Q?", "options": [{ "label": "A" }] }] }) };
+    let q = pending("waiting", Some(&ask), None, Some(&opts));
+    assert_eq!(q["kind"], "question");
+    assert_eq!(q["key"], pending_key(Some(&ask), None).as_str());
+    assert!(q.get("options").is_none());
+}
+
+const DIALOG: &str = "\
+ Bash command
+
+   rm -rf /tmp/x
+   Remove the scratch dir
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to
+      /tmp/x from this
+      project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel";
+
+#[test]
+fn permission_options_are_read_from_the_dialog() {
+    let want = vec![
+        (1, "Yes".to_owned()),
+        (2, "Yes, and always allow access to /tmp/x from this project".to_owned()),
+        (3, "Yes, and switch to auto mode · auto mode handles these prompts for you".to_owned()),
+        (4, "No".to_owned()),
+    ];
+    assert_eq!(permission_options(DIALOG), want);
+    // The cursor on another row changes nothing.
+    let moved = DIALOG.replace(" ❯ 1. Yes", "   1. Yes").replace("   4. No", " ❯ 4. No");
+    assert_eq!(permission_options(&moved), want);
+    // Without the blank line, the footer still ends it.
+    let tight = DIALOG.replace("   4. No\n\n", "   4. No\n");
+    assert_eq!(permission_options(&tight), want);
+    // Only the last dialog counts (an older one in the scrollback above, numbered rows in the body).
+    let two = format!(" Do you want to proceed?\n ❯ 1. Old\n   2. Older\n\n 1. not an option\n{DIALOG}");
+    assert_eq!(permission_options(&two), want);
+    // An edit dialog asks differently.
+    let edit = " Do you want to make this edit to main.rs?\n ❯ 1. Yes\n   2. Yes, allow all edits during this session (shift+tab)\n   3. No\n";
+    assert_eq!(permission_options(edit).len(), 3);
+}
+
+#[test]
+fn permission_options_without_a_dialog_are_none() {
+    assert!(permission_options("").is_empty());
+    assert!(permission_options("$ ls\n1. foo\n2. bar").is_empty());
+    assert!(permission_options(" Do you want to proceed?\n\n Esc to cancel").is_empty());
+    // Out of sequence: stop there.
+    assert_eq!(permission_options(" Do you want to proceed?\n ❯ 1. Yes\n   3. No"), vec![(1, "Yes".to_owned())]);
+    // Text before any option is not a label.
+    assert!(permission_options(" Do you want to proceed?\n   some text\n 1. Yes").is_empty());
+}
+
+#[test]
+fn permission_and_answer_commands_parse() {
+    let p = parse_cmd(&json!({ "t": "cmd", "id": "k1", "sessionId": "s1", "action": "permission", "key": "ab12", "option": 2 })).unwrap();
+    assert_eq!(p.action, Action::Permission { key: "ab12".into(), option: 2 });
+    assert_eq!(p.action.key(), Some("ab12"));
+    for bad in [json!(0), json!(10), json!("1"), Value::Null] {
+        let v = json!({ "t": "cmd", "id": "k", "sessionId": "s1", "action": "permission", "key": "ab12", "option": bad });
+        assert_eq!(parse_cmd(&v).unwrap_err(), (Some("k".into()), "bad_answer"), "{bad}");
+    }
+    let no_key = json!({ "t": "cmd", "id": "k", "sessionId": "s1", "action": "permission", "option": 1 });
+    assert_eq!(parse_cmd(&no_key).unwrap_err().1, "stale_pending");
+
+    let a = parse_cmd(&json!({ "t": "cmd", "id": "k2", "sessionId": "s1", "action": "answer", "key": "ab12",
+                               "answers": [{ "picks": [1] }, { "picks": [], "other": "Redis" }, { "picks": [1, 3] }] }))
+    .unwrap();
+    assert_eq!(
+        a.action,
+        Action::Answer {
+            key: "ab12".into(),
+            answers: vec![
+                Answer { picks: vec![1], other: None },
+                Answer { picks: vec![], other: Some("Redis".into()) },
+                Answer { picks: vec![1, 3], other: None }
+            ]
+        }
+    );
+    for bad in [json!([]), json!("x"), json!([{ "picks": [0] }]), json!([{ "picks": [10] }]), json!([{ "picks": "1" }]), json!([{ "other": 5 }])] {
+        let v = json!({ "t": "cmd", "id": "k", "sessionId": "s1", "action": "answer", "key": "ab12", "answers": bad });
+        assert_eq!(parse_cmd(&v).unwrap_err().1, "bad_answer", "{bad}");
+    }
+}
+
+#[test]
+fn commands_for_a_pending_must_match_it() {
+    let perm = json!({ "kind": "permission", "tool": "Bash", "summary": "", "key": "k1" });
+    let question = json!({ "kind": "question", "questions": [], "key": "k1" });
+    let approve = Action::Permission { key: "k1".into(), option: 1 };
+    let answer = Action::Answer { key: "k1".into(), answers: vec![] };
+    assert_eq!(pending_matches("claude", "waiting", &perm, &approve), Ok(()));
+    assert_eq!(pending_matches("claude", "waiting", &question, &answer), Ok(()));
+    assert_eq!(pending_matches("codex", "waiting", &perm, &approve), Err("unsupported_agent"));
+    assert_eq!(pending_matches("antigravity", "waiting", &perm, &approve), Err("unsupported_agent"));
+    assert_eq!(pending_matches("claude", "working", &perm, &approve), Err("stale_pending"));
+    assert_eq!(pending_matches("claude", "waiting", &Value::Null, &approve), Err("stale_pending"));
+    assert_eq!(pending_matches("claude", "waiting", &question, &approve), Err("stale_pending"), "a digit into a question");
+    assert_eq!(pending_matches("claude", "waiting", &perm, &answer), Err("stale_pending"));
+    let old = Action::Permission { key: "k0".into(), option: 1 };
+    assert_eq!(pending_matches("claude", "waiting", &perm, &old), Err("stale_pending"));
+}
+
+#[test]
+fn permission_types_the_options_digit() {
+    let opts = vec![(1, "Yes".to_owned()), (2, "Always".to_owned()), (3, "No".to_owned())];
+    assert_eq!(permission_steps(2, &opts), Ok(vec![b"2".to_vec()]));
+    assert_eq!(permission_steps(4, &opts), Err("bad_answer"), "not on the dialog");
+    assert_eq!(permission_steps(4, &[]), Ok(vec![b"4".to_vec()]), "options not read: any digit");
+    assert_eq!(permission_steps(0, &[]), Err("bad_answer"));
+    assert_eq!(permission_steps(10, &[]), Err("bad_answer"));
+}
+
+fn ask(questions: Value) -> activity::Pending {
+    activity::Pending { tool_name: "AskUserQuestion".into(), tool_input: json!({ "questions": questions }) }
+}
+
+fn question(n: usize, multi: bool) -> Value {
+    let options: Vec<Value> = (1..=n).map(|i| json!({ "label": format!("O{i}") })).collect();
+    json!({ "question": "Q?", "multiSelect": multi, "options": options })
+}
+
+fn pick(p: &[u32]) -> Answer {
+    Answer { picks: p.to_vec(), other: None }
+}
+
+fn other(t: &str) -> Answer {
+    Answer { picks: vec![], other: Some(t.into()) }
+}
+
+const DOWN_KEY: &[u8] = b"\x1b[B";
+
+#[test]
+fn a_single_choice_is_its_digit() {
+    let call = ask(json!([question(3, false)]));
+    assert_eq!(answer_steps(&call, &[pick(&[2])]), Ok(vec![b"2".to_vec()]));
+    assert_eq!(answer_steps(&call, &[pick(&[4])]), Err("bad_answer"), "out of range");
+    assert_eq!(answer_steps(&call, &[pick(&[1, 2])]), Err("bad_answer"), "one pick only");
+    assert_eq!(answer_steps(&call, &[pick(&[])]), Err("bad_answer"));
+    assert_eq!(answer_steps(&call, &[Answer { picks: vec![1], other: Some("x".into()) }]), Err("bad_answer"));
+    assert_eq!(answer_steps(&call, &[]), Err("bad_answer"), "one answer per question");
+    assert_eq!(answer_steps(&call, &[pick(&[1]), pick(&[1])]), Err("bad_answer"));
+}
+
+#[test]
+fn other_types_the_next_digit_then_the_text() {
+    let call = ask(json!([question(3, false)]));
+    assert_eq!(answer_steps(&call, &[other("Use Redis")]), Ok(vec![b"4".to_vec(), b"Use Redis".to_vec(), b"\r".to_vec()]));
+    // Control characters and newlines are dropped; the text is capped.
+    assert_eq!(answer_steps(&call, &[other("a\nb\x1b[Bc\r")]), Ok(vec![b"4".to_vec(), b"ab[Bc".to_vec(), b"\r".to_vec()]));
+    let long = answer_steps(&call, &[other(&"é".repeat(OTHER_MAX))]).unwrap();
+    assert!(long[1].len() <= OTHER_MAX && std::str::from_utf8(&long[1]).is_ok());
+    assert_eq!(answer_steps(&call, &[other(" \n ")]), Err("bad_answer"), "nothing left to type");
+    // With nine options the next digit would be 10.
+    assert_eq!(answer_steps(&ask(json!([question(9, false)])), &[other("x")]), Err("bad_answer"));
+    assert_eq!(answer_steps(&ask(json!([question(10, false)])), &[pick(&[1])]), Err("bad_answer"), "at most nine options");
+}
+
+#[test]
+fn a_multiple_choice_toggles_then_goes_to_submit() {
+    // One question: no review step.
+    let call = ask(json!([question(3, true)]));
+    let mut want = vec![b"1".to_vec(), b"3".to_vec()];
+    want.extend(std::iter::repeat_n(DOWN_KEY.to_vec(), 4));
+    want.push(b"\r".to_vec());
+    assert_eq!(answer_steps(&call, &[pick(&[1, 3])]), Ok(want));
+    assert_eq!(answer_steps(&call, &[pick(&[])]), Err("bad_answer"), "at least one");
+    assert_eq!(answer_steps(&call, &[pick(&[1, 1])]), Err("bad_answer"), "no duplicates");
+    assert_eq!(answer_steps(&call, &[pick(&[4])]), Err("bad_answer"));
+    assert_eq!(answer_steps(&call, &[other("x")]), Err("bad_answer"), "no other on a multiple choice");
+}
+
+#[test]
+fn two_questions_end_with_the_review_step() {
+    let call = ask(json!([question(2, false), question(2, true)]));
+    let mut want = vec![b"2".to_vec(), b"1".to_vec()];
+    want.extend(std::iter::repeat_n(DOWN_KEY.to_vec(), 3));
+    want.push(b"\r".to_vec());
+    want.push(b"1".to_vec());
+    assert_eq!(answer_steps(&call, &[pick(&[2]), pick(&[1])]), Ok(want));
+    let call = ask(json!([question(2, false), question(2, false)]));
+    assert_eq!(answer_steps(&call, &[other("x"), pick(&[1])]), Ok(vec![b"3".to_vec(), b"x".to_vec(), b"\r".to_vec(), b"1".to_vec(), b"1".to_vec()]));
 }

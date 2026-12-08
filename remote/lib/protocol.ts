@@ -29,10 +29,37 @@ const QuestionSchema = z.object({
   multi: z.boolean().optional(),
   options: z.array(z.object({ label: z.string().max(4096), description: z.string().max(16384).optional() })).max(100),
 });
+// A dialog's option number: one digit, as typed into the pane.
+const optionNo = z.number().int().min(1).max(9);
+// Fingerprint of what is asked (Claude Code only); `permission`/`answer` echo it.
+const pendingKey = z.string().min(1).max(512);
 export const PendingSchema = z.union([
-  z.object({ kind: z.literal('question'), questions: z.array(QuestionSchema).max(20) }),
-  z.object({ kind: z.literal('permission'), tool: z.string().max(1024), summary: z.string().max(16384) }),
+  z.object({ kind: z.literal('question'), key: pendingKey.optional(), questions: z.array(QuestionSchema).max(20) }),
+  z.object({
+    kind: z.literal('permission'),
+    key: pendingKey.optional(),
+    tool: z.string().max(1024),
+    summary: z.string().max(16384),
+    // The dialog's numbered choices, read from the pane. A malformed list is dropped (the web offers Yes/No), not the session.
+    options: z
+      .array(z.object({ n: optionNo, label: z.string().max(1024) }))
+      .max(9)
+      .optional()
+      .catch(undefined),
+  }),
 ]);
+
+/** Most bytes of an `answer`'s free text ("Type something else"). */
+export const MAX_OTHER_BYTES = 2048;
+// One question's answer: 1-based option numbers, or (single choice only) free text.
+export const AnswerSchema = z.object({
+  picks: z.array(optionNo).max(9),
+  other: z
+    .string()
+    .max(MAX_OTHER_BYTES)
+    .refine((s) => new TextEncoder().encode(s).length <= MAX_OTHER_BYTES, 'other is longer than 2 KiB')
+    .optional(),
+});
 
 // A subagent or background shell of a session. `kind` and `state` are open strings, like `state` above: an
 // unknown value is shown as is instead of making the whole `session` frame invalid.
@@ -116,14 +143,18 @@ export const ViewerCmdSchema = z.object({
   id: z.string().min(1).max(128),
   producerId: id,
   sessionId: id,
-  action: z.enum(['prompt', 'interrupt']),
+  action: z.enum(['prompt', 'interrupt', 'permission', 'answer']),
   text: z.string().max(64 * 1024).optional(),
+  key: pendingKey.optional(), // permission, answer
+  option: optionNo.optional(), // permission
+  answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
 });
 const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
 
 export type Pane = z.infer<typeof PaneSchema>;
 export type Workspace = z.infer<typeof WorkspaceSchema>;
 export type Pending = z.infer<typeof PendingSchema>;
+export type Answer = z.infer<typeof AnswerSchema>;
 export type Task = z.infer<typeof TaskSchema>;
 export type Session = z.infer<typeof SessionSchema>;
 export type Item = z.infer<typeof ItemSchema>;
@@ -142,7 +173,9 @@ export type ViewerMsg = Open | ViewerCmd;
 
 export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
-  | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' };
+  | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] };
 
 export type ProducerState = {
   producerId: string;

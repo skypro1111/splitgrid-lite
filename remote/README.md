@@ -1,8 +1,8 @@
 # SplitGrid Remote
 
 Shows the agent sessions (Claude Code, Antigravity, Codex) of SplitGrid Lite windows as chats in a web page, and
-sends prompts and interrupts back. One Node process serves the Next.js UI and both WebSockets; the wire protocol is
-in [PROTOCOL.md](PROTOCOL.md).
+sends prompts, interrupts and answers to Claude Code's permission prompts and questions back. One Node process
+serves the Next.js UI and both WebSockets; the wire protocol is in [PROTOCOL.md](PROTOCOL.md).
 
 ```
 Lite window ──/ws/producer (Bearer WorkOS access token)──► relay (server.ts) ──/ws/viewer (session cookie)──► browser

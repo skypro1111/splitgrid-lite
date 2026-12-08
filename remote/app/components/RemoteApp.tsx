@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Answer } from '@/lib/protocol';
 import { buildTree, itemKey } from '@/lib/viewstore';
 import { signOutAction } from '../actions';
 import { StateBadge } from './bits';
@@ -22,6 +23,12 @@ function writeHash(sel: Selection | null) {
   const h = sel ? `#s=${encodeURIComponent(sel.producerId)}&${encodeURIComponent(sel.sessionId)}` : '';
   if (location.hash !== h) history.replaceState(null, '', h || location.pathname + location.search);
 }
+
+type CmdBody =
+  | { action: 'prompt'; text: string }
+  | { action: 'interrupt' }
+  | { action: 'permission'; key: string; option: number }
+  | { action: 'answer'; key: string; answers: Answer[] };
 
 let cmdSeq = 0;
 const newCmdId = () => `c${Date.now().toString(36)}${(cmdSeq++).toString(36)}`;
@@ -70,15 +77,15 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
     document.title = totalWaiting ? `(${totalWaiting}) SplitGrid Remote` : 'SplitGrid Remote';
   }, [totalWaiting]);
 
-  const sendCmd = (action: 'prompt' | 'interrupt', text?: string) => {
-    if (!sel) return false;
+  /** Sends a command for the selected session; returns its id, or null when the socket is not open. */
+  const sendCmd = (cmd: CmdBody): string | null => {
+    if (!sel) return null;
     const id = newCmdId();
-    const ok = send({ t: 'cmd', id, producerId: sel.producerId, sessionId: sel.sessionId, action, ...(text !== undefined ? { text } : {}) });
-    if (ok) {
-      dispatch({ type: 'cmdSent', id, action, at: Date.now() });
-      lastCmdBySession.current[key] = id;
-    }
-    return ok;
+    const ok = send({ t: 'cmd', id, producerId: sel.producerId, sessionId: sel.sessionId, ...cmd });
+    if (!ok) return null;
+    dispatch({ type: 'cmdSent', id, action: cmd.action, at: Date.now() });
+    lastCmdBySession.current[key] = id;
+    return id;
   };
   const lastCmdId = lastCmdBySession.current[key];
   const lastCmd = lastCmdId ? state.cmds[lastCmdId] : undefined;
@@ -143,8 +150,12 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
             items={state.items[key]}
             loaded={loaded}
             lastCmd={lastCmd}
-            onPrompt={(text) => sendCmd('prompt', text)}
-            onInterrupt={() => sendCmd('interrupt')}
+            lastCmdId={lastCmdId}
+            cmds={state.cmds}
+            onPrompt={(text) => sendCmd({ action: 'prompt', text }) !== null}
+            onInterrupt={() => sendCmd({ action: 'interrupt' })}
+            onPermission={(pkey, option) => sendCmd({ action: 'permission', key: pkey, option })}
+            onAnswer={(pkey, answers) => sendCmd({ action: 'answer', key: pkey, answers })}
             onOpenSession={(sessionId) => select({ producerId: producer.producerId, sessionId })}
           />
         ) : (

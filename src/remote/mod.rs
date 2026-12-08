@@ -35,10 +35,13 @@ use crate::model::store::RemoteSettings;
 use crate::secrets::SecretBox;
 use auth::AuthUser;
 use client::ToProducer;
-use messages::{Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
+use messages::{Action, Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
 
 /// Sessions kept per pane (newest first); older ones are dropped from the tree.
 const SESSIONS_PER_PANE: usize = 5;
+
+/// Time between the keys a `permission`/`answer` types.
+const KEY_GAP: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// The producer's connection, as Settings shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +217,9 @@ pub struct WindowRemote {
     /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
     /// was idle since Lite started): shown as ready until a hook says more.
     seeded: std::collections::HashSet<String>,
+    /// The pending key a `permission`/`answer` was last typed for, per session: a repeat is refused until the
+    /// session's pending changes (else a second `1` could land on the next dialog, unseen).
+    typed: HashMap<String, String>,
     /// This Mac's id, read when streaming starts.
     device: String,
     running: Option<Running>,
@@ -291,7 +297,8 @@ impl AppView {
         let control = self.remote.cfg.env(&self.env_id).control;
         let hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control);
         let tree = messages::tree(&self.remote_workspaces(cx));
-        let sessions = self.remote_sessions();
+        let sessions = self.remote_sessions(cx);
+        self.remote.typed.retain(|id, key| sessions.get(id).and_then(|s| s["pending"].get("key")).and_then(Value::as_str) == Some(key.as_str()));
 
         let run = self.remote.running.as_mut().expect("checked");
         match &run.hello {
@@ -380,8 +387,10 @@ impl AppView {
             .collect()
     }
 
-    /// Each published session's object, without `updatedAt` (added when it changes).
-    fn remote_sessions(&self) -> HashMap<String, Value> {
+    /// Each published session's object, without `updatedAt` (added when it changes). A Claude Code session waiting
+    /// on a permission has its pane's visible screen read for the dialog's options (only then: one screen of text
+    /// per such session per call).
+    fn remote_sessions(&self, cx: &App) -> HashMap<String, Value> {
         let mut out = HashMap::new();
         for ws in &self.state.workspaces {
             for c in &ws.containers {
@@ -396,7 +405,14 @@ impl AppView {
                     let current = seeded || activity.is_some_and(|a| a.session.as_deref() == Some(id.as_str()));
                     let state = messages::state_name(activity.map_or(crate::agent::activity::State::Ready, |a| a.state), current);
                     let detail = current.then(|| self.attention.current_detail(&c.id)).flatten();
-                    let pending = messages::pending(state, activity.filter(|_| current).and_then(|a| a.pending.as_ref()), detail);
+                    let call = activity.filter(|_| current).and_then(|a| a.pending.as_ref());
+                    let claude = k.agent == "claude";
+                    let asks_permission = claude && state == "waiting" && call.is_none_or(|c| c.tool_name != "AskUserQuestion");
+                    let options = match self.panes.get(&c.id) {
+                        Some(p) if asks_permission => messages::permission_options(&p.view.read(cx).screen_text()),
+                        _ => Vec::new(),
+                    };
+                    let pending = messages::pending(state, call, detail, claude.then_some(options.as_slice()));
                     let mut s = messages::session(&SessionInfo {
                         id: id.clone(),
                         pane_id: c.id.clone(),
@@ -429,6 +445,7 @@ impl AppView {
             self.remote.pane_sessions.clear();
             self.remote.transcripts.clear();
             self.remote.seeded.clear();
+            self.remote.typed.clear();
             self.remote.user = None;
             self.remote.user_known = false;
             self.remote.login_started = None;
@@ -523,26 +540,102 @@ impl AppView {
         cx.notify();
     }
 
-    /// A command from the web: gated, then typed into the session's pane; always answered.
+    /// A command from the web: gated, then typed into the session's pane; always answered. A `permission` or
+    /// `answer` must match the session's current pending (Claude Code only); its keys are typed one step at a
+    /// time, and `ok` means queued, not confirmed.
     fn remote_cmd(&mut self, cmd: Cmd, cx: &mut Context<Self>) {
         let Some(run) = &self.remote.running else { return };
+        let tx = run.tx.clone();
         let control = self.remote.cfg.env(&self.env_id).control;
         let published = run.sent.contains_key(&cmd.session_id);
         let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
         let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
         let current = pane_id.as_deref().is_some_and(|p| self.attention.session(p) == Some(cmd.session_id.as_str()));
-        let result = messages::gate(control, published, pane.is_some(), current);
-        if let (Ok(()), Some(pane)) = (result, pane) {
-            let (text, submit) = messages::keystrokes(&cmd.action);
-            log::info!("[remote] env={}: {} into {}", self.env_id, if text.is_some() { "prompt" } else { "interrupt" }, pane_id.as_deref().unwrap_or(""));
-            pane.view.update(cx, |v, _| {
-                if let Some(t) = text {
-                    v.paste_text(t);
+        let mut result = messages::gate(control, published, pane.is_some(), current);
+        let (Ok(()), Some(pane_id)) = (result, pane_id) else {
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            return;
+        };
+        match &cmd.action {
+            Action::Prompt(_) | Action::Interrupt => {
+                let (text, submit) = messages::keystrokes(&cmd.action);
+                log::info!("[remote] env={}: {} into {pane_id}", self.env_id, cmd.action.name());
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    pane.view.update(cx, |v, _| {
+                        if let Some(t) = text {
+                            v.paste_text(t);
+                        }
+                        v.write_input(submit.to_vec());
+                    });
                 }
-                v.write_input(submit.to_vec());
-            });
+            }
+            Action::Permission { .. } | Action::Answer { .. } => {
+                let steps = self.remote_pending_steps(&cmd, cx);
+                result = steps.as_ref().map(|_| ()).map_err(|e| *e);
+                if let Ok(steps) = steps {
+                    let key = cmd.action.key().unwrap_or_default().to_owned();
+                    self.remote.typed.insert(cmd.session_id.clone(), key);
+                    log::info!("[remote] env={}: {} into {pane_id} ({} keys)", self.env_id, cmd.action.name(), steps.len());
+                    self.remote_type_steps(pane_id, cmd.session_id.clone(), steps, cx);
+                }
+            }
         }
-        let _ = run.tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+        let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+    }
+
+    /// The keys a `permission`/`answer` types, after checking it against the session's pending as published.
+    fn remote_pending_steps(&self, cmd: &Cmd, cx: &App) -> Result<Vec<Vec<u8>>, &'static str> {
+        let sessions = self.remote_sessions(cx);
+        let s = sessions.get(&cmd.session_id).ok_or("unknown_session")?;
+        let str_of = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let pending = &s["pending"];
+        messages::pending_matches(&str_of(&s["agent"]), &str_of(&s["state"]), pending, &cmd.action)?;
+        if self.remote.typed.get(&cmd.session_id).map(String::as_str) == cmd.action.key() {
+            return Err("stale_pending");
+        }
+        match &cmd.action {
+            Action::Permission { option, .. } => {
+                let options: Vec<(u32, String)> = pending
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| Some((o.get("n")?.as_u64()? as u32, str_of(&o["label"]))))
+                    .collect();
+                messages::permission_steps(*option, &options)
+            }
+            Action::Answer { answers, .. } => {
+                let pane = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.as_str()).unwrap_or_default();
+                let call = self.attention.activity(pane).and_then(|a| a.pending.as_ref()).ok_or("stale_pending")?;
+                messages::answer_steps(call, answers)
+            }
+            _ => Err("unknown_action"),
+        }
+    }
+
+    /// Type `steps` into a pane ~120 ms apart, as a person would; stops when the pane closes or follows another
+    /// session.
+    fn remote_type_steps(&self, pane_id: String, session_id: String, steps: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for (i, step) in steps.into_iter().enumerate() {
+                if i > 0 {
+                    cx.background_executor().timer(KEY_GAP).await;
+                }
+                let typed = this.update(cx, |view, cx| {
+                    let Some(pane) = view.panes.get(&pane_id) else { return false };
+                    if view.attention.session(&pane_id) != Some(session_id.as_str()) {
+                        return false;
+                    }
+                    pane.view.update(cx, |v, _| v.write_input(step));
+                    true
+                });
+                if !matches!(typed, Ok(true)) {
+                    log::info!("[remote] {pane_id}: stopped typing (pane closed or session changed)");
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     // ── Settings → Remote's actions ─────────────────────────────────────────

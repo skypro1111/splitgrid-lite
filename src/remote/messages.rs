@@ -87,8 +87,23 @@ pub fn state_name(state: State, current: bool) -> &'static str {
     }
 }
 
-/// What a waiting agent waits on; null unless it waits (a tool call in flight is not a wait).
-pub fn pending(state: &str, call: Option<&activity::Pending>, detail: Option<&str>) -> Value {
+/// What a waiting agent waits on; null unless it waits (a tool call in flight is not a wait). A Claude Code
+/// session's (`claude`) also carries `key` ([`pending_key`]) and, for a permission, `options`: the dialog's
+/// numbered choices as read from the pane's screen ([`permission_options`]; none: omitted).
+pub fn pending(state: &str, call: Option<&activity::Pending>, detail: Option<&str>, claude: Option<&[(u32, String)]>) -> Value {
+    let mut p = pending_plain(state, call, detail);
+    let Some(options) = claude else { return p };
+    if p.is_null() {
+        return p;
+    }
+    p["key"] = pending_key(call, detail).into();
+    if p["kind"] == "permission" && !options.is_empty() {
+        p["options"] = options.iter().map(|(n, label)| json!({ "n": n, "label": label })).collect::<Vec<_>>().into();
+    }
+    p
+}
+
+fn pending_plain(state: &str, call: Option<&activity::Pending>, detail: Option<&str>) -> Value {
     if state != "waiting" {
         return Value::Null;
     }
@@ -131,6 +146,86 @@ pub fn pending(state: &str, call: Option<&activity::Pending>, detail: Option<&st
     }
     let summary = redact(&activity::one_line(&activity::tool_summary(&call.tool_name, &call.tool_input), activity::DETAIL_MAX));
     json!({ "kind": "permission", "tool": call.tool_name, "summary": summary })
+}
+
+/// A fingerprint of what a pending asks: a short hash of the tool's name and its input as canonical JSON (keys
+/// sorted), so it holds while the same dialog shows. Without a tool call (a bare permission notification): of the
+/// status line.
+pub fn pending_key(call: Option<&activity::Pending>, detail: Option<&str>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    match call {
+        Some(c) => {
+            h.update(c.tool_name.as_bytes());
+            h.update([0]);
+            h.update(canonical(&c.tool_input).as_bytes());
+        }
+        None => {
+            h.update([0]);
+            h.update(detail.unwrap_or("").as_bytes());
+        }
+    }
+    h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// `v` as JSON with every object's keys sorted (serde_json keeps insertion order here).
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", Value::from(k.as_str()), canonical(&m[k.as_str()]))).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        _ => v.to_string(),
+    }
+}
+
+/// Options per dialog, and the longest label sent.
+pub const OPTIONS_MAX: usize = 9;
+const LABEL_MAX: usize = 300;
+
+/// The numbered choices of the permission dialog on a Claude Code screen: the rows under the last "Do you want
+/// to …?" line (v2.1: "Do you want to proceed?", or "… make this edit to x?" for edits), like `❯ 1. Yes` or
+/// `  2. Yes, and always allow access to` with indented continuation lines joined by a space. Ends at the first
+/// blank line after the choices, the footer (`Esc to cancel` …) or a number out of sequence. The cursor marker is
+/// dropped, so moving it changes nothing. Labels are redacted and cut.
+pub fn permission_options(screen: &str) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(start) = lines.iter().rposition(|l| {
+        let t = l.trim();
+        t.starts_with("Do you want ") && t.ends_with('?')
+    }) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for line in &lines[start + 1..] {
+        let t = line.trim();
+        if t.is_empty() {
+            if out.is_empty() {
+                continue;
+            }
+            break;
+        }
+        if t.contains("Esc to cancel") {
+            break;
+        }
+        let row = t.trim_start_matches(['❯', '›', '>']).trim_start();
+        let numbered = row.split_once(". ").and_then(|(n, label)| Some((n.parse::<u32>().ok()?, label.trim())));
+        match numbered {
+            Some((n, label)) if n as usize == out.len() + 1 && n as usize <= OPTIONS_MAX => out.push((n, label.to_owned())),
+            Some(_) => break,
+            None => match out.last_mut() {
+                Some((_, label)) => {
+                    label.push(' ');
+                    label.push_str(t);
+                }
+                None => break,
+            },
+        }
+    }
+    out.into_iter().map(|(n, l)| (n, redact(&cut(&l.split_whitespace().collect::<Vec<_>>().join(" "), LABEL_MAX)))).collect()
 }
 
 /// A session title as sent: one line, redacted.
@@ -333,6 +428,37 @@ pub fn cmd_result(id: &str, result: Result<(), &str>) -> Value {
 pub enum Action {
     Prompt(String),
     Interrupt,
+    /// Pick a permission dialog's option (1–9), if the pending still has `key`.
+    Permission { key: String, option: u32 },
+    /// Answer an `AskUserQuestion` dialog, one [`Answer`] per question in order.
+    Answer { key: String, answers: Vec<Answer> },
+}
+
+/// One question's answer: 1-based option numbers, or (single choice only) text for "Type something else".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub picks: Vec<u32>,
+    pub other: Option<String>,
+}
+
+impl Action {
+    /// What the log names it (never the text).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Prompt(_) => "prompt",
+            Action::Interrupt => "interrupt",
+            Action::Permission { .. } => "permission",
+            Action::Answer { .. } => "answer",
+        }
+    }
+
+    /// The pending key a permission or answer is for.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Action::Permission { key, .. } | Action::Answer { key, .. } => Some(key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,9 +479,40 @@ pub fn parse_cmd(v: &Value) -> Result<Cmd, (Option<String>, &'static str)> {
             None => return Err((Some(id), "empty_prompt")),
         },
         Some("interrupt") => Action::Interrupt,
+        Some(a @ ("permission" | "answer")) => {
+            let Some(key) = s("key").filter(|k| !k.is_empty()) else { return Err((Some(id), "stale_pending")) };
+            let parsed = if a == "permission" {
+                v.get("option").and_then(Value::as_u64).filter(|o| (1..=OPTIONS_MAX as u64).contains(o)).map(|o| Action::Permission { key, option: o as u32 })
+            } else {
+                parse_answers(v.get("answers")).map(|answers| Action::Answer { key, answers })
+            };
+            parsed.ok_or((Some(id.clone()), "bad_answer"))?
+        }
         _ => return Err((Some(id), "unknown_action")),
     };
     Ok(Cmd { id, session_id, action })
+}
+
+/// `answers` as sent: a non-empty array of `{ picks: number[], other?: string }` (picks 1–9).
+fn parse_answers(v: Option<&Value>) -> Option<Vec<Answer>> {
+    let list = v?.as_array().filter(|a| !a.is_empty() && a.len() <= 32)?;
+    list.iter()
+        .map(|a| {
+            let picks = match a.get("picks") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(p) => p
+                    .as_array()?
+                    .iter()
+                    .map(|n| n.as_u64().filter(|n| (1..=OPTIONS_MAX as u64).contains(n)).map(|n| n as u32))
+                    .collect::<Option<Vec<u32>>>()?,
+            };
+            let other = match a.get("other") {
+                None | Some(Value::Null) => None,
+                Some(o) => Some(o.as_str()?.to_owned()),
+            };
+            Some(Answer { picks, other })
+        })
+        .collect()
 }
 
 /// Whether a command may run: the window allows control, the session is one it published, its pane still runs,
@@ -380,7 +537,106 @@ pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
     match action {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
+        // Typed step by step instead ([`permission_steps`], [`answer_steps`]).
+        Action::Permission { .. } | Action::Answer { .. } => (None, b""),
     }
+}
+
+/// Down arrow, as a terminal sends it; ctrl-m submits.
+const DOWN: &[u8] = b"\x1b[B";
+const ENTER: &[u8] = b"\r";
+/// The most text typed for "Type something else".
+pub const OTHER_MAX: usize = 2 * 1024;
+
+/// What `permission` types: the option's digit, if `options` (the dialog's, as read from the screen; empty: not
+/// read) has it.
+pub fn permission_steps(option: u32, options: &[(u32, String)]) -> Result<Vec<Vec<u8>>, &'static str> {
+    if !(1..=OPTIONS_MAX as u32).contains(&option) || (!options.is_empty() && !options.iter().any(|(n, _)| *n == option)) {
+        return Err("bad_answer");
+    }
+    Ok(vec![digit(option)])
+}
+
+fn digit(n: u32) -> Vec<u8> {
+    vec![b'0' + n as u8]
+}
+
+/// `other` as typed: no control characters (newlines included), at most [`OTHER_MAX`] bytes.
+pub fn other_text(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let mut end = clean.len().min(OTHER_MAX);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    clean[..end].trim().to_owned()
+}
+
+/// What `answer` types into Claude Code's (v2.1) question dialog for `call` (an `AskUserQuestion`), one step per
+/// key, as remote/PROTOCOL.md describes: a single choice is its digit; "other" is the digit after the last option,
+/// the text, ctrl-m; a multiple choice toggles each digit, goes Down × (options + 1) to "Next"/"Submit" and
+/// presses ctrl-m; with more than one question, `1` submits the review. Err("bad_answer") when the answers don't
+/// fit the questions.
+pub fn answer_steps(call: &activity::Pending, answers: &[Answer]) -> Result<Vec<Vec<u8>>, &'static str> {
+    const BAD: &str = "bad_answer";
+    let questions: Vec<&Value> = call.tool_input.get("questions").and_then(Value::as_array).map(|q| q.iter().collect()).unwrap_or_default();
+    if questions.is_empty() || questions.len() != answers.len() {
+        return Err(BAD);
+    }
+    let mut steps = Vec::new();
+    for (q, a) in questions.iter().zip(answers) {
+        let n = q.get("options").and_then(Value::as_array).map_or(0, Vec::len);
+        if n > OPTIONS_MAX {
+            return Err(BAD);
+        }
+        let in_range = |p: &u32| (1..=n as u32).contains(p);
+        let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+        if multi {
+            let mut seen = a.picks.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            if a.picks.is_empty() || a.other.is_some() || seen.len() != a.picks.len() || !a.picks.iter().all(in_range) {
+                return Err(BAD);
+            }
+            steps.extend(a.picks.iter().map(|p| digit(*p)));
+            steps.extend(std::iter::repeat_n(DOWN.to_vec(), n + 1));
+            steps.push(ENTER.to_vec());
+        } else {
+            match (a.picks.as_slice(), &a.other) {
+                ([p], None) if in_range(p) => steps.push(digit(*p)),
+                ([], Some(text)) => {
+                    let text = other_text(text);
+                    if text.is_empty() || n + 1 > OPTIONS_MAX {
+                        return Err(BAD);
+                    }
+                    steps.push(digit(n as u32 + 1));
+                    steps.push(text.into_bytes());
+                    steps.push(ENTER.to_vec());
+                }
+                _ => return Err(BAD),
+            }
+        }
+    }
+    if questions.len() > 1 {
+        steps.push(digit(1));
+    }
+    Ok(steps)
+}
+
+/// Whether a command for a pending may run: Claude Code only, the session waits on a pending of the command's
+/// kind whose key is the command's.
+pub fn pending_matches(agent: &str, state: &str, pending: &Value, action: &Action) -> Result<(), &'static str> {
+    if agent != "claude" {
+        return Err("unsupported_agent");
+    }
+    let kind = match action {
+        Action::Permission { .. } => "permission",
+        Action::Answer { .. } => "question",
+        _ => return Ok(()),
+    };
+    if state != "waiting" || pending["kind"] != kind || pending.get("key").and_then(Value::as_str) != action.key() {
+        return Err("stale_pending");
+    }
+    Ok(())
 }
 
 /// Where a session's transcript is, from its agent and id alone (a pane's saved session, before any hook named

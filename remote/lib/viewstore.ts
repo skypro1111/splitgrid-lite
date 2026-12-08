@@ -3,7 +3,8 @@ import { mergeItems } from './items';
 import { BACKLOG_CAP, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
 
 export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
-export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: 'prompt' | 'interrupt'; at: number };
+export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer';
+export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: CmdAction; at: number };
 
 export interface ViewState {
   status: ConnStatus;
@@ -22,7 +23,7 @@ export const itemKey = (producerId: string, sessionId: string) => `${producerId}
 export type ViewAction =
   | { type: 'msg'; msg: ToViewer }
   | { type: 'status'; status: ConnStatus }
-  | { type: 'cmdSent'; id: string; action: 'prompt' | 'interrupt'; at: number };
+  | { type: 'cmdSent'; id: string; action: CmdAction; at: number };
 
 function withProducer(s: ViewState, pid: string, f: (p: ProducerState) => ProducerState): ViewState {
   const p = s.producers[pid];

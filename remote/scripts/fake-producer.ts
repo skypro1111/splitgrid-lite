@@ -152,13 +152,55 @@ class FakeWindow {
       this.send({ t: 'cmdResult', id: cmd.id, ok: false, error });
       return;
     }
+    if (cmd.action === 'permission' || cmd.action === 'answer') {
+      const error = this.checkAnswer(s, cmd);
+      this.send({ t: 'cmdResult', id: cmd.id, ok: !error, ...(error ? { error } : {}) });
+      if (error) {
+        console.log(`[${this.envName}] ${cmd.action} for ${s.id}: ${error}`);
+        this.onRefused.get(s.id)?.(error);
+        return;
+      }
+      console.log(`[${this.envName}] ${cmd.action} for ${s.id}: ${JSON.stringify(cmd.action === 'permission' ? cmd.option : cmd.answers)}`);
+      // As in Lite, the dialog goes away and the next hook clears the pending.
+      setTimeout(() => this.onAnswered.get(s.id)?.(cmd), 400);
+      return;
+    }
     this.send({ t: 'cmdResult', id: cmd.id, ok: true });
     if (cmd.action === 'interrupt') {
       this.add(s.id, { kind: 'notice', text: 'Interrupted by user' });
       this.patch(s.id, { state: 'ready', detail: 'Interrupted', pending: null });
+      this.onAnswered.get(s.id)?.(cmd);
       return;
     }
     void this.reply(s.id, cmd.text);
+  }
+
+  /** What the dialog on the (fake) screen asks: by default the published pending's key. A different value
+   *  simulates a dialog that changed before Lite's next hook, so answers to the published key are stale. */
+  screenKey = new Map<string, string>();
+  onAnswered = new Map<string, (cmd: RelayCmd) => void>();
+  onRefused = new Map<string, (error: string) => void>();
+
+  /** Lite's checks for `permission` / `answer` (PROTOCOL.md): Claude only, waiting with this key, numbers in range. */
+  checkAnswer(s: Session, cmd: Extract<RelayCmd, { action: 'permission' | 'answer' }>): string | null {
+    if (s.agent !== 'claude') return 'unsupported_agent';
+    const p = s.pending;
+    const key = this.screenKey.get(s.id) ?? p?.key;
+    if (s.state !== 'waiting' || !p || !key || key !== cmd.key) return 'stale_pending';
+    if (cmd.action === 'permission') {
+      if (p.kind !== 'permission') return 'stale_pending';
+      const ns = p.options?.length ? p.options.map((o) => o.n) : [1];
+      return ns.includes(cmd.option) ? null : 'bad_answer';
+    }
+    if (p.kind !== 'question' || cmd.answers.length !== p.questions.length) return p.kind !== 'question' ? 'stale_pending' : 'bad_answer';
+    const ok = p.questions.every((q, i) => {
+      const a = cmd.answers[i];
+      const n = q.options.length;
+      if (a.picks.some((x) => x < 1 || x > n)) return false;
+      if (q.multi) return a.picks.length >= 1 && a.other === undefined;
+      return a.other !== undefined ? a.picks.length === 0 && n < 9 : a.picks.length === 1;
+    });
+    return ok ? null : 'bad_answer';
   }
 
   async reply(sid: string, text: string) {
@@ -186,6 +228,10 @@ const S_CLAUDE = 'demo-claude-0001';
 const S_OLD = 'demo-claude-0000';
 const S_CODEX = 'demo-codex-0001';
 const S_AGY = 'demo-agy-0001';
+const ws3 = 'ws-dialogs';
+const S_ASK = 'demo-claude-ask1';
+const S_PERM = 'demo-claude-perm1';
+const S_STALE = 'demo-claude-stale1';
 
 function seed() {
   main.workspaces = [
@@ -196,6 +242,16 @@ function seed() {
       panes: [
         { id: 'pane-a', title: 'claude', sessionIds: [S_CLAUDE, S_OLD] },
         { id: 'pane-b', title: 'codex', sessionIds: [S_CODEX] },
+      ],
+    },
+    {
+      id: ws3,
+      name: 'demo-dialogs',
+      cwd: '/tmp/demo-dialogs',
+      panes: [
+        { id: 'pane-q', title: 'claude · question', sessionIds: [S_ASK] },
+        { id: 'pane-p', title: 'claude · permission', sessionIds: [S_PERM] },
+        { id: 'pane-s', title: 'claude · stale', sessionIds: [S_STALE] },
       ],
     },
   ];
@@ -318,8 +374,8 @@ async function playClaude() {
     await step(1500);
     w.endTask(sid, 'ag2', 'failed');
     w.add(sid, { kind: 'notice', text: 'Agent "Check the CI logs for the same failure" failed: no CI access (synthetic)' });
-    w.patch(sid, { state: 'waiting', detail: 'Needs permission: Edit', pending: { kind: 'permission', tool: 'Edit', summary: 'Edit: src/retry.ts (+4 −3)' } });
-    await step(9000);
+    w.patch(sid, { state: 'waiting', detail: 'Needs permission: Edit', pending: { kind: 'permission', key: `edit-${Date.now()}`, tool: 'Edit', summary: 'Edit: src/retry.ts (+4 −3)' } });
+    await waitCmd(w, sid, 30_000);
     w.patch(sid, { state: 'working', detail: 'Editing', pending: null });
     const r4 = w.add(sid, { kind: 'tool_call', callId: 't4', tool: { name: 'Edit', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts', old_string: 'await sleep(', new_string: 'await wait(' } } });
     await step(700);
@@ -339,6 +395,146 @@ async function playClaude() {
   }
 }
 
+/** Resolves with the next answer/permission/interrupt for `sid` (null after `timeoutMs`). */
+function waitCmd(w: FakeWindow, sid: string, timeoutMs?: number): Promise<RelayCmd | null> {
+  return new Promise((resolve) => {
+    const t = timeoutMs ? setTimeout(() => done(null), timeoutMs) : undefined;
+    const done = (c: RelayCmd | null) => {
+      clearTimeout(t);
+      w.onAnswered.delete(sid);
+      resolve(c);
+    };
+    w.onAnswered.set(sid, done);
+  });
+}
+
+const ASK_QUESTIONS: Extract<Pending, { kind: 'question' }>['questions'] = [
+  {
+    header: 'Database',
+    question: 'Which database should the demo service use?',
+    options: [
+      { label: 'SQLite', description: 'one file, nothing to run' },
+      { label: 'Postgres', description: 'same as production' },
+      { label: 'In-memory map', description: 'fastest, lost on restart' },
+    ],
+  },
+  {
+    header: 'Extras',
+    question: 'Which extras should I add?',
+    multi: true,
+    options: [
+      { label: 'Request logging' },
+      { label: 'Health endpoint', description: 'GET /healthz' },
+      { label: 'Rate limiting' },
+      { label: 'OpenAPI spec' },
+    ],
+  },
+];
+
+function describeAnswers(qs: typeof ASK_QUESTIONS, cmd: RelayCmd): string {
+  if (cmd.action !== 'answer') return '';
+  return qs
+    .map((q, i) => {
+      const a = cmd.answers[i];
+      const v = a.other !== undefined ? `"${a.other}"` : a.picks.map((n) => q.options[n - 1]?.label ?? `#${n}`).join(', ');
+      return `${q.question} → ${v}`;
+    })
+    .join('\n');
+}
+
+// A Claude session that asks two questions (single and multiple choice), and asks again after each answer.
+async function playAsk() {
+  const w = main;
+  const sid = S_ASK;
+  w.upsert({ id: sid, paneId: 'pane-q', workspaceId: ws3, agent: 'claude', cwd: '/tmp/demo-dialogs', title: 'Scaffold the demo service', state: 'ready', startedAt: now - 8 * 60e3, updatedAt: now - 8 * 60e3, pending: null });
+  w.add(sid, { kind: 'user', text: 'Scaffold a small demo service. Ask me what you need.' });
+  for (let round = 1; ; round++) {
+    w.add(sid, { kind: 'assistant', text: round === 1 ? 'Two choices before I start.' : 'Starting over with the same two choices (demo loop).' });
+    const call = w.add(sid, { kind: 'tool_call', callId: `ask-${round}`, tool: { name: 'AskUserQuestion', summary: '2 questions', input: { questions: ASK_QUESTIONS.map((q) => q.question) } } });
+    w.patch(sid, { state: 'waiting', detail: 'Asking 2 questions', pending: { kind: 'question', key: `ask-${round}`, questions: ASK_QUESTIONS } });
+    const cmd = await waitCmd(w, sid);
+    if (!cmd || cmd.action === 'interrupt') {
+      w.add(sid, { kind: 'tool_result', callId: call.callId, isError: true, text: 'The user declined to answer.' });
+      await sleep(15_000);
+      continue;
+    }
+    w.add(sid, { kind: 'tool_result', callId: call.callId, text: describeAnswers(ASK_QUESTIONS, cmd) });
+    w.patch(sid, { state: 'working', detail: 'Writing files', pending: null });
+    await sleep(1500);
+    w.add(sid, { kind: 'assistant', text: `Thanks. Noted:\n\n${describeAnswers(ASK_QUESTIONS, cmd).split('\n').map((l) => `- ${l}`).join('\n')}\n\n(Fake producer: nothing was written.)` });
+    w.patch(sid, { state: 'done', detail: 'Done' });
+    await sleep(20_000);
+  }
+}
+
+// A Claude session waiting on a Bash permission with the dialog's three options; asks again after each answer.
+async function playPermission() {
+  const w = main;
+  const sid = S_PERM;
+  w.upsert({ id: sid, paneId: 'pane-p', workspaceId: ws3, agent: 'claude', cwd: '/tmp/demo-dialogs', title: 'Clean the build output', state: 'ready', startedAt: now - 6 * 60e3, updatedAt: now - 6 * 60e3, pending: null });
+  w.add(sid, { kind: 'user', text: 'The build folder is stale. Clean it and rebuild.' });
+  for (let round = 1; ; round++) {
+    w.add(sid, { kind: 'assistant', text: 'Removing the old build output first.' });
+    const call = w.add(sid, { kind: 'tool_call', callId: `rm-${round}`, tool: { name: 'Bash', summary: 'rm -rf build/', input: { command: 'rm -rf build/', description: 'Remove the build output' } } });
+    w.patch(sid, {
+      state: 'waiting',
+      detail: 'Needs permission: Bash',
+      pending: {
+        kind: 'permission',
+        key: `rm-${round}`,
+        tool: 'Bash',
+        summary: 'Bash: rm -rf build/',
+        options: [
+          { n: 1, label: 'Yes' },
+          { n: 2, label: "Yes, and don't ask again for rm commands in /tmp/demo-dialogs" },
+          { n: 3, label: 'No, and tell Claude what to do differently' },
+        ],
+      },
+    });
+    const cmd = await waitCmd(w, sid);
+    if (!cmd || cmd.action === 'interrupt' || (cmd.action === 'permission' && cmd.option === 3)) {
+      w.add(sid, { kind: 'tool_result', callId: call.callId, isError: true, text: "The user doesn't want to proceed with this tool use. The tool use was rejected." });
+      if (cmd?.action !== 'interrupt') w.patch(sid, { state: 'ready', detail: 'Rejected', pending: null });
+      await sleep(15_000);
+      continue;
+    }
+    w.patch(sid, { state: 'working', detail: 'Running Bash', pending: null });
+    await sleep(800);
+    w.add(sid, { kind: 'tool_result', callId: call.callId, text: '(no output)' });
+    w.add(sid, { kind: 'assistant', text: `Removed \`build/\` (option ${cmd.action === 'permission' ? cmd.option : '?'}). Fake producer: nothing was deleted.` });
+    w.patch(sid, { state: 'done', detail: 'Done' });
+    await sleep(20_000);
+  }
+}
+
+// A question whose dialog changed on screen before Lite's next hook: the first answer comes back stale_pending,
+// and a few seconds later the new pending (new key) arrives and can be answered.
+async function playStale() {
+  const w = main;
+  const sid = S_STALE;
+  const q = (v: number): Extract<Pending, { kind: 'question' }>['questions'] => [
+    {
+      question: v === 1 ? 'Which port should the dev server use?' : 'Which port should the dev server use? (asked again)',
+      options: [{ label: '3000' }, { label: '4100' }, { label: '8080' }],
+    },
+  ];
+  w.upsert({ id: sid, paneId: 'pane-s', workspaceId: ws3, agent: 'claude', cwd: '/tmp/demo-dialogs', title: 'Pick a dev port (stale demo)', state: 'ready', startedAt: now - 4 * 60e3, updatedAt: now - 4 * 60e3, pending: null });
+  w.add(sid, { kind: 'user', text: 'Start the dev server.' });
+  for (let round = 1; ; round++) {
+    w.patch(sid, { state: 'waiting', detail: 'Asking a question', pending: { kind: 'question', key: `port-${round}-a`, questions: q(1) } });
+    w.screenKey.set(sid, `port-${round}-b`); // the screen moved on: whatever is answered now is stale
+    await new Promise<void>((resolve) => w.onRefused.set(sid, () => resolve()));
+    w.onRefused.delete(sid);
+    await sleep(5000);
+    w.screenKey.delete(sid);
+    w.patch(sid, { pending: { kind: 'question', key: `port-${round}-b`, questions: q(2) } });
+    const cmd = await waitCmd(w, sid);
+    w.patch(sid, { state: 'done', detail: 'Done', pending: null });
+    if (cmd?.action === 'answer') w.add(sid, { kind: 'assistant', text: `Dev server on port ${cmd.answers[0].other ?? q(2)[0].options[cmd.answers[0].picks[0] - 1]?.label}.` });
+    await sleep(20_000);
+  }
+}
+
 // Background churn so the tree's waiting counts and the control gate can be seen changing.
 async function churn() {
   for (let i = 0; ; i++) {
@@ -348,7 +544,7 @@ async function churn() {
     if (i % 3 === 2) {
       // A short-lived session appears and goes away again.
       const id = `demo-tmp-${i}`;
-      main.setTree([{ ...main.workspaces[0], panes: [...main.workspaces[0].panes, { id: 'pane-t', title: 'scratch', sessionIds: [id] }] }]);
+      main.setTree([{ ...main.workspaces[0], panes: [...main.workspaces[0].panes, { id: 'pane-t', title: 'scratch', sessionIds: [id] }] }, ...main.workspaces.slice(1)]);
       main.upsert({ id, paneId: 'pane-t', workspaceId: ws1, agent: 'claude', title: 'Scratch question', state: 'working', startedAt: Date.now(), updatedAt: Date.now(), pending: null });
       main.add(id, { kind: 'user', text: 'What does `2 ** 10` evaluate to?' });
       await sleep(3000);
@@ -356,7 +552,7 @@ async function churn() {
       main.patch(id, { state: 'done' });
       await sleep(8000);
       main.gone(id);
-      main.setTree([{ ...main.workspaces[0], panes: main.workspaces[0].panes.filter((p) => p.id !== 'pane-t') }]);
+      main.setTree([{ ...main.workspaces[0], panes: main.workspaces[0].panes.filter((p) => p.id !== 'pane-t') }, ...main.workspaces.slice(1)]);
     }
   }
 }
@@ -364,4 +560,7 @@ async function churn() {
 seed();
 await Promise.all([main.connect(), side.connect()]);
 void playClaude();
+void playAsk();
+void playPermission();
+void playStale();
 void churn();

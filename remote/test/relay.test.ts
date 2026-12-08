@@ -304,7 +304,11 @@ describe('subagent sessions', () => {
     v.conn.take();
     p.conn.take();
     v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'interrupt' });
-    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: false, error: 'a subagent session is read only' }]);
+    v.send({ t: 'cmd', id: 'c2', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'permission', key: 'k', option: 1 });
+    v.send({ t: 'cmd', id: 'c3', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'answer', key: 'k', answers: [{ picks: [1] }] });
+    expect(v.conn.take()).toEqual(
+      ['c1', 'c2', 'c3'].map((id) => ({ t: 'cmdResult', id, ok: false, error: 'a subagent session is read only' })),
+    );
     expect(p.conn.take()).toEqual([]);
   });
 });
@@ -524,6 +528,100 @@ describe('commands', () => {
     expect(v2.conn.take()).toEqual([]);
   });
 
+  const base = { t: 'cmd', producerId: 'dev1:env1', sessionId: 's1' } as const;
+  const permission = (id: string, over: Record<string, unknown> = {}) => ({ ...base, id, action: 'permission', key: 'k1', option: 2, ...over });
+  const answer = (id: string, over: Record<string, unknown> = {}) => ({
+    ...base,
+    id,
+    action: 'answer',
+    key: 'k1',
+    answers: [{ picks: [2] }, { picks: [1, 3] }, { picks: [], other: 'something else' }],
+    ...over,
+  });
+
+  it('forwards permission and answer with a relay id, only the fields of their action', () => {
+    const { p, v } = ready();
+    v.send(permission('c1', { text: 'ignored', answers: [{ picks: [1] }] }));
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: 's1', action: 'permission', key: 'k1', option: 2 }]);
+    v.send(answer('c2', { option: 4 }));
+    expect(p.conn.take()).toEqual([
+      { t: 'cmd', id: 'r2', sessionId: 's1', action: 'answer', key: 'k1', answers: [{ picks: [2] }, { picks: [1, 3] }, { picks: [], other: 'something else' }] },
+    ]);
+    p.send({ t: 'cmdResult', id: 'r1', ok: false, error: 'stale_pending' });
+    p.send({ t: 'cmdResult', id: 'r2', ok: true });
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c1', ok: false, error: 'stale_pending' },
+      { t: 'cmdResult', id: 'c2', ok: true },
+    ]);
+  });
+
+  it('refuses malformed permission and answer commands without forwarding them', () => {
+    const { p, v } = ready();
+    const bad = [
+      permission('p-nokey', { key: undefined }),
+      permission('p-emptykey', { key: '' }),
+      permission('p-noopt', { option: undefined }),
+      permission('p-zero', { option: 0 }),
+      permission('p-ten', { option: 10 }),
+      permission('p-frac', { option: 1.5 }),
+      answer('a-nokey', { key: undefined }),
+      answer('a-none', { answers: undefined }),
+      answer('a-empty', { answers: [] }),
+      answer('a-unanswered', { answers: [{ picks: [1] }, { picks: [] }] }),
+      answer('a-blank', { answers: [{ picks: [], other: '   ' }] }),
+      answer('a-pick0', { answers: [{ picks: [0] }] }),
+      answer('a-pick10', { answers: [{ picks: [10] }] }),
+      answer('a-manypicks', { answers: [{ picks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 1] }] }),
+      answer('a-manyq', { answers: Array.from({ length: 21 }, () => ({ picks: [1] })) }),
+      answer('a-longother', { answers: [{ picks: [], other: 'x'.repeat(2049) }] }),
+      answer('a-longbytes', { answers: [{ picks: [], other: 'é'.repeat(1025) }] }), // 2050 bytes in UTF-8
+      answer('a-badshape', { answers: [{ other: 'no picks' }] }),
+    ];
+    for (const m of bad) v.send(m);
+    expect(p.conn.take()).toEqual([]);
+    const res = v.conn.take();
+    expect(res.map((m) => m.t === 'cmdResult' && [m.id, m.ok])).toEqual(bad.map((m) => [m.id, false]));
+  });
+
+  it('accepts the limits: 20 questions, 9 picks, 2 KiB of other text', () => {
+    const { p, v } = ready();
+    v.send(answer('c1', { answers: Array.from({ length: 20 }, () => ({ picks: [1, 2, 3, 4, 5, 6, 7, 8, 9] })) }));
+    v.send(answer('c2', { answers: [{ picks: [], other: 'é'.repeat(1024) }] }));
+    expect(p.conn.take()).toHaveLength(2);
+    expect(v.conn.take()).toEqual([]);
+  });
+
+  it('gates permission and answer like prompts: control, online, rate limit', () => {
+    const { p, v } = ready(false);
+    v.send(permission('c1'));
+    v.send(answer('c2'));
+    expect(p.conn.take()).toEqual([]);
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c1', ok: false, error: expect.stringContaining('control') },
+      { t: 'cmdResult', id: 'c2', ok: false, error: expect.stringContaining('control') },
+    ]);
+    p.send({ t: 'control', control: true });
+    v.conn.take();
+    // 2 refused above count towards the limit too, as for prompts.
+    for (let i = 0; i < 8; i++) v.send(i % 2 ? permission(`k${i}`) : answer(`k${i}`));
+    expect(p.conn.take()).toHaveLength(8);
+    v.send(permission('c10'));
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c10', ok: false, error: expect.stringContaining('rate') });
+    expect(p.conn.take()).toEqual([]);
+  });
+
+  it('refuses permission and answer for an offline producer', () => {
+    const { p, v } = ready();
+    p.link.onClose();
+    v.conn.take();
+    v.send(permission('c1'));
+    v.send(answer('c2'));
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c1', ok: false, error: expect.stringContaining('offline') },
+      { t: 'cmdResult', id: 'c2', ok: false, error: expect.stringContaining('offline') },
+    ]);
+  });
+
   it('sends a command only to the producer named, and accepts its result only from that producer', () => {
     const { relay, p, v } = ready();
     const q = connectProducer(relay, 'user_a', 'dev2', 'env9');
@@ -601,5 +699,21 @@ describe('room isolation', () => {
     a.link.onClose();
     expect(vb.conn.take()).toEqual([]);
     expect(va.conn.take()).toEqual([{ t: 'offline', producerId: 'dev1:env1' }]);
+  });
+});
+
+describe('pending', () => {
+  it('keeps key and permission options, and drops a malformed options list but not the session', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    const perm = { kind: 'permission', key: 'pk', tool: 'Bash', summary: 'Bash: ls', options: [{ n: 1, label: 'Yes' }, { n: 2, label: "Yes, and don't ask again" }] };
+    const q = { kind: 'question', key: 'qk', questions: [{ question: 'Which?', multi: true, options: [{ label: 'A' }, { label: 'B' }] }] };
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm as Session['pending'] }) });
+    p.send({ t: 'session', session: session('s2', { state: 'waiting', pending: q as Session['pending'] }) });
+    p.send({ t: 'session', session: session('s3', { state: 'waiting', pending: { ...perm, options: [{ n: 12, label: 'x' }] } as Session['pending'] }) });
+    const pend = v.conn.take().map((m) => (m.t === 'fwd' && m.msg.t === 'session' ? m.msg.session.pending : 'other'));
+    expect(pend).toEqual([perm, q, { kind: 'permission', key: 'pk', tool: 'Bash', summary: 'Bash: ls' }]);
   });
 });

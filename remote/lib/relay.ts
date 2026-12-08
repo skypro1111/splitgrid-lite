@@ -347,12 +347,28 @@ export class Relay {
     if (sess.parentId !== undefined) return fail('a subagent session is read only');
     let out: RelayCmd;
     const relayId = this.newId();
-    if (msg.action === 'prompt') {
-      const text = msg.text ?? '';
-      if (!text.trim()) return fail('empty prompt');
-      out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'prompt', text };
-    } else {
-      out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'interrupt' };
+    switch (msg.action) {
+      case 'prompt': {
+        const text = msg.text ?? '';
+        if (!text.trim()) return fail('empty prompt');
+        out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'prompt', text };
+        break;
+      }
+      case 'interrupt':
+        out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'interrupt' };
+        break;
+      case 'permission':
+        if (msg.key === undefined || msg.option === undefined) return fail('permission needs key and option');
+        out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'permission', key: msg.key, option: msg.option };
+        break;
+      case 'answer': {
+        if (msg.key === undefined || !msg.answers?.length) return fail('answer needs key and answers');
+        // Each question gets option numbers or free text; whether they fit the question is Lite's call (`bad_answer`).
+        if (msg.answers.some((a) => !a.picks.length && !a.other?.trim())) return fail('every question needs an answer');
+        const answers = msg.answers.map((a) => (a.other !== undefined ? { picks: a.picks, other: a.other } : { picks: a.picks }));
+        out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'answer', key: msg.key, answers };
+        break;
+      }
     }
     room.pending.set(relayId, { viewer: v, viewerCmdId: msg.id, producerId: msg.producerId, deadline: now + this.cmdTimeoutMs });
     try {
