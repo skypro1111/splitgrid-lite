@@ -1,0 +1,554 @@
+//! SplitGrid Remote: a window's AI-agent sessions streamed to a relay as structured JSON (remote/PROTOCOL.md,
+//! the producer side), and a few commands back.
+//!
+//! Per window (= environment): its own WorkOS sign-in ([`auth`]), its switches in Settings → Remote
+//! (`remote` in native-settings.json: stream, allow control; the relay URL is one for the app), and while
+//! streaming is on, signed in and a relay is set, its own producer thread ([`client`]).
+//!
+//! Only agent sessions are sent. A session is known once a hook for it came from one of the window's panes
+//! and it is the one that pane's activity follows; what the window sends is diffed from its own state after
+//! every hook and on the existing one-second poll (layout, renames, closed panes, the activity sweep), so no
+//! mutation site needs to know about Remote. Transcripts are read by the producer thread, after hooks only.
+//!
+//! Results come back to the UI thread the way the agent receiver's requests do: one channel, and each event is
+//! routed to the window showing its environment.
+
+pub mod auth;
+pub mod client;
+pub mod messages;
+pub mod tail;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui_kit::{App, Context, Global};
+use serde_json::Value;
+
+use crate::app::AppView;
+use crate::model::store::RemoteSettings;
+use crate::secrets::SecretBox;
+use auth::AuthUser;
+use client::ToProducer;
+use messages::{Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
+
+/// Sessions kept per pane (newest first); older ones are dropped from the tree.
+const SESSIONS_PER_PANE: usize = 5;
+
+/// The producer's connection, as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ConnStatus {
+    #[default]
+    Off,
+    Connecting,
+    Connected,
+    Retrying(String),
+}
+
+/// What the background threads tell the windows.
+pub enum Event {
+    Status { env: String, producer: u64, status: ConnStatus },
+    /// The stored sign-in, read at startup or after a switch of environment.
+    User { env: String, user: Option<AuthUser> },
+    SignedIn { env: String, user: AuthUser },
+    SignedOut { env: String },
+    LoginFailed { env: String, error: String },
+    Cmd { env: String, cmd: Cmd },
+}
+
+impl Event {
+    fn env(&self) -> &str {
+        match self {
+            Event::Status { env, .. }
+            | Event::User { env, .. }
+            | Event::SignedIn { env, .. }
+            | Event::SignedOut { env }
+            | Event::LoginFailed { env, .. }
+            | Event::Cmd { env, .. } => env,
+        }
+    }
+}
+
+/// App-wide: the event channel, the data dir and the logins waiting for their callback.
+#[derive(Clone)]
+pub struct Hub {
+    events: UnboundedSender<Event>,
+    dir: PathBuf,
+    logins: Arc<Mutex<auth::Logins>>,
+}
+
+impl Global for Hub {}
+
+/// Bumped whenever Remote's saved settings or a sign-in change, so windows re-read them (once) on their poll.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn bump() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Lite's credential key, opened once (scrypt: call it off the UI thread the first time).
+static KEYS: OnceLock<Option<Arc<SecretBox>>> = OnceLock::new();
+
+fn keys(dir: &Path) -> Option<Arc<SecretBox>> {
+    KEYS.get_or_init(|| SecretBox::open(dir).inspect_err(|e| log::error!("remote: credential key: {e:#}")).ok().map(Arc::new)).clone()
+}
+
+/// Start routing events and `workos-auth://` URLs (from the app's open-URLs hook) to the windows.
+pub fn init(dir: PathBuf, mut urls: UnboundedReceiver<String>, cx: &mut App) {
+    let (tx, mut rx) = unbounded::<Event>();
+    cx.set_global(Hub { events: tx, dir, logins: Arc::default() });
+    cx.spawn(async move |cx| {
+        while let Some(ev) = rx.next().await {
+            cx.update(|cx| dispatch(ev, cx));
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Some(url) = urls.next().await {
+            cx.update(|cx| on_url(&url, cx));
+        }
+    })
+    .detach();
+}
+
+fn dispatch(ev: Event, cx: &mut App) {
+    let Some(handle) = crate::windows::window_for(ev.env(), cx) else { return };
+    let Some(view) = crate::windows::app_view(handle, cx) else { return };
+    view.update(cx, |view, cx| view.on_remote_event(ev, cx));
+}
+
+/// A URL macOS handed us: a sign-in callback, matched to its window by `state`.
+fn on_url(url: &str, cx: &mut App) {
+    let Some(cb) = auth::parse_callback(url) else {
+        log::info!("[remote] ignoring a URL that is not a sign-in callback");
+        return;
+    };
+    let hub = cx.global::<Hub>().clone();
+    let taken = hub.logins.lock().unwrap_or_else(|e| e.into_inner()).take(&cb, Instant::now());
+    let (pending, code) = match taken {
+        Ok(found) => found,
+        Err((Some(env), e)) => {
+            let error = match e {
+                auth::CallbackError::Expired => "The sign-in took too long; try again.".to_owned(),
+                auth::CallbackError::Denied(why) => format!("Sign-in was not completed ({why})."),
+                auth::CallbackError::UnknownState => "Unknown sign-in.".to_owned(),
+            };
+            let _ = hub.events.unbounded_send(Event::LoginFailed { env, error });
+            return;
+        }
+        Err((None, _)) => {
+            log::info!("[remote] ignoring a sign-in callback no window started (or already used)");
+            return;
+        }
+    };
+    cx.activate(true);
+    std::thread::spawn(move || {
+        let env = pending.env.clone();
+        let result = keys(&hub.dir).ok_or_else(|| "Lite's credential key can't be opened.".to_owned()).and_then(|k| {
+            let tokens = auth::exchange_code(&code, &pending.verifier).map_err(|e| match e {
+                auth::TokenError::Terminal(w) | auth::TokenError::Transient(w) => format!("WorkOS refused the sign-in ({w})."),
+            })?;
+            auth::store(&hub.dir, &k, &env, Some(&tokens)).map_err(|e| format!("Saving the sign-in failed: {e}"))?;
+            Ok(tokens.user)
+        });
+        bump();
+        let _ = hub.events.unbounded_send(match result {
+            Ok(user) => Event::SignedIn { env, user },
+            Err(error) => Event::LoginFailed { env, error },
+        });
+    });
+}
+
+/// This Mac's name, as the relay shows it.
+fn device_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it on success.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]).into_owned() } else { String::new() };
+    let name = name.trim_end_matches(".local").to_owned();
+    if name.is_empty() { "Mac".into() } else { name }
+}
+
+/// A session seen through the window's hooks.
+struct Known {
+    pane: String,
+    agent: String,
+    cwd: Option<String>,
+    started_at: u64,
+}
+
+struct Running {
+    id: u64,
+    env: String,
+    url: String,
+    tx: std::sync::mpsc::Sender<ToProducer>,
+    hello: Option<Value>,
+    tree: Option<Value>,
+    /// The sessions last sent, without `updatedAt`.
+    sent: HashMap<String, Value>,
+}
+
+/// A window's Remote state (on AppView).
+#[derive(Default)]
+pub struct WindowRemote {
+    /// The environment the rest is about; another one means start over.
+    env: String,
+    /// Remote's saved settings, re-read when [`GENERATION`] moves.
+    cfg: RemoteSettings,
+    cfg_gen: u64,
+    /// The signed-in WorkOS user; `user_known`: it was read (None then means not signed in).
+    pub user: Option<AuthUser>,
+    pub user_known: bool,
+    pub login_started: Option<Instant>,
+    pub login_error: Option<String>,
+    pub status: ConnStatus,
+    sessions: HashMap<String, Known>,
+    pane_sessions: HashMap<String, Vec<String>>,
+    /// Each session's transcript, as its hooks named it (checked by the producer before it is read).
+    transcripts: HashMap<String, PathBuf>,
+    /// This Mac's id, read when streaming starts.
+    device: String,
+    running: Option<Running>,
+}
+
+impl WindowRemote {
+    pub fn login_pending(&self) -> bool {
+        self.login_started.is_some_and(|t| t.elapsed() < auth::LOGIN_TTL)
+    }
+}
+
+fn now_ms() -> u64 {
+    crate::model::workspace::now_ms().max(0) as u64
+}
+
+impl AppView {
+    /// A hook from terminal `terminal` (after the activity machine took it). `antigravity`: the raw payload was
+    /// Antigravity's (before it was read as Claude's).
+    pub(crate) fn remote_on_hook(&mut self, terminal: &str, antigravity: bool, payload: &Value, cx: &mut Context<Self>) {
+        let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        // Only the session the pane follows (a nested `claude -p` reports another one).
+        if self.attention.session(terminal) != Some(sid) {
+            return;
+        }
+        let transcript = payload.get("transcript_path").and_then(Value::as_str).filter(|t| !t.is_empty());
+        let agent = if antigravity {
+            "antigravity"
+        } else if transcript.is_some_and(|t| t.contains("/.codex/")) {
+            "codex"
+        } else {
+            "claude"
+        };
+        let r = &mut self.remote;
+        if let Some(t) = transcript {
+            r.transcripts.insert(sid.to_owned(), PathBuf::from(t));
+        }
+        let known = r.sessions.entry(sid.to_owned()).or_insert_with(|| Known { pane: terminal.to_owned(), agent: agent.to_owned(), cwd: None, started_at: now_ms() });
+        known.pane = terminal.to_owned();
+        if let Some(cwd) = payload.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+            known.cwd = Some(cwd.to_owned());
+        }
+        let list = r.pane_sessions.entry(terminal.to_owned()).or_default();
+        if list.first().map(String::as_str) != Some(sid) {
+            list.retain(|s| s != sid);
+            list.insert(0, sid.to_owned());
+            for old in list.split_off(list.len().min(SESSIONS_PER_PANE)) {
+                r.sessions.remove(&old);
+            }
+        }
+        self.remote_sync(cx);
+        if let (Some(run), Some(path)) = (&self.remote.running, transcript) {
+            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path: PathBuf::from(path) });
+        }
+    }
+
+    /// Bring the producer and what it was told in line with the window (after hooks, on the poll, on events).
+    pub(crate) fn remote_sync(&mut self, cx: &mut Context<Self>) {
+        // Closed panes take their sessions with them.
+        let r = &mut self.remote;
+        r.pane_sessions.retain(|pane, list| !list.is_empty() && self.state.workspaces.iter().any(|w| w.container(pane).is_some()));
+        let kept: std::collections::HashSet<&String> = r.pane_sessions.values().flatten().collect();
+        r.sessions.retain(|id, _| kept.contains(id));
+        r.transcripts.retain(|id, _| kept.contains(id));
+
+        self.remote_reconcile(cx);
+        let Some(run) = &self.remote.running else { return };
+        let tx = run.tx.clone();
+
+        // Hello and control.
+        let device = self.remote.device.clone();
+        let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
+        let control = self.remote.cfg.env(&self.env_id).control;
+        let hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control);
+        let tree = messages::tree(&self.remote_workspaces(cx));
+        let sessions = self.remote_sessions();
+
+        let run = self.remote.running.as_mut().expect("checked");
+        match &run.hello {
+            Some(h) if *h == hello => {}
+            Some(h) if { let mut x = h.clone(); x["control"] = control.into(); x == hello } => {
+                let _ = tx.send(ToProducer::Control(control));
+                run.hello = Some(hello);
+            }
+            _ => {
+                let _ = tx.send(ToProducer::Hello(hello.clone()));
+                run.hello = Some(hello);
+            }
+        }
+        if run.tree.as_ref() != Some(&tree) {
+            let _ = tx.send(ToProducer::Tree(tree.clone()));
+            run.tree = Some(tree);
+        }
+        let now = now_ms();
+        for (id, mut s) in sessions.iter().map(|(k, v)| (k.clone(), v.clone())) {
+            if run.sent.get(&id) == Some(&s) {
+                continue;
+            }
+            run.sent.insert(id.clone(), s.clone());
+            s["updatedAt"] = now.into();
+            let _ = tx.send(ToProducer::Session(id, s));
+        }
+        let gone: Vec<String> = run.sent.keys().filter(|k| !sessions.contains_key(*k)).cloned().collect();
+        for id in gone {
+            run.sent.remove(&id);
+            let _ = tx.send(ToProducer::Gone(id));
+        }
+    }
+
+    /// The window's workspaces with their agent panes (newest session first).
+    fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
+        self.state
+            .workspaces
+            .iter()
+            .map(|ws| WorkspaceInfo {
+                id: ws.id.clone(),
+                name: ws.name.clone(),
+                cwd: ws.working_directory.clone().filter(|c| !c.is_empty()),
+                panes: ws
+                    .containers
+                    .iter()
+                    .filter_map(|c| {
+                        let ids = self.remote.pane_sessions.get(&c.id)?;
+                        Some(PaneInfo { id: c.id.clone(), title: crate::agent::terminal_cmd::label_of(c, self.process_name(&c.id)), session_ids: ids.clone() })
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Each published session's object, without `updatedAt` (added when it changes).
+    fn remote_sessions(&self) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        for ws in &self.state.workspaces {
+            for c in &ws.containers {
+                let Some(ids) = self.remote.pane_sessions.get(&c.id) else { continue };
+                let activity = self.attention.activity(&c.id);
+                for id in ids {
+                    let Some(k) = self.remote.sessions.get(id) else { continue };
+                    let current = activity.is_some_and(|a| a.session.as_deref() == Some(id.as_str()));
+                    let state = messages::state_name(activity.map_or(crate::agent::activity::State::Ready, |a| a.state), current);
+                    let detail = current.then(|| self.attention.current_detail(&c.id)).flatten();
+                    let pending = messages::pending(state, activity.filter(|_| current).and_then(|a| a.pending.as_ref()), detail);
+                    let mut s = messages::session(&SessionInfo {
+                        id: id.clone(),
+                        pane_id: c.id.clone(),
+                        workspace_id: ws.id.clone(),
+                        agent: k.agent.clone(),
+                        cwd: k.cwd.clone(),
+                        title: None,
+                        state,
+                        detail: detail.map(str::to_owned),
+                        started_at: k.started_at,
+                        updated_at: 0,
+                        pending,
+                    });
+                    s.as_object_mut().expect("object").remove("updatedAt");
+                    out.insert(id.clone(), s);
+                }
+            }
+        }
+        out
+    }
+
+    /// Start, stop or restart the producer to match the settings, the sign-in and the environment.
+    fn remote_reconcile(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        // Another environment: forget the last one's state, read this one's sign-in.
+        if self.remote.env != self.env_id {
+            self.remote_stop();
+            self.remote.env = self.env_id.clone();
+            self.remote.sessions.clear();
+            self.remote.pane_sessions.clear();
+            self.remote.transcripts.clear();
+            self.remote.user = None;
+            self.remote.user_known = false;
+            self.remote.login_started = None;
+            self.remote.login_error = None;
+            self.remote.cfg_gen = 0;
+            let (env, dir, events) = (self.env_id.clone(), hub.dir.clone(), hub.events.clone());
+            std::thread::spawn(move || {
+                let user = keys(&dir).and_then(|k| auth::load(&dir, &k, &env)).map(|a| a.user);
+                let _ = events.unbounded_send(Event::User { env, user });
+            });
+        }
+        let generation = GENERATION.load(Ordering::Relaxed);
+        if self.remote.cfg_gen != generation {
+            self.remote.cfg = self.store.settings().remote;
+            self.remote.cfg_gen = generation;
+        }
+        let url = client::producer_url(&self.remote.cfg.relay_url);
+        let wanted = self.remote.cfg.env(&self.env_id).stream && self.remote.user.is_some();
+        let keys = KEYS.get().cloned().flatten();
+        match (&self.remote.running, wanted, url, keys) {
+            (Some(run), true, Some(url), _) if run.url == url && run.env == self.env_id => {}
+            (_, true, Some(url), Some(keys)) => {
+                self.remote_stop();
+                if self.remote.device.is_empty() {
+                    self.remote.device = self.store.remote_device_id();
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let producer = client::Producer::new(id, self.env_id.clone(), url.clone(), hub.dir.clone(), keys, rx, hub.events.clone());
+                if let Err(e) = std::thread::Builder::new().name("remote-producer".into()).spawn(move || producer.run()) {
+                    log::error!("remote: starting the producer: {e}");
+                    return;
+                }
+                log::info!("[remote] env={}: streaming", self.env_id);
+                self.remote.running = Some(Running { id, env: self.env_id.clone(), url, tx, hello: None, tree: None, sent: HashMap::new() });
+                self.remote.status = ConnStatus::Connecting;
+                // What the hooks told us before: each known session's transcript.
+                for (id, k) in &self.remote.sessions {
+                    if let Some(path) = self.remote.transcripts.get(id).cloned() {
+                        let tx = &self.remote.running.as_ref().expect("just set").tx;
+                        let _ = tx.send(ToProducer::Transcript { session_id: id.clone(), agent: k.agent.clone(), path });
+                    }
+                }
+                cx.notify();
+            }
+            (Some(_), _, _, _) => {
+                self.remote_stop();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn remote_stop(&mut self) {
+        if self.remote.running.take().is_some() {
+            log::info!("[remote] env={}: stopped streaming", self.remote.env);
+        }
+        self.remote.status = ConnStatus::Off;
+    }
+
+    pub(crate) fn on_remote_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        match ev {
+            // Only the running producer's (a stopped one may still be winding down).
+            Event::Status { status, producer, .. } => {
+                if self.remote.running.as_ref().is_some_and(|r| r.id == producer) {
+                    self.remote.status = status;
+                }
+            }
+            Event::User { user, .. } => {
+                self.remote.user = user;
+                self.remote.user_known = true;
+            }
+            Event::SignedIn { user, .. } => {
+                self.remote.user = Some(user);
+                self.remote.user_known = true;
+                self.remote.login_started = None;
+                self.remote.login_error = None;
+            }
+            Event::SignedOut { .. } => {
+                self.remote.user = None;
+                self.remote.user_known = true;
+                self.remote_stop();
+            }
+            Event::LoginFailed { error, .. } => {
+                self.remote.login_started = None;
+                self.remote.login_error = Some(error);
+            }
+            Event::Cmd { cmd, .. } => self.remote_cmd(cmd, cx),
+        }
+        self.remote_sync(cx);
+        cx.notify();
+    }
+
+    /// A command from the web: gated, then typed into the session's pane; always answered.
+    fn remote_cmd(&mut self, cmd: Cmd, cx: &mut Context<Self>) {
+        let Some(run) = &self.remote.running else { return };
+        let control = self.remote.cfg.env(&self.env_id).control;
+        let published = run.sent.contains_key(&cmd.session_id);
+        let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
+        let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
+        let current = pane_id.as_deref().is_some_and(|p| self.attention.session(p) == Some(cmd.session_id.as_str()));
+        let result = messages::gate(control, published, pane.is_some(), current);
+        if let (Ok(()), Some(pane)) = (result, pane) {
+            let (text, submit) = messages::keystrokes(&cmd.action);
+            log::info!("[remote] env={}: {} into {}", self.env_id, if text.is_some() { "prompt" } else { "interrupt" }, pane_id.as_deref().unwrap_or(""));
+            pane.view.update(cx, |v, _| {
+                if let Some(t) = text {
+                    v.paste_text(t);
+                }
+                v.write_input(submit.to_vec());
+            });
+        }
+        let _ = run.tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+    }
+
+    // ── Settings → Remote's actions ─────────────────────────────────────────
+
+    /// Open the browser on WorkOS's sign-in for this window's environment.
+    pub(crate) fn remote_sign_in(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        let pkce = auth::Pkce::new();
+        hub.logins.lock().unwrap_or_else(|e| e.into_inner()).begin(&self.env_id, &pkce, Instant::now());
+        self.remote.login_started = Some(Instant::now());
+        self.remote.login_error = None;
+        cx.open_url(&auth::authorize_url(&auth::client_id(), &pkce));
+        // Settings stops showing "waiting" when the login runs out.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(auth::LOGIN_TTL).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn remote_cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(hub) = cx.try_global::<Hub>() {
+            hub.logins.lock().unwrap_or_else(|e| e.into_inner()).cancel(&self.env_id);
+        }
+        self.remote.login_started = None;
+        cx.notify();
+    }
+
+    /// Forget this environment's sign-in (and stop streaming it).
+    pub(crate) fn remote_sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        hub.logins.lock().unwrap_or_else(|e| e.into_inner()).cancel(&self.env_id);
+        self.remote.user = None;
+        self.remote.login_started = None;
+        self.remote.login_error = None;
+        self.remote_stop();
+        let (env, dir) = (self.env_id.clone(), hub.dir.clone());
+        std::thread::spawn(move || {
+            if let Some(k) = keys(&dir)
+                && let Err(e) = auth::sign_out(&dir, &k, &env)
+            {
+                log::error!("remote: forgetting the sign-in: {e:#}");
+            }
+            bump();
+        });
+        cx.notify();
+    }
+}
+
+/// The device name, read once.
+fn device_name_cached() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(device_name).clone()
+}

@@ -14,6 +14,7 @@ mod chrome;
 mod history;
 mod plugins;
 mod ptyd;
+mod remote;
 mod skills;
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,7 @@ pub enum SettingsTab {
     Skills,
     Ssh,
     Plugins,
+    Remote,
 }
 
 /// What a group header's inline field is doing.
@@ -83,6 +85,8 @@ pub struct ManagerState {
     pub(crate) plugins_draft: std::collections::BTreeMap<String, bool>,
     /// Agent integrations → browser control: the pairing code and the status tick.
     pub(crate) chrome: chrome::ChromeUi,
+    /// Settings → Remote: its staged switches and relay address (Lite-only, like `plugins_draft`).
+    pub(crate) remote: remote::RemoteDraft,
 }
 
 // ── General ──────────────────────────────────────────────────────────────────
@@ -761,6 +765,12 @@ impl AppView {
         for (id, on) in std::mem::take(&mut self.manager.plugins_draft) {
             crate::plugin::set_enabled(&id, on, cx);
         }
+        // Remote: Lite-only too; every window follows on its next poll, this one now.
+        if self.manager.remote.len() > 0 {
+            self.save_remote_draft();
+            self.remote_sync(cx);
+            cx.notify();
+        }
         let draft = std::mem::take(&mut self.manager.draft);
         if draft.is_empty() {
             return;
@@ -773,6 +783,7 @@ impl AppView {
     fn discard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.manager.draft.clear();
         self.manager.plugins_draft.clear();
+        self.discard_remote_draft(window, cx);
         self.manager.appearance.bad_color = false;
         let all = self.store.app_settings();
         self.sync_settings_controls(&all, window, cx);
@@ -962,9 +973,10 @@ impl AppView {
             SettingsTab::Skills => self.render_skills(cx),
             SettingsTab::Ssh => self.render_manager(window, cx),
             SettingsTab::Plugins => self.render_plugins(cx),
+            SettingsTab::Remote => self.render_remote(cx),
         };
 
-        let dirty = self.manager.draft.len() + self.manager.plugins_draft.len();
+        let dirty = self.manager.draft.len() + self.manager.plugins_draft.len() + self.manager.remote.len();
         // The traffic lights sit over the window's top-left corner (windows.rs).
         let lights = if window.is_fullscreen() { 20. } else { 84. };
         let header = div()
@@ -997,7 +1009,8 @@ impl AppView {
                     .child(tab_button(SettingsTab::General, "tab-general", "General", cx))
                     .child(tab_button(SettingsTab::Skills, "tab-skills", "Skills", cx))
                     .child(tab_button(SettingsTab::Ssh, "tab-ssh", "SSH Connections", cx))
-                    .child(tab_button(SettingsTab::Plugins, "tab-plugins", "Plugins", cx)),
+                    .child(tab_button(SettingsTab::Plugins, "tab-plugins", "Plugins", cx))
+                    .child(tab_button(SettingsTab::Remote, "tab-remote", "Remote", cx)),
             )
             // The empty middle drags the window, as the title strip it covers does.
             .child(div().flex_1().self_stretch().on_mouse_down(MouseButton::Left, |ev, window, _| {

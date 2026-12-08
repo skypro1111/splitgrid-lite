@@ -58,6 +58,17 @@ impl Attention {
         self.activity.get(id)?.session.as_deref()
     }
 
+    /// Terminal `id`'s turn state as its hooks left it (SplitGrid Remote reads it).
+    pub fn activity(&self, id: &str) -> Option<&TermActivity> {
+        self.activity.get(id)
+    }
+
+    /// The one-line detail of terminal `id`'s current state, when its last report was about that state.
+    pub fn current_detail(&self, id: &str) -> Option<&str> {
+        let state = self.activity.get(id)?.state;
+        self.detail.get(id).filter(|(s, _)| *s == state).and_then(|(_, d)| d.as_deref())
+    }
+
     /// Its hooks last said terminal `id`'s agent is mid-turn.
     pub fn is_working(&self, id: &str) -> bool {
         self.activity.get(id).is_some_and(|a| a.state == State::Working)

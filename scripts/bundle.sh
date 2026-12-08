@@ -76,6 +76,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <!-- SplitGrid Remote's sign-in callback (src/remote/auth.rs): WorkOS redirects to workos-auth://callback. -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.splitgrid.lite.workos-auth</string>
+      <key>CFBundleURLSchemes</key><array><string>workos-auth</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

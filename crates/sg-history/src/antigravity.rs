@@ -147,7 +147,7 @@ pub fn session_agent(file: &str) -> Option<&'static str> {
     (TRANSCRIPTS.contains(&name) && is(logs, "logs") && is(generated, ".system_generated") && is(brain, "brain")).then_some(AGENT)
 }
 
-fn tool_marker(name: &str, args: Option<&Value>) -> String {
+pub(crate) fn tool_marker(name: &str, args: Option<&Value>) -> String {
     let pick = |key: &str| string_field(args, key);
     let detail = match name {
         "run_command" => pick("toolSummary").or_else(|| pick("CommandLine")),
@@ -174,7 +174,7 @@ fn edited_file(name: &str, args: Option<&Value>, dir: Option<&str>) -> Option<St
 }
 
 /// The prompt of a USER_INPUT step: the `<USER_REQUEST>` text, or the whole content when the tag is missing.
-fn user_request(content: &str) -> String {
+pub(crate) fn user_request(content: &str) -> String {
     const OPEN: &str = "<USER_REQUEST>";
     const CLOSE: &str = "</USER_REQUEST>";
     match content.find(OPEN).map(|i| i + OPEN.len()) {

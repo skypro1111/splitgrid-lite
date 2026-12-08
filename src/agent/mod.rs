@@ -381,7 +381,8 @@ impl crate::app::AppView {
                 req.respond(json!({}));
                 // Antigravity's payloads read as Claude's; one Lite doesn't follow is dropped.
                 let mut req_body = req_body;
-                if antigravity::is_antigravity(&req_body) {
+                let from_antigravity = antigravity::is_antigravity(&req_body);
+                if from_antigravity {
                     let home = std::env::home_dir().unwrap_or_default();
                     match antigravity::normalize(&req_body, &home) {
                         Some((e, body)) => (event, req_body) = (Some(e.to_owned()), body),
@@ -397,6 +398,8 @@ impl crate::app::AppView {
                     if changed {
                         self.refresh_attention(window, cx);
                     }
+                    // SplitGrid Remote: the session, its new state and what its transcript gained.
+                    self.remote_on_hook(&terminal, from_antigravity, &req_body, cx);
                 }
             }
             "terminal" => {

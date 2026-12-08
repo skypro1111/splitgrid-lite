@@ -25,6 +25,7 @@ pub mod antigravity;
 pub mod distill;
 pub mod git_why;
 pub mod indexer;
+pub mod live;
 pub mod runtime;
 mod service;
 pub mod store;

@@ -203,7 +203,7 @@ fn tag_content(source: &str, tag: &str) -> Option<String> {
 }
 
 /// Inline wrappers that can ride along inside a real prompt.
-fn strip_inline_noise(text: &str) -> String {
+pub(crate) fn strip_inline_noise(text: &str) -> String {
     let mut out = text.to_string();
     for re in [
         r"(?s)<system-reminder>.*?</system-reminder>",
@@ -265,14 +265,14 @@ fn interpret_stored_user_text(raw: &str) -> StoredText {
     StoredText::Text
 }
 
-enum UserTextKind {
+pub(crate) enum UserTextKind {
     Prompt(String),
     Command(String),
     Notification(String),
     Ignore,
 }
 
-fn classify_user_text(raw: &str) -> UserTextKind {
+pub(crate) fn classify_user_text(raw: &str) -> UserTextKind {
     let source = js_trim(raw);
     if source.is_empty() {
         return UserTextKind::Ignore;
@@ -305,7 +305,7 @@ fn classify_user_text(raw: &str) -> UserTextKind {
     }
 }
 
-fn peer_message_body(text: &str) -> String {
+pub(crate) fn peer_message_body(text: &str) -> String {
     let lead = cached_regex_owned(format!(
         "^[{JS_WS}]*Another Claude session sent a message:[{JS_WS}]*"
     ));
@@ -332,15 +332,15 @@ pub(crate) fn string_field<'a>(input: Option<&'a Value>, key: &str) -> Option<&'
 }
 
 /// `x?.kind` where `x` must be an object holding `kind` (any JSON value, null included).
-fn origin_kind(origin: Option<&Value>) -> Option<&Value> {
+pub(crate) fn origin_kind(origin: Option<&Value>) -> Option<&Value> {
     origin?.as_object()?.get("kind")
 }
 
-fn kind_is(k: Option<&Value>, s: &str) -> bool {
+pub(crate) fn kind_is(k: Option<&Value>, s: &str) -> bool {
     k.and_then(Value::as_str) == Some(s)
 }
 
-fn user_texts(content: Option<&Value>) -> Vec<String> {
+pub(crate) fn user_texts(content: Option<&Value>) -> Vec<String> {
     match content {
         Some(Value::String(s)) => {
             if js_trim(s).is_empty() {
@@ -360,7 +360,7 @@ fn user_texts(content: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn tool_marker(name: &str, input: Option<&Value>) -> String {
+pub(crate) fn tool_marker(name: &str, input: Option<&Value>) -> String {
     let pick = |key: &str| string_field(input, key);
     let detail: Option<String> = match name {
         "Bash" | "PowerShell" => pick("description")
@@ -645,7 +645,7 @@ const SKIPPED_TYPES: [&str; 19] = [
 ];
 const TYPE_PREFIX: &[u8] = b"{\"type\":\"";
 
-fn skipped_by_prefix(line: &[u8]) -> bool {
+pub(crate) fn skipped_by_prefix(line: &[u8]) -> bool {
     let head = &line[..line.len().min(48)];
     if !head.starts_with(TYPE_PREFIX) {
         return false;

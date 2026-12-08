@@ -22,6 +22,7 @@ mod plugin;
 mod procs;
 mod quick_look;
 mod quit_signal;
+mod remote;
 mod prompts;
 mod ptyd;
 mod secrets;
@@ -126,7 +127,17 @@ fn main() {
         }
     };
 
-    application().with_assets(assets::Assets).run(move |cx| {
+    // `workos-auth://` URLs (SplitGrid Remote's sign-in callback, crate::remote): macOS may hand them over before
+    // the app has finished launching, so they wait in a channel.
+    let (url_tx, url_rx) = futures::channel::mpsc::unbounded::<String>();
+    let app = application().with_assets(assets::Assets);
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = url_tx.unbounded_send(url);
+        }
+    });
+    let remote_dir = data_dir.clone();
+    app.run(move |cx| {
         gpui_kit::init(cx);
         // A `ui-agent` development build with SPLITGRID_DEBUG_UI_AGENT=1: serve gpui-agent.
         #[cfg(feature = "ui-agent")]
@@ -198,6 +209,8 @@ fn main() {
         // Workspace history: one service for the process, resumed only when
         // consent was given earlier (app-settings.json historyEnabled).
         history::init(&shared.store, cx);
+        // SplitGrid Remote: sign-in callbacks and the producers' events, routed to the windows.
+        remote::init(remote_dir, url_rx, cx);
         windows::init(shared, requests, cx);
         // Agent notifications: the click handler, and permission when they are on.
         let all = cx.global::<windows::Shared>().store.app_settings();

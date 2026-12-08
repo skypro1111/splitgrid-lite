@@ -292,6 +292,8 @@ pub struct AppView {
     debug_layout_seen: Option<String>,
     /// Terminals' process trees and ports, and their popovers / task manager (procs/ui.rs).
     pub(crate) procs: crate::procs::ui::Procs,
+    /// SplitGrid Remote: this window's sign-in and producer (crate::remote).
+    pub(crate) remote: crate::remote::WindowRemote,
 }
 
 impl AppView {
@@ -366,6 +368,8 @@ impl AppView {
                     this.reconcile_sync_watchers(cx);
                     // Persistent terminals: session names, Settings status.
                     this.ptyd_poll(cx);
+                    // SplitGrid Remote: the layout, the activity sweep, settings saved in Settings.
+                    this.remote_sync(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -473,6 +477,7 @@ impl AppView {
             app_settings_seen: None,
             debug_layout_seen: None,
             procs: Default::default(),
+            remote: Default::default(),
         }
     }
 
@@ -583,6 +588,7 @@ impl AppView {
         let on_disk = self.store.settings();
         self.settings.enabled_plugins = on_disk.enabled_plugins;
         self.settings.open_windows = on_disk.open_windows;
+        self.settings.remote = on_disk.remote;
         if let Err(e) = self.store.save_settings(&self.settings) {
             log::error!("saving settings: {e:#}");
         }
@@ -1826,6 +1832,9 @@ impl Render for AppView {
         if self.settings_tab == Some(crate::settings::SettingsTab::General) {
             self.ensure_appearance_controls(window, cx);
             self.ensure_resume_command_field(window, cx);
+        }
+        if self.settings_tab == Some(crate::settings::SettingsTab::Remote) {
+            self.ensure_relay_field(window, cx);
         }
         if self.focus_pending && self.renaming.is_none() && self.popover.is_none() && self.editor.is_none() && self.settings_tab.is_none() && self.sync_settings.is_none() && !self.procs.overlay_open() {
             self.focus_pending = false;

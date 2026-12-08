@@ -32,8 +32,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# The browser extension's WebSocket on the agent receiver (src/agent/ext_channel.rs).
-tungstenite = "0.29"
+# The browser extension's WebSocket on the agent receiver (src/agent/ext_channel.rs), and SplitGrid Remote's
+# producer socket (src/remote/client.rs, wss through rustls, the copy ureq already brings).
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+# SplitGrid Remote (src/remote/auth.rs): the WorkOS token endpoint (already in the tree through sg-history).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 trash = "5"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util"] }
 log = "0.4"

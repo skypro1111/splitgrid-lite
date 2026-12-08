@@ -50,6 +50,43 @@ pub struct NativeSettings {
     /// Read leniently: an entry that doesn't parse is dropped, the rest of the file still loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_windows")]
     pub open_windows: Vec<SavedWindow>,
+    /// SplitGrid Remote (crate::remote): the relay, this Mac's id and each environment's switches.
+    #[serde(default, skip_serializing_if = "RemoteSettings::is_empty")]
+    pub remote: RemoteSettings,
+}
+
+/// `remote` in native-settings.json. Sign-in tokens are not here: they are sealed in their own file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSettings {
+    /// The relay's address (`wss://…`); empty: nothing is streamed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
+    /// This Mac, as the relay knows it: a random id made once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
+    /// Per environment (= window): stream its agents, allow commands from the web. Both off by default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub envs: BTreeMap<String, RemoteEnv>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEnv {
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub control: bool,
+}
+
+impl RemoteSettings {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn env(&self, env: &str) -> RemoteEnv {
+        self.envs.get(env).copied().unwrap_or_default()
+    }
 }
 
 /// One window in `openWindows`: the environment it shows and where it was.
@@ -105,6 +142,7 @@ impl Default for NativeSettings {
             ui_zoom_level: 0.,
             enabled_plugins: Vec::new(),
             open_windows: Vec::new(),
+            remote: RemoteSettings::default(),
         }
     }
 }
@@ -296,6 +334,31 @@ impl Store {
         self.save_settings(&s)
     }
 
+    /// Persist SplitGrid Remote's settings alone (read-modify-write, like the zoom level): `edit` changes them.
+    pub fn update_remote(&self, edit: impl FnOnce(&mut RemoteSettings)) -> Result<RemoteSettings> {
+        let mut s = self.settings();
+        edit(&mut s.remote);
+        s.remote.envs.retain(|_, e| *e != RemoteEnv::default());
+        self.save_settings(&s)?;
+        Ok(s.remote)
+    }
+
+    /// This Mac's remote device id, made (and saved) on first use.
+    pub fn remote_device_id(&self) -> String {
+        let id = self.settings().remote.device_id;
+        if !id.is_empty() {
+            return id;
+        }
+        let fresh = random_uuid();
+        match self.update_remote(|r| r.device_id = fresh.clone()) {
+            Ok(r) => r.device_id,
+            Err(e) => {
+                log::error!("saving the remote device id: {e:#}");
+                fresh
+            }
+        }
+    }
+
     /// Persist the open windows alone (read-modify-write: two windows never undo each other's other fields).
     pub fn save_open_windows(&self, windows: &[SavedWindow]) -> Result<()> {
         let mut s = self.settings();
@@ -305,6 +368,15 @@ impl Store {
         s.open_windows = windows.to_vec();
         self.save_settings(&s)
     }
+}
+
+/// A random (version 4) UUID.
+pub fn random_uuid() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 /// Environment ids become file names: keep them to safe characters, like SplitGrid does.
@@ -413,6 +485,30 @@ mod tests {
         let s = store.settings();
         assert_eq!(s.ui_zoom_level, 1.5);
         assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
+    }
+
+    #[test]
+    fn remote_settings_persist_per_env_and_keep_the_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.save_enabled_plugins(&["forma".into()]).unwrap();
+        assert_eq!(store.settings().remote.env("env-a"), RemoteEnv::default(), "off by default");
+        store.update_remote(|r| {
+            r.relay_url = "wss://relay.example".into();
+            r.envs.insert("env-a".into(), RemoteEnv { stream: true, control: false });
+            r.envs.insert("env-b".into(), RemoteEnv::default());
+        })
+        .unwrap();
+        let s = store.settings();
+        assert_eq!(s.enabled_plugins, ["forma"]);
+        assert_eq!(s.remote.relay_url, "wss://relay.example");
+        assert_eq!(s.remote.env("env-a"), RemoteEnv { stream: true, control: false });
+        assert!(!s.remote.envs.contains_key("env-b"), "an all-off env is not kept");
+        let id = store.remote_device_id();
+        assert_eq!((id.len(), id.as_bytes()[14]), (36, b'4'));
+        assert_eq!(store.remote_device_id(), id, "made once");
+        let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"relayUrl\"") && raw.contains("\"deviceId\""), "{raw}");
     }
 
     #[test]

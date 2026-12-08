@@ -154,7 +154,7 @@ fn is_terminal(c: &Container) -> bool {
 }
 
 /// Custom name, else the pane's label, else what runs in it (zsh, claude…).
-pub(super) fn label_of(c: &Container, process: Option<&str>) -> String {
+pub(crate) fn label_of(c: &Container, process: Option<&str>) -> String {
     c.content
         .custom_name
         .as_deref()
@@ -260,7 +260,7 @@ impl AppView {
         }
     }
 
-    pub(super) fn process_name(&self, id: &str) -> Option<&str> {
+    pub(crate) fn process_name(&self, id: &str) -> Option<&str> {
         self.panes.get(id).and_then(|p| p.process.as_ref()).map(|p| p.name.as_str())
     }
 

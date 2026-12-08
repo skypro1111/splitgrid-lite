@@ -1,0 +1,551 @@
+//! One window's producer socket: a thread that keeps `<relay>/ws/producer` open with the window's WorkOS access
+//! token, and owns what is read from disk for it (the session transcripts), so neither the network nor the files
+//! touch the UI thread.
+//!
+//! The window tells it what changed ([`ToProducer`]); it keeps the latest hello, tree and sessions and each
+//! session's tail, sends the changes while connected, and everything again after a reconnect (the relay keeps
+//! no state across restarts). Reconnects back off up to 30 s; a ping every 20 s, and a socket silent for 60 s is
+//! dropped. A relay that refuses the token is not a sign-out (only WorkOS can say that): it is retried.
+//! Commands from the relay go to the window ([`super::Event::Cmd`]), whose answer comes back as a `cmdResult`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{TcpStream, ToSocketAddrs as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::UnboundedSender;
+use serde_json::Value;
+use tungstenite::client::IntoClientRequest as _;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+use super::auth::{self, TokenError};
+use super::messages;
+use super::tail::Tail;
+use super::{ConnStatus, Event};
+use crate::secrets::SecretBox;
+
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A socket up this long counts as a good connection: the backoff starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// After the relay said another socket replaced this one (close 4000).
+const REPLACED_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// The relay's close codes (remote/PROTOCOL.md).
+const CLOSE_REPLACED: u16 = 4000;
+const PING_EVERY: Duration = Duration::from_secs(20);
+const SILENT_LIMIT: Duration = Duration::from_secs(60);
+/// How long a read waits before the thread looks at the window's messages again.
+const TICK: Duration = Duration::from_millis(250);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the window tells its producer.
+pub enum ToProducer {
+    Hello(Value),
+    Tree(Value),
+    /// A session object (upsert), by id.
+    Session(String, Value),
+    Gone(String),
+    Control(bool),
+    /// A hook came for a session: read what its transcript gained (the path already passed the gate).
+    Transcript { session_id: String, agent: String, path: PathBuf },
+    CmdResult(Value),
+}
+
+pub struct Producer {
+    /// Tells this producer's events from an earlier one's (crate::remote drops those).
+    id: u64,
+    env: String,
+    url: String,
+    dir: PathBuf,
+    keys: Arc<SecretBox>,
+    rx: Receiver<ToProducer>,
+    events: UnboundedSender<Event>,
+    hello: Option<Value>,
+    tree: Option<Value>,
+    sessions: BTreeMap<String, Value>,
+    tails: HashMap<String, Tail>,
+}
+
+enum Exit {
+    /// The window let go of its producer.
+    Stop,
+    Lost(String),
+    /// The relay closed with 4000: a newer socket of this window (another Lite on this data, a stale
+    /// connection) took over. Not fought: retried only after a long wait.
+    Replaced,
+    SignedOut(String),
+}
+
+/// `ws(s)://host[/base]/ws/producer` from what the user typed (http(s) is taken as ws(s)); None if unusable.
+pub fn producer_url(relay: &str) -> Option<String> {
+    let relay = relay.trim().trim_end_matches('/');
+    let (scheme, rest) = relay.split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "ws" | "http" => "ws",
+        "wss" | "https" => "wss",
+        _ => return None,
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || rest.contains(['?', '#', ' ']) {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}/ws/producer"))
+}
+
+impl Producer {
+    pub fn new(id: u64, env: String, url: String, dir: PathBuf, keys: Arc<SecretBox>, rx: Receiver<ToProducer>, events: UnboundedSender<Event>) -> Self {
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions: BTreeMap::new(), tails: HashMap::new() }
+    }
+
+    fn status(&self, s: ConnStatus) {
+        let _ = self.events.unbounded_send(Event::Status { env: self.env.clone(), producer: self.id, status: s });
+    }
+
+    pub fn run(mut self) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            // `hello` must be the socket's first frame: no socket before the window has said it.
+            while self.hello.is_none() {
+                match self.rx.recv() {
+                    Ok(m) => {
+                        self.apply(m);
+                    }
+                    Err(_) => return,
+                }
+            }
+            let exit = match auth::access_token(&self.dir, &self.keys, &self.env) {
+                Err(TokenError::Terminal(why)) => Exit::SignedOut(why),
+                Err(TokenError::Transient(why)) => Exit::Lost(format!("sign-in: {why}")),
+                Ok(token) => {
+                    self.status(ConnStatus::Connecting);
+                    match connect(&self.url, &token) {
+                        Ok(ws) => {
+                            self.status(ConnStatus::Connected);
+                            let up = Instant::now();
+                            let exit = self.connected(ws, token);
+                            // A relay that accepts and then closes at once must not be hammered.
+                            if up.elapsed() >= STABLE_AFTER {
+                                backoff = Duration::from_secs(1);
+                            }
+                            exit
+                        }
+                        Err(e) => Exit::Lost(e),
+                    }
+                }
+            };
+            match exit {
+                Exit::Stop => return,
+                Exit::SignedOut(why) => {
+                    log::info!("[remote] env={}: signed out ({why})", self.env);
+                    let _ = self.events.unbounded_send(Event::SignedOut { env: self.env.clone() });
+                    self.status(ConnStatus::Off);
+                    // Wait for the window to let go.
+                    while self.rx.recv().is_ok() {}
+                    return;
+                }
+                Exit::Replaced => {
+                    log::info!("[remote] env={}: replaced by a newer connection; waiting before trying again", self.env);
+                    self.status(ConnStatus::Retrying("replaced by another connection of this window".into()));
+                    if !self.idle(REPLACED_BACKOFF) {
+                        return;
+                    }
+                }
+                Exit::Lost(why) => {
+                    log::info!("[remote] env={}: {why}; retrying in {}s", self.env, backoff.as_secs());
+                    self.status(ConnStatus::Retrying(why));
+                    if !self.idle(backoff) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Wait `d` while disconnected, still following the window. False: the window let go.
+    fn idle(&mut self, d: Duration) -> bool {
+        let deadline = Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(m) => {
+                    self.apply(m);
+                }
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Take in one message; the frames to send now.
+    fn apply(&mut self, m: ToProducer) -> Vec<Value> {
+        match m {
+            ToProducer::Hello(h) => {
+                self.hello = Some(h.clone());
+                vec![h]
+            }
+            ToProducer::Tree(t) => {
+                self.tree = Some(t.clone());
+                vec![t]
+            }
+            ToProducer::Session(id, mut s) => {
+                self.with_title(&id, &mut s);
+                let new = self.sessions.insert(id.clone(), s.clone()).is_none();
+                let mut out = vec![messages::session_frame(s)];
+                // Its transcript was read before the session was announced: its items now, after it.
+                if new && let Some(tail) = self.tails.get(&id) {
+                    out.extend(messages::items_frames(&id, true, tail.backlog()));
+                }
+                out
+            }
+            ToProducer::Gone(id) => {
+                self.sessions.remove(&id);
+                self.tails.remove(&id);
+                vec![messages::gone(&id)]
+            }
+            ToProducer::Control(on) => {
+                if let Some(h) = &mut self.hello {
+                    h["control"] = on.into();
+                }
+                vec![messages::control(on)]
+            }
+            ToProducer::Transcript { session_id, agent, path } => self.read_transcript(session_id, agent, path),
+            ToProducer::CmdResult(v) => vec![v],
+        }
+    }
+
+    fn with_title(&self, id: &str, s: &mut Value) {
+        if s.get("title").is_none()
+            && let Some(t) = self.tails.get(id).and_then(Tail::title)
+        {
+            s["title"] = messages::title(t).into();
+        }
+    }
+
+    fn read_transcript(&mut self, id: String, agent: String, path: PathBuf) -> Vec<Value> {
+        // The path came from a hook (no token) and what is read leaves the machine.
+        let home = std::env::home_dir().unwrap_or_default();
+        let Some(path) = super::tail::allowed_transcript(&path, &home) else {
+            log::debug!("[remote] not reading a transcript outside the agents' folders");
+            return Vec::new();
+        };
+        let tail = match self.tails.get(&id) {
+            Some(t) if t.path() == path => self.tails.get_mut(&id).expect("present"),
+            _ => self.tails.entry(id.clone()).insert_entry(Tail::new(&id, &agent, path)).into_mut(),
+        };
+        let had_title = tail.title().is_some();
+        let announced = self.sessions.contains_key(&id);
+        let mut out = match tail.read() {
+            // Items only follow their session; until then they wait in the backlog.
+            Ok(Some((reset, items))) if announced => messages::items_frames(&id, reset, items),
+            Ok(Some(_)) => Vec::new(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                log::debug!("[remote] reading a transcript: {e}");
+                Vec::new()
+            }
+        };
+        // A title just learnt: the session again, with it.
+        let has_title = self.tails.get(&id).and_then(Tail::title).is_some();
+        if !had_title
+            && has_title
+            && let Some(mut s) = self.sessions.get(&id).cloned()
+            && s.get("title").is_none()
+        {
+            self.with_title(&id, &mut s);
+            self.sessions.insert(id.clone(), s.clone());
+            out.insert(0, messages::session_frame(s));
+        }
+        out
+    }
+
+    /// Everything, after a (re)connect: hello, tree, sessions, then each session's backlog.
+    fn snapshot(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
+        out.extend(self.sessions.values().cloned().map(messages::session_frame));
+        for (id, tail) in &self.tails {
+            if self.sessions.contains_key(id) {
+                out.extend(messages::items_frames(id, true, tail.backlog()));
+            }
+        }
+        out
+    }
+
+    fn connected(&mut self, mut ws: WebSocket<MaybeTlsStream<TcpStream>>, mut token: String) -> Exit {
+        // Let go while connecting (a newer producer may have this window's socket already): send nothing.
+        loop {
+            match self.rx.try_recv() {
+                Ok(m) => {
+                    self.apply(m);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return Exit::Stop;
+                }
+            }
+        }
+        for frame in self.snapshot() {
+            if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                return Exit::Lost(format!("send: {e}"));
+            }
+        }
+        let (mut last_ping, mut last_heard) = (Instant::now(), Instant::now());
+        let mut next_refresh_try = Instant::now();
+        loop {
+            // The window's news.
+            loop {
+                match self.rx.try_recv() {
+                    Ok(m) => {
+                        for frame in self.apply(m) {
+                            if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                                return Exit::Lost(format!("send: {e}"));
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Exit::Stop;
+                    }
+                }
+            }
+            // The relay's (waits up to TICK).
+            match ws.read() {
+                Ok(Message::Text(t)) => {
+                    last_heard = Instant::now();
+                    self.incoming(t.as_str(), &mut ws);
+                }
+                Ok(Message::Close(Some(f))) if u16::from(f.code) == CLOSE_REPLACED => return Exit::Replaced,
+                Ok(Message::Close(f)) => return Exit::Lost(format!("closed by the relay{}", f.map(|f| format!(": {} {}", f.code, f.reason)).unwrap_or_default())),
+                Ok(_) => last_heard = Instant::now(),
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Exit::Lost(format!("read: {e}")),
+            }
+            let now = Instant::now();
+            if now.duration_since(last_heard) > SILENT_LIMIT {
+                return Exit::Lost("the relay went silent".into());
+            }
+            if now.duration_since(last_ping) > PING_EVERY {
+                last_ping = now;
+                if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+                    return Exit::Lost(format!("ping: {e}"));
+                }
+            }
+            // Keep the sign-in fresh: the refresh token rotates, and an access token is short-lived.
+            if now >= next_refresh_try && auth::needs_refresh(&token, unix_secs()) {
+                match auth::access_token(&self.dir, &self.keys, &self.env) {
+                    Ok(t) => token = t,
+                    Err(TokenError::Terminal(why)) => {
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Exit::SignedOut(why);
+                    }
+                    Err(TokenError::Transient(why)) => {
+                        log::info!("[remote] env={}: refresh failed ({why}), retrying", self.env);
+                        next_refresh_try = now + Duration::from_secs(30);
+                    }
+                }
+            }
+            match ws.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Exit::Lost(format!("flush: {e}")),
+            }
+        }
+    }
+
+    fn incoming(&mut self, text: &str, ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if v.get("t").and_then(Value::as_str) != Some("cmd") {
+            return;
+        }
+        match messages::parse_cmd(&v) {
+            Ok(cmd) => {
+                let _ = self.events.unbounded_send(Event::Cmd { env: self.env.clone(), cmd });
+            }
+            Err((Some(id), why)) => {
+                let _ = ws.send(Message::text(messages::cmd_result(&id, Err(why)).to_string()));
+            }
+            Err((None, _)) => {}
+        }
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn tcp_of(s: &MaybeTlsStream<TcpStream>) -> Option<&TcpStream> {
+    match s {
+        MaybeTlsStream::Plain(t) => Some(t),
+        MaybeTlsStream::Rustls(t) => Some(t.get_ref()),
+        _ => None,
+    }
+}
+
+/// Open the producer socket with the bearer token. Err: why, for the status line (never the token).
+pub fn connect(url: &str, token: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let mut req = url.into_client_request().map_err(|e| format!("bad relay address: {e}"))?;
+    let auth = format!("Bearer {token}").parse().map_err(|_| "unusable token".to_owned())?;
+    req.headers_mut().insert("Authorization", auth);
+    let uri = req.uri().clone();
+    let host = uri.host().ok_or("bad relay address")?.trim_matches(['[', ']']).to_owned();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
+    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("{host}:{port}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
+    let (ws, _) = tungstenite::client_tls_with_config(req, tcp, None, None).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => format!("the relay refused: HTTP {}", resp.status().as_u16()),
+        tungstenite::HandshakeError::Failure(e) => e.to_string(),
+        tungstenite::HandshakeError::Interrupted(_) => "handshake timed out".to_owned(),
+    })?;
+    if let Some(t) = tcp_of(ws.get_ref()) {
+        t.set_read_timeout(Some(TICK)).map_err(|e| e.to_string())?;
+    }
+    Ok(ws)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn relay_addresses() {
+        assert_eq!(producer_url("wss://relay.example.com/").as_deref(), Some("wss://relay.example.com/ws/producer"));
+        assert_eq!(producer_url("https://relay.example.com/sg").as_deref(), Some("wss://relay.example.com/sg/ws/producer"));
+        assert_eq!(producer_url("http://127.0.0.1:3000").as_deref(), Some("ws://127.0.0.1:3000/ws/producer"));
+        assert_eq!(producer_url(""), None);
+        assert_eq!(producer_url("relay.example.com"), None);
+        assert_eq!(producer_url("ftp://x"), None);
+        assert_eq!(producer_url("wss://"), None);
+    }
+
+    /// Items never go out before their session; a session announced after its transcript was read brings them.
+    #[test]
+    fn items_follow_their_session() {
+        // The path gate is tested in tail_tests; here the tail is fed directly.
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the reconnect loop" } }).to_string() + "\n").unwrap();
+        let mut tail = Tail::new("s1", "claude", path);
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let kinds: Vec<&str> = frames.iter().map(|f| f["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session", "items"]);
+        assert_eq!((frames[1]["reset"].as_bool(), frames[1]["items"].as_array().unwrap().len()), (Some(true), 1));
+        assert_eq!(frames[0]["session"]["title"], "Fix the reconnect loop", "the title from the transcript");
+        // Already announced: an update is the session alone.
+        assert_eq!(p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" }))).len(), 1);
+        let snapshot: Vec<String> = p.snapshot().iter().map(|f| f["t"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(snapshot, ["session", "items"]);
+    }
+
+    /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.
+    #[test]
+    fn wss_against_a_plain_socket_fails_without_a_panic() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let err = connect(&format!("wss://127.0.0.1:{port}/ws/producer"), "t").unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    /// Against a local plain relay: the bearer token, the snapshot in order, a command out and its result back.
+    #[test]
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+    fn a_session_over_a_local_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut auth = None;
+            let mut ws = tungstenite::accept_hdr(stream, |req: &tungstenite::handshake::server::Request, resp| {
+                auth = req.headers().get("authorization").map(|h| h.to_str().unwrap().to_owned());
+                Ok(resp)
+            })
+            .unwrap();
+            let mut got = Vec::new();
+            while got.len() < 3 {
+                if let Message::Text(t) = ws.read().unwrap() {
+                    got.push(serde_json::from_str::<Value>(t.as_str()).unwrap());
+                }
+            }
+            ws.send(Message::text(json!({ "t": "cmd", "id": "k1", "sessionId": "s1", "action": "interrupt" }).to_string())).unwrap();
+            ws.send(Message::text(json!({ "t": "cmd", "id": "k2", "sessionId": "s1", "action": "dance" }).to_string())).unwrap();
+            loop {
+                if let Message::Text(t) = ws.read().unwrap() {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["t"] == "cmdResult" {
+                        got.push(v);
+                        if got.len() == 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            seen_tx.send((auth, got)).unwrap();
+            // Open until the producer has been let go.
+            let _ = done_rx.recv();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, mut erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), format!("ws://127.0.0.1:{port}/ws/producer"), dir.path().into(), keys, rx, etx);
+        p.apply(ToProducer::Hello(messages::hello("d", "Mac", "env-a", "Work", true)));
+        p.apply(ToProducer::Tree(json!({ "t": "tree", "workspaces": [] })));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let ws = connect(&p.url, "tok-123").unwrap();
+        use base64::Engine as _;
+        let token = format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":99999999999}"#));
+        let runner = std::thread::spawn(move || matches!(p.connected(ws, token), Exit::Stop));
+
+        // The window answers the command it is handed.
+        let cmd = futures::executor::block_on(futures::StreamExt::next(&mut erx)).unwrap();
+        let Event::Cmd { env, cmd } = cmd else { panic!("expected a command") };
+        assert_eq!((env.as_str(), cmd.id.as_str(), &cmd.action), ("env-a", "k1", &messages::Action::Interrupt));
+        tx.send(ToProducer::CmdResult(messages::cmd_result("k1", Ok(())))).unwrap();
+
+        let (auth, got) = seen_rx.recv().unwrap();
+        assert_eq!(auth.as_deref(), Some("Bearer tok-123"));
+        let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["hello", "tree", "session", "cmdResult", "cmdResult"]);
+        let results: Vec<(&str, bool)> = got[3..].iter().map(|v| (v["id"].as_str().unwrap(), v["ok"].as_bool().unwrap())).collect();
+        assert!(results.contains(&("k2", false)) && results.contains(&("k1", true)), "{results:?}");
+        drop(tx);
+        assert!(runner.join().unwrap(), "letting go of the producer stops it");
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+}
