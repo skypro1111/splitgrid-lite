@@ -9,7 +9,8 @@ Lite window (producer)          Relay (remote/, one Node process)            Bro
 ──────────────────────          ─────────────────────────────────            ────────────────
 WorkOS PKCE login, per window   /ws/producer  Bearer WorkOS access token      Next.js UI, AuthKit login
   (loopback redirect)           room = token `sub`                            (sealed `wos-session` cookie)
-WS out to relay           ──►   keeps per-room state + backlog          ──►   /ws/viewer (same cookie)
+WS out to relay           ──►   keeps per-room state + backlog          ──►   /ws/viewer (same cookie, or
+                                                                              Bearer token from a native app)
                           ◄──   forwards commands                       ◄──   chat input, interrupt
 ```
 
@@ -27,9 +28,21 @@ compatible). Every message from Lite carries no secrets: no tokens, no email fro
 on a bigger one; binary frames close it with 4400. Lite splits `items` so each frame stays under 1 MiB: the
 first frame of a resync carries `reset: true`, the following ones don't.
 
-**Auth and close codes:** a producer's token (and a viewer's session cookie) is checked once, when the socket
-opens; a refused upgrade is an HTTP 401 (no/invalid/expired token), 403 (user not in `ALLOWED_USER_IDS`, or a
-viewer `Origin` other than the relay's own) or 503 (WorkOS keys unreachable). On an open socket the relay
+**Auth and close codes:** a producer's token (and a viewer's session cookie or bearer token) is checked once,
+when the socket opens; a refused upgrade is an HTTP 401 (no/invalid/expired token), 403 (user not in
+`ALLOWED_USER_IDS`, or a cookie viewer's `Origin` other than the relay's own) or 503 (WorkOS keys unreachable).
+A viewer authenticates one of two ways:
+- **Cookie** (the web page): the sealed `wos-session` cookie, and the `Origin` must be the relay's own
+  (`PUBLIC_URL`, or the `Host` header without it), against cross-site WebSocket hijacking.
+- **Bearer** (a native client such as the iPhone app): `Authorization: Bearer <WorkOS access token>`, obtained by
+  PKCE from the same WorkOS client as Lite's. It is verified exactly like a producer's token (same verifier, same
+  `ALLOWED_USER_IDS`), and the `Origin` check is skipped: a browser cannot set headers on a WebSocket, so a
+  cross-site page can't use this path. When the header is present it alone decides: a malformed one (not
+  `Bearer <token>`) is a 401 and the cookie is never tried.
+
+With `DEV_FAKE_AUTH=1` (development only) the checks are bypassed: a producer's `Bearer dev:<user>` joins room
+`<user>`, a cookie viewer from the relay's own origin joins `dev-user`, and a bearer viewer joins `dev-user` with
+any well-formed token (or `<user>` for `dev:<user>`), so the iOS simulator can use a local dev relay. On an open socket the relay
 closes with 4400 (protocol error, e.g. a message before `hello`) or 4000 (replaced: the same `producerId`
 connected again on a newer socket). The relay pings every 30 s and drops sockets that stop answering.
 
@@ -245,6 +258,9 @@ Lite reads the permission options from the pane's screen (the numbered rows unde
 without them the web offers Yes (1) and No (Esc).
 
 ## Viewer ↔ relay
+
+A viewer is the web page (session cookie + own `Origin`) or a native app (`Authorization: Bearer <WorkOS access
+token>`, no `Origin` needed); see *Auth and close codes* above. Both get the same frames.
 
 Relay → viewer:
 

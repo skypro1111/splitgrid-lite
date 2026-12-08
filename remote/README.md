@@ -5,7 +5,7 @@ sends prompts, interrupts and answers to Claude Code's permission prompts and qu
 serves the Next.js UI and both WebSockets; the wire protocol is in [PROTOCOL.md](PROTOCOL.md).
 
 ```
-Lite window ──/ws/producer (Bearer WorkOS access token)──► relay (server.ts) ──/ws/viewer (session cookie)──► browser
+Lite window ──/ws/producer (Bearer WorkOS access token)──► relay (server.ts) ──/ws/viewer (session cookie, or Bearer)──► browser / iPhone app
 ```
 
 ## Auth
@@ -17,6 +17,9 @@ Lite window ──/ws/producer (Bearer WorkOS access token)──► relay (serv
   `WORKOS_COOKIE_PASSWORD` (iron-session, as AuthKit does) and verifies the access token inside against WorkOS JWKS.
   A refused upgrade gets an HTTP 401/403; the page then calls `/api/session` (which refreshes the cookie through
   `proxy.ts`) and reconnects, or shows "Signed out".
+  A native client (the iPhone app) sends `Authorization: Bearer <WorkOS access token>` instead (PKCE against the
+  same WorkOS client, as Lite does); it is verified like a producer's token and needs no `Origin`, since browsers
+  can't set headers on a WebSocket. A malformed bearer gets a 401 and the cookie is not tried.
 - **`/ws/producer`**: `Authorization: Bearer <WorkOS access token>`, verified against the JWKS of the client named
   in its `iss` (must be `WORKOS_CLIENT_ID` or in `ACCEPTED_TOKEN_CLIENT_IDS`). Only user access tokens count.
 - In both, the room is the token's `sub`, and `ALLOWED_USER_IDS` must list it (required unless
@@ -49,6 +52,8 @@ npm run fake-producer                         # second terminal: two fake window
 ```
 
 `DEV_FAKE_AUTH` only works with `NODE_ENV=development` (what `npm run dev` sets); `npm start` ignores it.
+In that mode a bearer viewer (e.g. the iOS simulator) is let in as `dev-user` with any token (`dev:<user>` picks
+the room, as for producers).
 
 ## Scripts
 

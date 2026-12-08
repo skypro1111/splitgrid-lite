@@ -1,7 +1,10 @@
 // Authentication of the two WebSockets (used by server.ts; Node only).
 //  - producer: `Authorization: Bearer <WorkOS access token>` from a Lite window.
 //  - viewer:   the AuthKit session cookie (`wos-session`), unsealed with WORKOS_COOKIE_PASSWORD; the access token
-//              inside it is verified the same way as a producer's. The room is the token's `sub` in both cases.
+//              inside it is verified the same way as a producer's, and the Origin must be our own page.
+//              A native client (the iPhone app) sends `Authorization: Bearer <WorkOS access token>` instead; that
+//              path skips the Origin check, since a browser can't set headers on a WebSocket.
+//  The room is the token's `sub` in every case.
 import type { IncomingMessage } from 'node:http';
 import { unsealData } from 'iron-session';
 import { createRemoteJWKSet, decodeJwt, errors, jwtVerify, type JWTPayload } from 'jose';
@@ -145,6 +148,14 @@ export async function authenticateProducer(req: IncomingMessage, deps: AuthDeps)
 }
 
 export async function authenticateViewer(req: IncomingMessage, deps: AuthDeps): Promise<VerifiedToken> {
+  // A bearer header decides the path: a malformed one is refused, never retried with the cookie.
+  if (req.headers.authorization !== undefined) {
+    const token = bearerToken(req.headers.authorization);
+    if (!token) throw new AuthError('invalid', 'malformed bearer token');
+    if (deps.config.fakeAuth) return { userId: (token.startsWith('dev:') && token.slice(4)) || DEV_FAKE_USER };
+    const { userId } = await deps.verify(token);
+    return gate(userId, deps);
+  }
   if (!originAllowed(req, deps.config.publicUrl)) throw new AuthError('origin', 'origin not allowed');
   if (deps.config.fakeAuth) return { userId: DEV_FAKE_USER };
   const sealed = readCookie(req.headers.cookie, deps.config.cookieName);
