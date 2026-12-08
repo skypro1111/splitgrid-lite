@@ -1,0 +1,117 @@
+import Foundation
+
+// The composer's slash-command menu (PROTOCOL.md `commands`): what is typed, what matches, what a pick fills in.
+// A port of remote/lib/slash.ts.
+
+/// The text after a leading `/` while the command name is still being typed (no whitespace yet), else nil.
+public func slashQuery(_ draft: String) -> String? {
+    guard draft.hasPrefix("/") else { return nil }
+    let q = draft.dropFirst()
+    return q.contains(where: \.isWhitespace) ? nil : String(q)
+}
+
+/// Commands whose name contains `query` (case-insensitive): prefix matches first, each group in list order.
+public func filterCommands(_ list: [SlashCommand], _ query: String) -> [SlashCommand] {
+    let q = query.lowercased()
+    if q.isEmpty { return list }
+    var prefix: [SlashCommand] = []
+    var inner: [SlashCommand] = []
+    for c in list {
+        let n = c.name.lowercased()
+        if n.hasPrefix(q) { prefix.append(c) } else if n.contains(q) { inner.append(c) }
+    }
+    return prefix + inner
+}
+
+/// The draft after picking `c`: `/name` replaces the typed name (or goes in front of a draft without one), with a
+/// trailing space when the command takes arguments.
+public func pickCommand(_ draft: String, _ c: SlashCommand) -> String {
+    let takesArgs = c.args != nil && c.args != ""
+    let head = "/\(c.name)\(takesArgs ? " " : "")"
+    if !draft.hasPrefix("/") {
+        let trimmed = jsTrim(draft)
+        return trimmed.isEmpty ? head : "\(head)\(takesArgs ? "" : " ")\(String(draft.drop(while: \.isWhitespace)))"
+    }
+    let rest = draft.dropFirst().drop(while: { !$0.isWhitespace }).drop(while: \.isWhitespace)
+    return rest.isEmpty ? head : "/\(c.name) \(rest)"
+}
+
+/// Short label of a command's source.
+public func sourceLabel(_ s: String) -> String { s.isEmpty ? "other" : String(s.prefix(12)) }
+
+// ── /resume: the second-level list of earlier sessions (PROTOCOL.md `resumable`) ──
+
+/// The built-in that opens an earlier session; offered even when an older producer's list lacks it.
+public let resumeCommand = SlashCommand(
+    name: "resume", description: "Resume an earlier session of this project", source: "builtin", args: "[session]")
+
+/// `commands`, with `/resume` added (in name order) when there is a resumable list and the commands lack it.
+public func withResume(_ commands: [SlashCommand], _ resumable: [Resumable]?) -> [SlashCommand] {
+    guard resumable != nil, !commands.contains(where: { $0.name == resumeCommand.name }) else { return commands }
+    var out = commands
+    // JS compares strings by UTF-16 code units.
+    if let i = commands.firstIndex(where: { utf16Less(resumeCommand.name, $0.name) }) {
+        out.insert(resumeCommand, at: i)
+    } else {
+        out.append(resumeCommand)
+    }
+    return out
+}
+
+func utf16Less(_ a: String, _ b: String) -> Bool { a.utf16.lexicographicallyPrecedes(b.utf16) }
+
+/// The filter typed after `/resume ` (trimmed; "" right after the space), else nil.
+public func resumeQuery(_ draft: String) -> String? {
+    guard draft.hasPrefix("/resume") else { return nil }
+    let rest = draft.dropFirst("/resume".count)
+    guard let first = rest.first, first.isWhitespace else { return nil }
+    return jsTrim(String(rest.dropFirst()))
+}
+
+/// Entries whose title contains `query` (case-insensitive), or whose id starts with it (a pasted id); list order.
+public func filterResumable(_ list: [Resumable], _ query: String) -> [Resumable] {
+    let q = query.lowercased()
+    if q.isEmpty { return list }
+    return list.filter { $0.title.lowercased().contains(q) || $0.id.lowercased().hasPrefix(q) }
+}
+
+/// The prompt that opens `r`.
+public func resumePrompt(_ r: Resumable) -> String { "/resume \(r.id)" }
+
+/// "just now", "5 min ago", "3 h ago" (today), "yesterday", "4 days ago", then "Mar 5" / "Mar 5, 2024". Local time.
+public func relativeTime(_ ts: Double, now: Double, calendar: Calendar = .current) -> String {
+    let diff = now - ts
+    if diff < 60_000 { return "just now" }
+    if diff < 3_600_000 { return "\(Int(diff / 60_000)) min ago" }
+    let a = calendar.startOfDay(for: Date(timeIntervalSince1970: ts / 1000))
+    let b = calendar.startOfDay(for: Date(timeIntervalSince1970: now / 1000))
+    let days = calendar.dateComponents([.day], from: a, to: b).day ?? 0
+    if days <= 0 { return "\(Int(diff / 3_600_000)) h ago" }
+    if days == 1 { return "yesterday" }
+    if days < 7 { return "\(days) days ago" }
+    let d = Date(timeIntervalSince1970: ts / 1000)
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US")
+    f.calendar = calendar
+    f.timeZone = calendar.timeZone
+    let sameYear = calendar.component(.year, from: d) == calendar.component(.year, from: Date(timeIntervalSince1970: now / 1000))
+    f.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
+    return f.string(from: d)
+}
+
+/// The tree's short age: "now", "5m", "3h", "2d".
+public func shortAge(_ ms: Double, now: Double) -> String {
+    let d = max(0, Int(((now - ms) / 1000).rounded()))
+    if d < 45 { return "now" }
+    if d < 3600 { return "\(Int((Double(d) / 60).rounded()))m" }
+    if d < 86400 { return "\(Int((Double(d) / 3600).rounded()))h" }
+    return "\(Int((Double(d) / 86400).rounded()))d"
+}
+
+private let agentNames = ["claude": "Claude Code", "antigravity": "Antigravity", "codex": "Codex"]
+
+/// "Claude Code", "Antigravity", "Codex", else the agent capitalized.
+public func agentLabel(_ a: String) -> String {
+    if let n = agentNames[a] { return n }
+    return a.isEmpty ? "Agent" : a.prefix(1).uppercased() + a.dropFirst()
+}

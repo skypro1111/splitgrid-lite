@@ -1,0 +1,254 @@
+import SplitGridKit
+import SwiftUI
+
+let actionWord: [CmdAction: String] = [
+    .prompt: "Prompt", .interrupt: "Interrupt", .permission: "Permission answer", .answer: "Answer", .spawn: "New agent",
+    .close: "Close pane", .wsCreate: "New workspace", .wsRename: "Rename", .wsFolder: "Set folder", .wsClose: "Close workspace",
+    .wsActivate: "Make active", .listDir: "List folder",
+]
+
+/// The prompt field with send and interrupt, and the slash-command menu with `/resume`'s list of earlier sessions.
+struct Composer: View {
+    @Environment(AppModel.self) private var model
+    let producer: ProducerState
+    let session: Session
+    let sel: Selection
+    let canControl: Bool
+    let why: String?
+    let composerErr: CmdState?
+    let working: Bool
+
+    @State private var draft = ""
+    /// The menu was opened with the "/" button on a draft that doesn't start with "/".
+    @State private var forced = false
+    /// The draft the menu was closed on; the next edit opens it again.
+    @State private var dismissed: String?
+    @FocusState private var focused: Bool
+
+    private var resumable: [Resumable]? { producer.resumable?[session.id] }
+    private var commands: [SlashCommand] { withResume(producer.commands?[session.id] ?? [], resumable) }
+
+    var body: some View {
+        let commands = self.commands
+        let hasResume = commands.contains { $0.name == resumeCommand.name }
+        let rq = hasResume ? resumeQuery(draft) : nil
+        let resumeOpen = canControl && rq != nil && dismissed != draft
+        let query = slashQuery(draft) ?? (forced ? "" : nil)
+        let matches = query.map { filterCommands(commands, $0) } ?? []
+        let menuOpen = canControl && !resumeOpen && !matches.isEmpty && dismissed != draft
+        let lastPrompt = model.lastCmd(for: sel)
+        let sending = lastPrompt?.state.state == .pending && lastPrompt?.state.action == .prompt
+
+        VStack(spacing: 0) {
+            if menuOpen {
+                SlashMenu(items: matches) { pick($0) }
+            } else if resumeOpen {
+                ResumeMenu(items: filterResumable(resumable ?? [], rq ?? ""), total: resumable?.count, query: rq ?? "") { pickResume($0) }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if let why { Label(why, systemImage: "eye").font(.footnote).foregroundStyle(.secondary) }
+                if let e = composerErr {
+                    StatusLine(kind: .error("\(actionWord[e.action] ?? "Command") failed: \(cmdErrorText(e.error))"))
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    if !commands.isEmpty {
+                        Button {
+                            if menuOpen || resumeOpen {
+                                dismissed = draft
+                            } else {
+                                if draft.isEmpty { draft = "/" } else if !draft.hasPrefix("/") { forced = true }
+                                dismissed = nil
+                                focused = true
+                            }
+                        } label: {
+                            Text("/").font(.title3.monospaced().weight(.semibold)).frame(width: 36, height: 36)
+                                .background(Circle().fill(menuOpen || resumeOpen ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canControl)
+                        .accessibilityLabel("Slash commands")
+                    }
+                    TextField(
+                        canControl ? "Message \(agentLabel(session.agent))…" : "Sending is disabled", text: $draft, axis: .vertical
+                    )
+                    .lineLimit(1...6)
+                    .focused($focused)
+                    .disabled(!canControl)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(Color.secondary.opacity(0.12)))
+                    .onChange(of: draft) { _, _ in forced = false }
+                    .accessibilityLabel("Prompt")
+                    Button {
+                        model.sendFromChat(.interrupt, sel)
+                    } label: {
+                        Image(systemName: "stop.fill").font(.body.weight(.bold)).frame(width: 36, height: 36)
+                            .foregroundStyle(working ? .white : .red)
+                            .background(Circle().fill(working ? Color.red : Color.red.opacity(0.15)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canControl)
+                    .accessibilityLabel("Interrupt (Esc)")
+                    Button(action: submit) {
+                        Group {
+                            if sending { ProgressView().tint(.white) } else { Image(systemName: "arrow.up").font(.body.weight(.bold)) }
+                        }
+                        .frame(width: 36, height: 36)
+                        .foregroundStyle(.white)
+                        .background(Circle().fill(canControl && !jsTrim(draft).isEmpty ? Color.accentColor : Color.secondary.opacity(0.4)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canControl || jsTrim(draft).isEmpty)
+                    .accessibilityLabel("Send")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(.bar)
+        .onAppear {
+            if let d = model.debugDraft {
+                draft = d
+                model.debugDraft = nil
+            }
+        }
+    }
+
+    private func jsTrim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func submit() {
+        let text = jsTrim(draft)
+        guard !text.isEmpty, canControl else { return }
+        // A bare `/resume` would open Claude Code's picker dialog in the pane, which can't be driven from here.
+        if text == "/resume" && commands.contains(where: { $0.name == resumeCommand.name }) { return }
+        if model.sendFromChat(.prompt(text: text), sel) != nil {
+            draft = ""
+            dismissed = nil
+        }
+    }
+
+    private func pick(_ c: SlashCommand) {
+        // `/resume` goes on to its list of sessions instead of closing the menu.
+        let resume = c.name == resumeCommand.name
+        var next = pickCommand(draft, c)
+        if resume && !next.contains(where: \.isWhitespace) { next += " " }
+        draft = next
+        dismissed = resume ? nil : next
+        forced = false
+        focused = true
+    }
+
+    private func pickResume(_ r: Resumable) {
+        guard canControl else { return }
+        if model.sendFromChat(.prompt(text: resumePrompt(r)), sel) != nil {
+            draft = ""
+            dismissed = nil
+        }
+    }
+}
+
+struct SlashMenu: View {
+    let items: [SlashCommand]
+    let onPick: (SlashCommand) -> Void
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(items) { c in
+                    Button {
+                        onPick(c)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("/\(c.name)").font(.callout.monospaced().weight(.semibold))
+                                if let a = c.args { Text(a).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                                Spacer()
+                                Text(sourceLabel(c.source)).font(.caption2.weight(.semibold)).foregroundStyle(sourceColor(c.source))
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(sourceColor(c.source).opacity(0.12), in: Capsule())
+                            }
+                            if let d = c.description { Text(d).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider().padding(.leading, 14)
+                }
+            }
+        }
+        .frame(maxHeight: 260)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityLabel("Slash commands")
+    }
+
+    private func sourceColor(_ s: String) -> Color {
+        switch s {
+        case "builtin": .gray
+        case "user": .blue
+        case "project": .green
+        case "plugin": .purple
+        default: .secondary
+        }
+    }
+}
+
+/// `/resume`'s second level: the project's earlier sessions, newest first. Picking one sends `/resume <id>`.
+struct ResumeMenu: View {
+    let items: [Resumable]
+    /// Entries before filtering; nil: the window sent no list.
+    let total: Int?
+    let query: String
+    let onPick: (Resumable) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("/resume").font(.callout.monospaced().weight(.semibold))
+                Text("Earlier sessions in this project").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            Divider()
+            if (total ?? 0) == 0 {
+                Text("No earlier sessions in this project").font(.footnote).foregroundStyle(.secondary).padding(14)
+            } else if items.isEmpty {
+                Text("No earlier session matches “\(query)”").font(.footnote).foregroundStyle(.secondary).padding(14)
+            }
+            ScrollView {
+                TimelineView(.periodic(from: .now, by: 60)) { ctx in
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(items) { r in
+                            Button {
+                                onPick(r)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(r.title.isEmpty ? r.id : r.title).font(r.title.isEmpty ? .callout.monospaced() : .callout).lineLimit(2)
+                                    HStack(spacing: 8) {
+                                        Text(relativeTime(r.updatedAt, now: ctx.date.timeIntervalSince1970 * 1000))
+                                        if let n = r.prompts { Text("\(n) \(n == 1 ? "prompt" : "prompts")") }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider().padding(.leading, 14)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: 300)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityLabel("Earlier sessions")
+    }
+}

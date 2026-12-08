@@ -1,0 +1,96 @@
+# SplitGrid for iPhone
+
+A native SwiftUI viewer for SplitGrid Remote. It does what the web viewer in `../remote` does: it lists your windows,
+workspaces, panes and agent sessions, shows a session's chat, and lets you send prompts, interrupt, answer permission
+prompts and questions, run slash commands and `/resume`, start agents, close panes, and manage workspaces. It speaks
+protocol v1 (`../remote/PROTOCOL.md`) to the relay at `wss://<relay>/ws/viewer`.
+
+- `SplitGridKit/`: a Swift package with no UI. It holds the protocol models and lenient decoding, the view-state
+  reducer and tree, the ports of the web viewer's helpers (answers, tasks, slash menu, resume, paths, markdown),
+  WorkOS sign-in (PKCE, token refresh, Keychain store) and the relay WebSocket client. All tests are here.
+- `App/`: the SwiftUI app (iOS 18+, iPhone).
+- `project.yml`: the XcodeGen spec. `SplitGrid.xcodeproj` is generated and not committed.
+
+No third-party packages are used.
+
+## Requirements
+
+- Xcode 26 or later with an iOS 18+ simulator runtime.
+- XcodeGen (`brew install xcodegen`).
+
+## Build
+
+```sh
+cd ios
+xcodegen generate                       # writes SplitGrid.xcodeproj
+open SplitGrid.xcodeproj                # or build from the command line:
+xcodebuild -project SplitGrid.xcodeproj -scheme SplitGrid \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
+
+## Tests
+
+```sh
+cd ios/SplitGridKit
+swift test
+```
+
+The tests run on macOS and need no simulator. Many cases are ported from `../remote/test/*.ts`.
+
+## Run in the simulator against a local relay
+
+1. Start a relay without WorkOS: `cd remote && DEV_FAKE_AUTH=1 PORT=3217 npm run dev`.
+2. Start the fake producer: `cd remote && RELAY_URL=ws://localhost:3217 npm run fake-producer`.
+3. Install and launch the app in dev mode:
+
+   ```sh
+   xcrun simctl install booted <DerivedData>/Build/Products/Debug-iphonesimulator/SplitGrid.app
+   xcrun simctl launch booted dev.splitgrid.remote -relayURL http://localhost:3217 -devMode YES
+   ```
+
+   You can also set this in the app: Settings → Relay, turn on Dev mode and enter `http://localhost:3217`.
+
+In dev mode the app skips sign-in and sends the bearer token `dev`, which a relay started with `DEV_FAKE_AUTH=1`
+accepts. Plain `http`/`ws` is allowed only in dev mode and only for `localhost`. `Info.plist` has an App Transport
+Security exception for `localhost` only.
+
+### Launch arguments
+
+Launch arguments override the saved settings for that run:
+
+| Argument | Meaning |
+| --- | --- |
+| `-relayURL <url>` | Relay base URL (default `https://stream.splitgrid.dev`) |
+| `-devMode YES` | Dev mode (local relay, token `dev`) |
+| `-notify NO` | No local notifications |
+
+Debug builds also accept a script of UI steps, which is useful for screenshots:
+`-SGSteps "open:window;open:workspace=api;open:session=waiting"`, and `-SGDraft "/"` to prefill the composer.
+Steps run after the first snapshot, in order. These are the steps:
+
+- Navigation: `open:window[=name]`, `open:workspace[=name]`, `open:session=<state or title>`, `back`, `wait:<s>`.
+- Chat: `prompt:<text>`, `resume`, `interrupt`, `permission:<n>`, `answer:<picks>`, `other:<text>`, `close`.
+- Workspaces: `spawn:<launcher>`, `present:folder|rename|new|settings`, `wsActivate`, `wsCreate:<name>`.
+
+Screenshots: `xcrun simctl io booted screenshot shot.png`. You can switch the appearance with
+`xcrun simctl ui booted appearance dark` and the text size with `xcrun simctl ui booted content_size extra-extra-large`.
+
+## Sign-in
+
+Outside dev mode the app signs in with WorkOS AuthKit, as SplitGrid Lite does (`src/remote/auth.rs`). It uses PKCE
+with `ASWebAuthenticationSession` and the callback `workos-auth://callback`. It exchanges and refreshes tokens as a
+public client at `https://api.workos.com/user_management/authenticate`. Tokens are kept in the Keychain (this device
+only) and are never logged. The access token is refreshed before each connection, and again after a 401 from the
+relay. The relay must accept WorkOS bearer tokens on `/ws/viewer`.
+
+## Running on a device
+
+With a free Apple ID, sign in to Xcode, select the `SplitGrid` target, and pick your Personal Team under Signing &
+Capabilities. Change the bundle id if `dev.splitgrid.remote` is taken. Free provisioning profiles expire after 7
+days; build again to renew. A device can't reach `localhost` on your Mac, so use a real relay over https.
+
+## Notes and limits
+
+- Notifications are local and only fire while the app runs or is suspended briefly in the background. There is no
+  push (APNs). The app asks for permission the first time it has something to post.
+- The connection reconnects with backoff and checks the socket when the app comes back to the foreground.

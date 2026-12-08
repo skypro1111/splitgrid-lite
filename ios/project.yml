@@ -1,0 +1,59 @@
+# XcodeGen spec: `xcodegen generate` (in ios/) writes SplitGrid.xcodeproj, which is not committed.
+name: SplitGrid
+options:
+  bundleIdPrefix: dev.splitgrid
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  SplitGridKit:
+    path: SplitGridKit
+targets:
+  SplitGrid:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App
+    dependencies:
+      - package: SplitGridKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.splitgrid.remote
+        PRODUCT_NAME: SplitGrid
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: App/Info.plist
+        ENABLE_PREVIEWS: YES
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: SplitGrid
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Dev mode talks to a relay on this Mac over plain http/ws; nothing else may skip TLS.
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            localhost:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+schemes:
+  SplitGrid:
+    build:
+      targets:
+        SplitGrid: all
+    run:
+      config: Debug
