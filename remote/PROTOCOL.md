@@ -50,7 +50,9 @@ Names (`envName`, workspace `name`, pane `title`) are display only; group by ids
 
 ```ts
 type Hello = { t: "hello"; v: 1; producerId: string; deviceId: string; deviceName: string;
-               envId: string; envName: string; control: boolean /* window allows commands */ };
+               envId: string; envName: string; control: boolean /* window allows commands */;
+               launchers?: Launcher[] /* what `spawn` may start; absent: none */ };
+type Launcher = { cmd: string; agent?: "claude" | "antigravity" | "codex" | string };  // e.g. { cmd: "ccc", agent: "claude" }
 
 type Tree = { t: "tree"; workspaces: Workspace[] };          // full snapshot; on connect and on any change
 type Workspace = { id: string; name: string; cwd?: string; panes: Pane[] };
@@ -96,6 +98,11 @@ type Item = {
   isError?: boolean;                                           // tool_result
 };
 
+type Commands = { t: "commands"; sessionId: string; commands: SlashCommand[] };  // the session's slash commands
+type SlashCommand = { name: string;                            // without the slash: "compact", "review", "plugin:skill"
+                      description?: string;                    // one line, ≤200 chars
+                      source: "builtin" | "user" | "project" | "plugin" | string;
+                      args?: string };                         // argument hint, e.g. "[instructions]"
 type Gone = { t: "gone"; sessionId: string };                  // session no longer shown (pane closed, etc.)
 type Control = { t: "control"; control: boolean };             // the window's "allow control" switch changed
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string };
@@ -150,7 +157,8 @@ Rules for Lite:
 type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: string }
          | { t: "cmd"; id: string; sessionId: string; action: "interrupt" }
          | { t: "cmd"; id: string; sessionId: string; action: "permission"; key: string; option: number }
-         | { t: "cmd"; id: string; sessionId: string; action: "answer"; key: string; answers: Answer[] };
+         | { t: "cmd"; id: string; sessionId: string; action: "answer"; key: string; answers: Answer[] }
+         | { t: "cmd"; id: string; sessionId: ""; action: "spawn"; workspaceId: string; launcher: string };
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
@@ -172,6 +180,22 @@ dialogs):
   Multiple choice, ≥1 picks → each digit (toggles; the cursor stays on the first row), then Down × (options + 1)
   to the "Next"/"Submit" row, ctrl-m. With more than one question a review step follows: `1` (Submit answers).
   At most 9 options per question.
+`spawn` (no session; `sessionId` is empty) opens a new terminal pane in workspace `workspaceId` of the window,
+in the workspace's working directory, and runs `launcher` there as the shell's first command. `launcher` must
+equal the `cmd` of one of the window's `hello.launchers` (else `unknown_launcher`; arguments are never taken from
+the web), the workspace must exist (`unknown_workspace`), and control must be on. Lite answers once the pane is
+created (`ok: true`); the agent's session shows up like any other, with its first hook. Launchers are the
+window's Settings → Remote "Launch commands" list; by default the wrappers its panes' saved sessions were
+started with (`agentResume.launcher`, e.g. `ccc`) plus `claude`, `agy` and `codex`.
+
+`commands` (Claude Code and Antigravity sessions): sent after the session's first `session` frame and again only
+when the list changes; at most 300, sorted by name. Claude Code: a fixed list of built-ins that work without a
+dialog (`compact`, `clear`, `context`, `init`, `review`, `security-review`, ...), the user's and the project's
+(`<cwd>/.claude`) `commands/*.md` and `skills/*/SKILL.md` (name, `description` and `argument-hint` from the
+front matter), and enabled plugins' skills and commands as `plugin:name`. The relay keeps the latest list per
+session (dropped with the session) and gives it to viewers in the snapshot and as `fwd`. A slash command is sent
+from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and submits like any prompt.
+
 Lite reads the permission options from the pane's screen (the numbered rows under "Do you want to proceed?");
 without them the web offers Yes (1) and No (Esc).
 
@@ -182,11 +206,12 @@ Relay → viewer:
 ```ts
 type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame after connect
 type ProducerState = { producerId: string; deviceId: string; deviceName: string; envId: string; envName: string;
-                       online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[] };
+                       online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[];
+                       launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */ };
 type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Item[];  // on "open"
                  append?: true };   // a big backlog is split: the first frame replaces, later ones append
 // plus every producer message, wrapped:
-type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items | Gone | Control };
+type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items | Commands | Gone | Control };
 type Offline = { t: "offline"; producerId: string };          // also sent just before a replaced socket's hello
 type Removed = { t: "removed"; producerId: string };          // dropped after 24 h offline: remove it from the UI
 type CmdAck = { t: "cmdResult"; id: string; ok: boolean; error?: string };
@@ -197,8 +222,9 @@ Viewer → relay:
 ```ts
 type Open = { t: "open"; producerId: string; sessionId: string };     // ask for the backlog of a session
 type ViewerCmd = { t: "cmd"; id: string; producerId: string; sessionId: string;
-                   action: "prompt" | "interrupt" | "permission" | "answer";
-                   text?: string; key?: string; option?: number; answers?: Answer[] };
+                   action: "prompt" | "interrupt" | "permission" | "answer" | "spawn";
+                   text?: string; key?: string; option?: number; answers?: Answer[];
+                   workspaceId?: string; launcher?: string };   // spawn: sessionId is ""
 ```
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item

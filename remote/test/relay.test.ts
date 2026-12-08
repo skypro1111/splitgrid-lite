@@ -717,3 +717,201 @@ describe('pending', () => {
     expect(pend).toEqual([perm, q, { kind: 'permission', key: 'pk', tool: 'Bash', summary: 'Bash: ls' }]);
   });
 });
+
+describe('launchers and spawn', () => {
+  const launchers = [
+    { cmd: 'ccc', agent: 'claude' },
+    { cmd: 'codex', agent: 'codex' },
+    { cmd: 'agy' },
+  ];
+  function ready(control = true, ls: unknown = launchers) {
+    const env = setup();
+    const conn = new FakeConn();
+    const link = env.relay.connectProducer('user_a', conn);
+    const send = (m: unknown) => link.onMessage(JSON.stringify(m));
+    send({ ...hello('dev1', 'env1', control), launchers: ls });
+    send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [] }] });
+    send({ t: 'session', session: session('s1') });
+    const v = connectViewer(env.relay);
+    conn.take();
+    return { ...env, p: { conn, link, send }, v };
+  }
+  const spawn = (id: string, over: Record<string, unknown> = {}) => ({
+    t: 'cmd',
+    id,
+    producerId: 'dev1:env1',
+    sessionId: '',
+    action: 'spawn',
+    workspaceId: 'ws1',
+    launcher: 'ccc',
+    ...over,
+  });
+
+  it('keeps launchers from hello in the snapshot and forwards them', () => {
+    const { v, p } = ready();
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers[0].launchers).toEqual(launchers);
+    // A repeated hello on the same socket replaces the list.
+    p.send({ ...hello(), launchers: [{ cmd: 'claude', agent: 'claude' }] });
+    const [fwd] = v.conn.take();
+    expect(fwd).toMatchObject({ t: 'fwd', msg: { t: 'hello', launchers: [{ cmd: 'claude' }] } });
+  });
+
+  it('a hello with a malformed launcher list has none and stays connected', () => {
+    for (const ls of [null, [{ cmd: 'rm -rf /' }], [{ cmd: '' }], Array.from({ length: 51 }, (_, i) => ({ cmd: `c${i}` })), 'ccc']) {
+      const { v, p } = ready(true, ls);
+      expect(p.conn.closed).toBeNull();
+      const [snap] = v.conn.take();
+      if (snap.t !== 'snapshot') throw new Error('snapshot first');
+      expect(snap.producers[0].launchers).toBeUndefined();
+      expect(snap.producers[0].sessions).toHaveLength(1);
+      v.send(spawn('c1'));
+      expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c1', ok: false, error: 'unknown_launcher' });
+      expect(p.conn.take()).toEqual([]);
+    }
+    // Exactly 50 valid launchers are fine.
+    const { v } = ready(true, Array.from({ length: 50 }, (_, i) => ({ cmd: `c-${i}.x_y` })));
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers[0].launchers).toHaveLength(50);
+  });
+
+  it('forwards spawn with a relay id and an empty sessionId, and routes the result back', () => {
+    const { p, v } = ready();
+    v.conn.take();
+    v.send(spawn('c1'));
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: '', action: 'spawn', workspaceId: 'ws1', launcher: 'ccc' }]);
+    p.send({ t: 'cmdResult', id: 'r1', ok: true });
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: true }]);
+    // Whatever sessionId the viewer sent, the producer gets an empty one and the subagent rule does not apply.
+    p.send({ t: 'session', session: session('p1/a1', { parentId: 's1', taskId: 't1' }) });
+    v.send(spawn('c2', { sessionId: 'p1/a1', launcher: 'agy' }));
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r2', sessionId: '', action: 'spawn', workspaceId: 'ws1', launcher: 'agy' }]);
+  });
+
+  it('refuses unknown launchers and workspaces without forwarding', () => {
+    const { p, v } = ready();
+    v.conn.take();
+    v.send(spawn('a', { launcher: 'bash' }));
+    v.send(spawn('b', { launcher: undefined }));
+    v.send(spawn('c', { workspaceId: 'nope' }));
+    v.send(spawn('d', { workspaceId: undefined }));
+    v.send(spawn('e', { launcher: 'CCC' }));
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'a', ok: false, error: 'unknown_launcher' },
+      { t: 'cmdResult', id: 'b', ok: false, error: 'unknown_launcher' },
+      { t: 'cmdResult', id: 'c', ok: false, error: 'unknown_workspace' },
+      { t: 'cmdResult', id: 'd', ok: false, error: 'unknown_workspace' },
+      { t: 'cmdResult', id: 'e', ok: false, error: 'unknown_launcher' },
+    ]);
+    expect(p.conn.take()).toEqual([]);
+    // A workspace that appears in a later tree is accepted.
+    p.send({ t: 'tree', workspaces: [{ id: 'ws2', name: 'W2', panes: [] }] });
+    v.send(spawn('f', { workspaceId: 'ws2' }));
+    v.send(spawn('g'));
+    expect(p.conn.take()).toHaveLength(1);
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'g', ok: false, error: 'unknown_workspace' });
+  });
+
+  it('gates spawn like other commands: control, online, rate limit, timeout', () => {
+    const off = ready(false);
+    off.v.conn.take();
+    off.v.send(spawn('c1'));
+    expect(off.v.conn.last()).toMatchObject({ t: 'cmdResult', id: 'c1', ok: false, error: expect.stringContaining('control') });
+    expect(off.p.conn.take()).toEqual([]);
+
+    const { p, v, relay, advance } = ready();
+    v.conn.take();
+    for (let i = 0; i < 10; i++) v.send(spawn(`s${i}`));
+    expect(p.conn.take()).toHaveLength(10);
+    v.send(spawn('s10'));
+    expect(p.conn.take()).toEqual([]);
+    expect(v.conn.last()).toMatchObject({ id: 's10', ok: false, error: expect.stringContaining('rate') });
+    v.conn.take();
+    advance(30_000);
+    relay.sweep();
+    expect(v.conn.take()).toHaveLength(10);
+    v.send(spawn('t1'));
+    p.conn.take();
+    p.link.onClose();
+    expect(v.conn.take().find((m) => m.t === 'cmdResult')).toMatchObject({ id: 't1', ok: false });
+    v.send(spawn('t2'));
+    expect(v.conn.last()).toMatchObject({ id: 't2', ok: false, error: expect.stringContaining('offline') });
+  });
+
+  it('keeps sessionId required for the other actions', () => {
+    const { p, v } = ready();
+    v.conn.take();
+    v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: '', action: 'prompt', text: 'hi' });
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c1', ok: false, error: 'unknown session' });
+    expect(p.conn.take()).toEqual([]);
+  });
+});
+
+describe('slash commands', () => {
+  const cmds = [
+    { name: 'compact', description: 'Compact the conversation', source: 'builtin', args: '[instructions]' },
+    { name: 'review', source: 'builtin' },
+    { name: 'tools:lint', description: 'Lint', source: 'plugin' },
+  ];
+  function ready() {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('p1') });
+    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 't1' }) });
+    p.send({ t: 'session', session: session('s2') });
+    const v = connectViewer(relay);
+    v.conn.take();
+    return { relay, p, v };
+  }
+  const snapOf = (relay: Relay) => {
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    return snap.producers[0];
+  };
+
+  it('forwards the latest list per session and includes it in the snapshot', () => {
+    const { relay, p, v } = ready();
+    expect(snapOf(relay).commands).toBeUndefined();
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
+    p.send({ t: 'commands', sessionId: 's2', commands: [] });
+    expect(v.conn.take()).toEqual([
+      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds } },
+      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 's2', commands: [] } },
+    ]);
+    expect(snapOf(relay).commands).toEqual({ p1: cmds, s2: [] });
+    p.send({ t: 'commands', sessionId: 'p1', commands: [cmds[1]] });
+    expect(snapOf(relay).commands?.p1).toEqual([cmds[1]]);
+  });
+
+  it('drops commands for unknown sessions and invalid lists', () => {
+    const { relay, p, v } = ready();
+    p.send({ t: 'commands', sessionId: 'nope', commands: cmds });
+    p.send({ t: 'commands', sessionId: 'p1', commands: Array.from({ length: 301 }, (_, i) => ({ name: `c${i}`, source: 'user' })) });
+    p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: '', source: 'user' }] });
+    p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: 'x' }] });
+    p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: 'x', source: 'user', description: 'd'.repeat(1025) }] });
+    expect(v.conn.take()).toEqual([]);
+    expect(p.conn.closed).toBeNull();
+    expect(snapOf(relay).commands).toBeUndefined();
+    p.send({ t: 'commands', sessionId: 'p1', commands: Array.from({ length: 300 }, (_, i) => ({ name: `c${i}`, source: 'user' })) });
+    expect(snapOf(relay).commands?.p1).toHaveLength(300);
+  });
+
+  it('drops them with the session, its subagents and a new hello', () => {
+    const { relay, p } = ready();
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
+    p.send({ t: 'commands', sessionId: 'p1/a1', commands: cmds });
+    p.send({ t: 'commands', sessionId: 's2', commands: cmds });
+    p.send({ t: 'gone', sessionId: 'p1' });
+    expect(Object.keys(snapOf(relay).commands ?? {})).toEqual(['s2']);
+    // The session coming back does not bring the old list back.
+    p.send({ t: 'session', session: session('p1') });
+    expect(Object.keys(snapOf(relay).commands ?? {})).toEqual(['s2']);
+    // A new socket's hello starts afresh.
+    const p2 = connectProducer(relay);
+    p2.send({ t: 'session', session: session('s2') });
+    expect(snapOf(relay).commands).toBeUndefined();
+  });
+});

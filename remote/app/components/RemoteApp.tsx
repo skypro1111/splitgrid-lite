@@ -6,7 +6,7 @@ import { buildTree, itemKey } from '@/lib/viewstore';
 import { signOutAction } from '../actions';
 import { StateBadge } from './bits';
 import { Chat } from './Chat';
-import { Tree, type Selection } from './Tree';
+import { spawnKey, Tree, type Selection, type SpawnView } from './Tree';
 import { useRelay } from './useRelay';
 
 function readHash(): Selection | null {
@@ -30,6 +30,11 @@ type CmdBody =
   | { action: 'permission'; key: string; option: number }
   | { action: 'answer'; key: string; answers: Answer[] };
 
+/** A "New agent" sent from a workspace row. `known`: the workspace's sessions at the time, so the hint ends when a
+ *  new one shows up there (its agent's first hook), or after SPAWN_HINT_MS. */
+type Spawn = { producerId: string; workspaceId: string; launcher: string; cmdId: string | null; at: number; known: string[] };
+const SPAWN_HINT_MS = 60_000;
+
 let cmdSeq = 0;
 const newCmdId = () => `c${Date.now().toString(36)}${(cmdSeq++).toString(36)}`;
 
@@ -39,8 +44,49 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
   const [drawer, setDrawer] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const lastCmdBySession = useRef<Record<string, string>>({});
+  const [spawns, setSpawns] = useState<Record<string, Spawn>>({});
 
   const { state, dispatch, send } = useRelay();
+
+  const startSpawn = useCallback(
+    (producerId: string, workspaceId: string, launcher: string) => {
+      const id = newCmdId();
+      // Never tied to a session: the relay forwards it with an empty sessionId.
+      const ok = send({ t: 'cmd', id, producerId, sessionId: '', action: 'spawn', workspaceId, launcher });
+      if (ok) dispatch({ type: 'cmdSent', id, action: 'spawn', at: Date.now() });
+      const known = (state.producers[producerId]?.sessions ?? []).filter((x) => x.workspaceId === workspaceId && x.parentId === undefined).map((x) => x.id);
+      setSpawns((prev) => ({ ...prev, [spawnKey(producerId, workspaceId)]: { producerId, workspaceId, launcher, cmdId: ok ? id : null, at: Date.now(), known } }));
+    },
+    [send, dispatch, state.producers],
+  );
+  const dismissSpawn = useCallback((k: string) => setSpawns(({ [k]: _, ...rest }) => rest), []);
+
+  const spawnStatus = (sp: Spawn): SpawnView => {
+    if (sp.cmdId === null) return { launcher: sp.launcher, status: 'error', error: 'not connected to the relay' };
+    const c = state.cmds[sp.cmdId];
+    if (c?.state === 'error') return { launcher: sp.launcher, status: 'error', error: c.error };
+    return { launcher: sp.launcher, status: c?.state === 'ok' ? 'starting' : 'sending' };
+  };
+  // A hint ends when a new session shows up in its workspace, or after a minute; an error stays until dismissed.
+  useEffect(() => {
+    const now = Date.now();
+    let next = Infinity;
+    const done: string[] = [];
+    for (const [k, sp] of Object.entries(spawns)) {
+      if (spawnStatus(sp).status === 'error') continue;
+      const appeared = (state.producers[sp.producerId]?.sessions ?? []).some((x) => x.workspaceId === sp.workspaceId && x.parentId === undefined && !sp.known.includes(x.id));
+      if (appeared || now - sp.at >= SPAWN_HINT_MS) done.push(k);
+      else next = Math.min(next, sp.at + SPAWN_HINT_MS - now);
+    }
+    if (done.length) {
+      setSpawns((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !done.includes(k))));
+      return;
+    }
+    if (next === Infinity) return;
+    const t = setTimeout(() => setSpawns((prev) => ({ ...prev })), next + 50);
+    return () => clearTimeout(t);
+  }, [spawns, state.producers, state.cmds]);
+  const spawnViews = useMemo(() => Object.fromEntries(Object.entries(spawns).map(([k, sp]) => [k, spawnStatus(sp)])), [spawns, state.cmds]);
 
   useEffect(() => {
     const s = readHash();
@@ -106,7 +152,7 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
           </button>
         </div>
         <div className="side-body">
-          <Tree devices={devices} sel={sel} onSelect={select} now={now} />
+          <Tree devices={devices} sel={sel} onSelect={select} now={now} spawns={spawnViews} onSpawn={startSpawn} onDismissSpawn={dismissSpawn} />
         </div>
         <div className="side-foot">
           <span className="user" title={userLabel}>

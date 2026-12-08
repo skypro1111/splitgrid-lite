@@ -139,3 +139,43 @@ describe('tree grouping', () => {
     expect(ws[0].panes[0].subs.s1.map((s) => s.id)).toEqual(['s1/a']);
   });
 });
+
+describe('launchers and slash commands', () => {
+  const pid = 'd:e';
+  const hello = { t: 'hello' as const, v: 1 as const, producerId: pid, deviceId: 'd', deviceName: 'Mac', envId: 'e', envName: 'Env', control: true };
+  const cmds = [{ name: 'compact', source: 'builtin' }];
+
+  it('takes launchers from hello and keeps commands per session until the session or the window goes', () => {
+    let s = run([
+      { t: 'snapshot', producers: [producer({ sessions: [sess('s1'), sess('s1/a', { parentId: 's1' }), sess('s2')] })] },
+      { t: 'fwd', producerId: pid, msg: { ...hello, launchers: [{ cmd: 'ccc', agent: 'claude' }] } },
+      { t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's1', commands: cmds } },
+      { t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's1/a', commands: cmds } },
+      { t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's2', commands: cmds } },
+    ]);
+    expect(s.producers[pid].launchers).toEqual([{ cmd: 'ccc', agent: 'claude' }]);
+    expect(Object.keys(s.producers[pid].commands ?? {})).toEqual(['s1', 's1/a', 's2']);
+    // A repeated hello keeps them and replaces the launchers.
+    s = run([{ t: 'fwd', producerId: pid, msg: hello }], s);
+    expect(s.producers[pid].launchers).toBeUndefined();
+    expect(Object.keys(s.producers[pid].commands ?? {})).toHaveLength(3);
+    s = run([{ t: 'fwd', producerId: pid, msg: { t: 'gone', sessionId: 's1' } }], s);
+    expect(Object.keys(s.producers[pid].commands ?? {})).toEqual(['s2']);
+    // A hello after offline starts the window afresh.
+    s = run([{ t: 'offline', producerId: pid }, { t: 'fwd', producerId: pid, msg: hello }], s);
+    expect(s.producers[pid].commands).toBeUndefined();
+  });
+
+  it('lists workspaces without sessions too, and marks the Other group', () => {
+    const p = producer({
+      workspaces: [...producer().workspaces, { id: 'w2', name: 'Empty', panes: [] }],
+      sessions: [sess('s1'), sess('x', { paneId: 'gone' })],
+    });
+    const [dev] = buildTree({ [pid]: p });
+    expect(dev.envs[0].workspaces.map((w) => [w.name, w.panes.length, w.real])).toEqual([
+      ['W', 1, true],
+      ['Empty', 0, true],
+      ['Other', 1, false],
+    ]);
+  });
+});

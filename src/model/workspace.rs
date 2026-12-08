@@ -410,6 +410,34 @@ impl Workspace {
         id
     }
 
+    /// Add `container` beside the focused pane (the last one when none of the layout's is focused), split in
+    /// `direction(target)`, without taking the focus: a pane opened for someone else (SplitGrid Remote's
+    /// `spawn`). An empty layout gets it as its only pane (focused then, as there is nothing else).
+    pub fn add_beside_focused(&mut self, container: Container, direction: impl FnOnce(&str) -> Direction) {
+        let id = container.id.clone();
+        let leaves = self.leaves();
+        let target = self.focused_container_id.clone().filter(|f| leaves.contains(f)).or_else(|| leaves.last().cloned());
+        let placed = match (&mut self.layout_tree, target) {
+            (Some(tree), Some(t)) => {
+                let d = direction(&t);
+                tree.split_leaf(&t, &id, d)
+            }
+            _ => false,
+        };
+        if !placed {
+            match self.layout_tree.take() {
+                // A layout whose panes are all collapsed elsewhere can't happen; keep what is there all the same.
+                Some(tree) => self.layout_tree = Some(LayoutNode::split(Direction::Horizontal, 0.5, tree, LayoutNode::leaf(&id))),
+                None => {
+                    self.layout_tree = Some(LayoutNode::leaf(&id));
+                    self.focused_container_id = Some(id.clone());
+                }
+            }
+        }
+        self.containers.push(container);
+        self.updated_at = now_ms();
+    }
+
     /// Drop a container that isn't in the layout (a collapsed pane), and its zoom.
     fn forget(&mut self, container_id: &str) {
         self.containers.retain(|c| c.id != container_id);

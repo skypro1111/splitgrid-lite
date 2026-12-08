@@ -105,6 +105,13 @@ export const ItemSchema = z.object({
   isError: z.boolean().optional(),
 });
 
+// What `spawn` may start in a window: a command name only (arguments are never taken from the web).
+export const LauncherSchema = z.object({
+  cmd: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+  agent: z.string().max(64).optional(), // "claude" | "antigravity" | "codex" | ...
+});
+export const MAX_LAUNCHERS = 50;
+
 export const HelloSchema = z.object({
   t: z.literal('hello'),
   v: z.literal(1),
@@ -114,6 +121,8 @@ export const HelloSchema = z.object({
   envId: id,
   envName: name,
   control: z.boolean(),
+  // A malformed list is dropped (the window can't spawn), not the hello: a bad hello would close the socket.
+  launchers: z.array(LauncherSchema).max(MAX_LAUNCHERS).optional().catch(undefined),
 });
 export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
 export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
@@ -123,6 +132,15 @@ export const ItemsSchema = z.object({
   reset: z.boolean().optional(),
   items: z.array(ItemSchema).max(5000),
 });
+// A session's slash commands (Claude Code, Antigravity); the whole list each time.
+export const SlashCommandSchema = z.object({
+  name: z.string().min(1).max(256), // without the slash: "compact", "plugin:skill"
+  description: z.string().max(1024).optional(),
+  source: z.string().max(32), // "builtin" | "user" | "project" | "plugin"
+  args: z.string().max(256).optional(), // argument hint, e.g. "[instructions]"
+});
+export const MAX_COMMANDS = 300;
+export const CommandsSchema = z.object({ t: z.literal('commands'), sessionId: id, commands: z.array(SlashCommandSchema).max(MAX_COMMANDS) });
 export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
 export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
 export const CmdResultSchema = z.object({ t: z.literal('cmdResult'), id, ok: z.boolean(), error: z.string().max(4096).optional() });
@@ -132,6 +150,7 @@ const producerSchemas = {
   tree: TreeSchema,
   session: SessionUpSchema,
   items: ItemsSchema,
+  commands: CommandsSchema,
   gone: GoneSchema,
   control: ControlSchema,
   cmdResult: CmdResultSchema,
@@ -142,12 +161,14 @@ export const ViewerCmdSchema = z.object({
   t: z.literal('cmd'),
   id: z.string().min(1).max(128),
   producerId: id,
-  sessionId: id,
-  action: z.enum(['prompt', 'interrupt', 'permission', 'answer']),
+  sessionId: z.string().max(512), // empty for `spawn`
+  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn']),
   text: z.string().max(64 * 1024).optional(),
   key: pendingKey.optional(), // permission, answer
   option: optionNo.optional(), // permission
   answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
+  workspaceId: id.optional(), // spawn
+  launcher: z.string().max(64).optional(), // spawn: a `cmd` of the window's hello.launchers
 });
 const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
 
@@ -158,6 +179,9 @@ export type Answer = z.infer<typeof AnswerSchema>;
 export type Task = z.infer<typeof TaskSchema>;
 export type Session = z.infer<typeof SessionSchema>;
 export type Item = z.infer<typeof ItemSchema>;
+export type Launcher = z.infer<typeof LauncherSchema>;
+export type SlashCommand = z.infer<typeof SlashCommandSchema>;
+export type Commands = z.infer<typeof CommandsSchema>;
 export type Hello = z.infer<typeof HelloSchema>;
 export type Tree = z.infer<typeof TreeSchema>;
 export type SessionUp = z.infer<typeof SessionUpSchema>;
@@ -165,8 +189,8 @@ export type Items = z.infer<typeof ItemsSchema>;
 export type Gone = z.infer<typeof GoneSchema>;
 export type Control = z.infer<typeof ControlSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
-export type ProducerMsg = Hello | Tree | SessionUp | Items | Gone | Control | CmdResult;
-export type FwdMsg = Hello | Tree | SessionUp | Items | Gone | Control;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult;
+export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
 export type Open = z.infer<typeof OpenSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
 export type ViewerMsg = Open | ViewerCmd;
@@ -175,7 +199,8 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
   | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' }
   | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
-  | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] };
+  | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string };
 
 export type ProducerState = {
   producerId: string;
@@ -187,6 +212,10 @@ export type ProducerState = {
   control: boolean;
   workspaces: Workspace[];
   sessions: Session[];
+  /** What `spawn` may start; absent: none. */
+  launchers?: Launcher[];
+  /** Slash commands by session id. */
+  commands?: Record<string, SlashCommand[]>;
 };
 
 export type ToViewer =

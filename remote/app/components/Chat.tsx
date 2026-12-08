@@ -2,7 +2,8 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerable, buildAnswers, canTypeOther, chooseOther, cmdErrorText, emptyForm, isAnswered, toggle, utf8Bytes, type QuestionForm as QForm } from '@/lib/answer';
-import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Session } from '@/lib/protocol';
+import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Session, type SlashCommand } from '@/lib/protocol';
+import { filterCommands, pickCommand, slashQuery, sourceLabel } from '@/lib/slash';
 import { elapsed, taskCounts, taskStateLabel, taskSummary } from '@/lib/tasks';
 import type { CmdAction, CmdState } from '@/lib/viewstore';
 import { agentLabel, clock, StateBadge, TaskIcon } from './bits';
@@ -376,6 +377,40 @@ function TaskStrip({ session, canOpen, onOpen }: { session: Session; canOpen: (s
   );
 }
 
+/** The composer's autocomplete for `/` commands, above the input. Rows keep the textarea focused when tapped. */
+function SlashMenu({ id, items, active, onPick, onHover }: { id: string; items: SlashCommand[]; active: number; onPick: (c: SlashCommand) => void; onHover: (i: number) => void }) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    list.current?.querySelector(`[data-i="${active}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, items]);
+  return (
+    <div className="slash-menu" id={id} role="listbox" aria-label="Slash commands" ref={list}>
+      {items.map((c, i) => (
+        <button
+          key={c.name}
+          id={`${id}-${i}`}
+          data-i={i}
+          type="button"
+          role="option"
+          aria-selected={i === active}
+          className="slash-item"
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
+          onMouseMove={() => i !== active && onHover(i)}
+          onClick={() => onPick(c)}
+        >
+          <span className="slash-line">
+            <span className="slash-name mono">/{c.name}</span>
+            {c.args && <span className="slash-args mono">{c.args}</span>}
+            <span className={`slash-src slash-src-${sourceLabel(c.source)}`}>{sourceLabel(c.source)}</span>
+          </span>
+          {c.description && <span className="slash-desc">{c.description}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export interface ChatProps {
   producer: ProducerState;
   session: Session;
@@ -393,7 +428,7 @@ export interface ChatProps {
   onOpenSession: (sessionId: string) => void;
 }
 
-const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer' };
+const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer', spawn: 'New agent' };
 
 export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmds, onPrompt, onInterrupt, onPermission, onAnswer, onOpenSession }: ChatProps) {
   const rows = useMemo(() => buildRows(items ?? []), [items]);
@@ -401,6 +436,8 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
   const stick = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
   const [draft, setDraft] = useState('');
+  const input = useRef<HTMLTextAreaElement>(null);
+  const menuId = useId();
   const canControl = producer.online && producer.control;
   const why = !producer.online ? 'This window is offline.' : !producer.control ? 'Control is off in this window (view only).' : null;
 
@@ -438,7 +475,62 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
     }
   };
 
+  // The slash menu: open while a command name is typed after a leading "/" (or after the "/" button), until Esc or
+  // a pick; `dismissed` is the draft it was closed on, so the next edit opens it again.
+  const commands = session.parentId === undefined ? (producer.commands?.[session.id] ?? []) : [];
+  const [forced, setForced] = useState(false);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [active, setActive] = useState(0);
+  const query = slashQuery(draft) ?? (forced ? '' : null);
+  const matches = useMemo(() => (query === null ? [] : filterCommands(commands, query)), [commands, query]);
+  const menuOpen = canControl && matches.length > 0 && dismissed !== draft;
+  useEffect(() => setActive(0), [query]);
+  useEffect(() => {
+    setForced(false);
+    setDismissed(null);
+  }, [session.id]);
+  const edit = (v: string) => {
+    setDraft(v);
+    setForced(false);
+  };
+  const pick = (c: SlashCommand) => {
+    const next = pickCommand(draft, c);
+    setDraft(next);
+    setDismissed(next);
+    setForced(false);
+    const el = input.current;
+    if (el) {
+      el.focus();
+      requestAnimationFrame(() => el.setSelectionRange(next.length, next.length));
+    }
+  };
+  const openMenu = () => {
+    if (!draft) setDraft('/');
+    else if (!draft.startsWith('/')) setForced(true);
+    setDismissed(null);
+    input.current?.focus();
+  };
+
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (menuOpen && !e.nativeEvent.isComposing) {
+      const n = matches.length;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActive((a) => (Math.min(a, n - 1) + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault();
+        pick(matches[Math.min(active, n - 1)]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissed(draft);
+        setForced(false);
+        return;
+      }
+    }
     if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
     // On touch keyboards Enter makes a new line; the Send button sends.
     if (window.matchMedia('(pointer: coarse)').matches) return;
@@ -548,16 +640,37 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
               {actionWord[composerErr.action]} failed: {composerErr.error ?? 'refused'}
             </div>
           )}
+          {menuOpen && <SlashMenu id={menuId} items={matches} active={Math.min(active, matches.length - 1)} onPick={pick} onHover={setActive} />}
           <div className="composer-row">
+            {commands.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-slash mono"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => (menuOpen ? setDismissed(draft) : openMenu())}
+                disabled={!canControl}
+                aria-label="Slash commands"
+                aria-expanded={menuOpen}
+                title="Slash commands"
+              >
+                /
+              </button>
+            )}
             <textarea
+              ref={input}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => edit(e.target.value)}
               onKeyDown={onKey}
-              placeholder={canControl ? `Message ${agentLabel(session.agent)}…` : 'Sending is disabled'}
+              placeholder={canControl ? `Message ${agentLabel(session.agent)}…${commands.length ? ' (/ for commands)' : ''}` : 'Sending is disabled'}
               disabled={!canControl}
               rows={1}
               aria-label="Prompt"
               enterKeyHint="send"
+              role={commands.length ? 'combobox' : undefined}
+              aria-expanded={commands.length ? menuOpen : undefined}
+              aria-controls={menuOpen ? menuId : undefined}
+              aria-autocomplete={commands.length ? 'list' : undefined}
+              aria-activedescendant={menuOpen ? `${menuId}-${Math.min(active, matches.length - 1)}` : undefined}
             />
             <button type="button" className="btn btn-stop" onClick={() => onInterrupt()} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
               Stop

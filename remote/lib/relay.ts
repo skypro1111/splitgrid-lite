@@ -13,6 +13,7 @@ import {
   type ProducerState,
   type RelayCmd,
   type Session,
+  type SlashCommand,
   type ToViewer,
   type ViewerCmd,
   type Workspace,
@@ -52,6 +53,8 @@ interface ProducerRec {
   workspaces: Workspace[];
   sessions: Map<string, Session>;
   items: Map<string, Item[]>;
+  /** The latest slash commands per session. */
+  commands: Map<string, SlashCommand[]>;
 }
 
 interface PendingCmd {
@@ -215,16 +218,19 @@ export class Relay {
         rec.items.set(msg.sessionId, mergeItems(prev, msg.items, BACKLOG_CAP));
         return this.fwd(room, pid, msg);
       }
+      case 'commands':
+        // Like items: only for a session the producer has announced.
+        if (!rec.sessions.has(msg.sessionId)) return;
+        rec.commands.set(msg.sessionId, msg.commands);
+        return this.fwd(room, pid, msg);
       case 'gone': {
         // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
         const children = [...rec.sessions.values()].filter((x) => x.parentId === msg.sessionId).map((x) => x.id);
         for (const cid of children) {
-          rec.sessions.delete(cid);
-          rec.items.delete(cid);
+          dropSession(rec, cid);
           this.fwd(room, pid, { t: 'gone', sessionId: cid });
         }
-        rec.sessions.delete(msg.sessionId);
-        rec.items.delete(msg.sessionId);
+        dropSession(rec, msg.sessionId);
         return this.fwd(room, pid, msg);
       }
       case 'control':
@@ -271,6 +277,7 @@ export class Relay {
       workspaces: [],
       sessions: new Map(),
       items: new Map(),
+      commands: new Map(),
     };
     room.producers.set(msg.producerId, rec);
     link.rec = rec;
@@ -342,11 +349,19 @@ export class Relay {
     if (!rec) return fail('unknown window');
     if (!rec.link) return fail('the window is offline');
     if (!rec.control) return fail('control is off in this window');
+    const relayId = this.newId();
+    if (msg.action === 'spawn') {
+      // Not tied to a session. Only a launcher the window offered, only in a workspace of its tree.
+      const launcher = msg.launcher ?? '';
+      if (!rec.hello.launchers?.some((l) => l.cmd === launcher)) return fail('unknown_launcher');
+      const workspaceId = msg.workspaceId ?? '';
+      if (!rec.workspaces.some((w) => w.id === workspaceId)) return fail('unknown_workspace');
+      return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawn', workspaceId, launcher });
+    }
     const sess = rec.sessions.get(msg.sessionId);
     if (!sess) return fail('unknown session');
     if (sess.parentId !== undefined) return fail('a subagent session is read only');
     let out: RelayCmd;
-    const relayId = this.newId();
     switch (msg.action) {
       case 'prompt': {
         const text = msg.text ?? '';
@@ -369,13 +384,23 @@ export class Relay {
         out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'answer', key: msg.key, answers };
         break;
       }
+      default:
+        return fail('unknown action');
     }
-    room.pending.set(relayId, { viewer: v, viewerCmdId: msg.id, producerId: msg.producerId, deadline: now + this.cmdTimeoutMs });
+    this.forward(v, rec, msg.id, out);
+  }
+
+  /** Sends a checked command to the producer and waits for its `cmdResult`. */
+  private forward(v: ViewerLink, rec: ProducerRec, viewerCmdId: string, out: RelayCmd) {
+    const room = v.room;
+    const link = rec.link;
+    if (!link) return this.sendTo(v, { t: 'cmdResult', id: viewerCmdId, ok: false, error: 'the window is offline' });
+    room.pending.set(out.id, { viewer: v, viewerCmdId, producerId: rec.hello.producerId, deadline: this.now() + this.cmdTimeoutMs });
     try {
-      rec.link.conn.send(JSON.stringify(out));
+      link.conn.send(JSON.stringify(out));
     } catch {
-      room.pending.delete(relayId);
-      fail('could not reach the window');
+      room.pending.delete(out.id);
+      this.sendTo(v, { t: 'cmdResult', id: viewerCmdId, ok: false, error: 'could not reach the window' });
     }
   }
 
@@ -442,9 +467,15 @@ function cmdIdOf(raw: string): string | null {
   }
 }
 
+function dropSession(rec: ProducerRec, sessionId: string) {
+  rec.sessions.delete(sessionId);
+  rec.items.delete(sessionId);
+  rec.commands.delete(sessionId);
+}
+
 function producerState(rec: ProducerRec): ProducerState {
   const h = rec.hello;
-  return {
+  const out: ProducerState = {
     producerId: h.producerId,
     deviceId: h.deviceId,
     deviceName: h.deviceName,
@@ -455,4 +486,7 @@ function producerState(rec: ProducerRec): ProducerState {
     workspaces: rec.workspaces,
     sessions: [...rec.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt),
   };
+  if (h.launchers) out.launchers = h.launchers;
+  if (rec.commands.size) out.commands = Object.fromEntries(rec.commands);
+  return out;
 }

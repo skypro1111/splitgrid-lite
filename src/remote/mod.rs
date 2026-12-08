@@ -15,7 +15,9 @@
 
 pub mod auth;
 pub mod client;
+pub mod launch;
 pub mod messages;
+pub mod slash;
 pub mod tail;
 pub mod tasks;
 
@@ -27,7 +29,7 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui_kit::{App, Context, Global};
+use gpui_kit::{App, Context, Global, Window};
 use serde_json::Value;
 
 use crate::app::AppView;
@@ -39,6 +41,11 @@ use messages::{Action, Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
 
 /// Sessions kept per pane (newest first); older ones are dropped from the tree.
 const SESSIONS_PER_PANE: usize = 5;
+
+/// How long a spawned pane's shell gets to draw its prompt before its launcher is typed anyway, and how often it
+/// is looked at meanwhile.
+const SHELL_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const SHELL_READY_TICK: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Time between the keys a `permission`/`answer` types.
 const KEY_GAP: std::time::Duration = std::time::Duration::from_millis(120);
@@ -122,7 +129,8 @@ pub fn init(dir: PathBuf, mut urls: UnboundedReceiver<String>, cx: &mut App) {
 fn dispatch(ev: Event, cx: &mut App) {
     let Some(handle) = crate::windows::window_for(ev.env(), cx) else { return };
     let Some(view) = crate::windows::app_view(handle, cx) else { return };
-    view.update(cx, |view, cx| view.on_remote_event(ev, cx));
+    // With the window: a `spawn` starts a terminal view.
+    let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.on_remote_event(ev, window, cx)));
 }
 
 /// A URL macOS handed us: a sign-in callback, matched to its window by `state`.
@@ -295,7 +303,7 @@ impl AppView {
         let device = self.remote.device.clone();
         let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
         let control = self.remote.cfg.env(&self.env_id).control;
-        let hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control);
+        let hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
         let tree = messages::tree(&self.remote_workspaces(cx));
         let sessions = self.remote_sessions(cx);
         self.remote.typed.retain(|id, key| sessions.get(id).and_then(|s| s["pending"].get("key")).and_then(Value::as_str) == Some(key.as_str()));
@@ -330,6 +338,27 @@ impl AppView {
             run.sent.remove(&id);
             let _ = tx.send(ToProducer::Gone(id));
         }
+    }
+
+    /// The `(agentResume.agent, agentResume.launcher)` pairs of this window's panes.
+    pub(crate) fn saved_launchers(&self) -> Vec<(String, String)> {
+        self.state
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.containers)
+            .filter_map(|c| crate::agent::resume::Resume::load(&c.content.extra))
+            .filter_map(|r| Some((r.agent, r.launcher?)))
+            .collect()
+    }
+
+    /// What `spawn` may start in this window (`hello.launchers`): Settings' list, else the defaults.
+    pub(crate) fn remote_launchers(&self) -> Vec<launch::Launcher> {
+        launch::launchers(self.remote.cfg.launchers.as_deref(), &self.saved_launchers())
+    }
+
+    /// The defaults this window would use (Settings shows them while the list is not set).
+    pub(crate) fn remote_default_launchers(&self) -> Vec<launch::Launcher> {
+        launch::launchers(None, &self.saved_launchers())
     }
 
     /// Panes whose agent runs but sent no hook since Lite started: their saved session (the one "Resume" offers),
@@ -507,7 +536,7 @@ impl AppView {
         self.remote.status = ConnStatus::Off;
     }
 
-    pub(crate) fn on_remote_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+    pub(crate) fn on_remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             // Only the running producer's (a stopped one may still be winding down).
             Event::Status { status, producer, .. } => {
@@ -534,7 +563,7 @@ impl AppView {
                 self.remote.login_started = None;
                 self.remote.login_error = Some(error);
             }
-            Event::Cmd { cmd, .. } => self.remote_cmd(cmd, cx),
+            Event::Cmd { cmd, .. } => self.remote_cmd(cmd, window, cx),
         }
         self.remote_sync(cx);
         cx.notify();
@@ -543,10 +572,15 @@ impl AppView {
     /// A command from the web: gated, then typed into the session's pane; always answered. A `permission` or
     /// `answer` must match the session's current pending (Claude Code only); its keys are typed one step at a
     /// time, and `ok` means queued, not confirmed.
-    fn remote_cmd(&mut self, cmd: Cmd, cx: &mut Context<Self>) {
+    fn remote_cmd(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         let Some(run) = &self.remote.running else { return };
         let tx = run.tx.clone();
         let control = self.remote.cfg.env(&self.env_id).control;
+        if let Action::Spawn { workspace_id, launcher } = &cmd.action {
+            let result = self.remote_spawn(control, workspace_id, launcher, window, cx);
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            return;
+        }
         let published = run.sent.contains_key(&cmd.session_id);
         let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
         let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
@@ -569,6 +603,7 @@ impl AppView {
                     });
                 }
             }
+            Action::Spawn { .. } => unreachable!("handled above"),
             Action::Permission { .. } | Action::Answer { .. } => {
                 let steps = self.remote_pending_steps(&cmd, cx);
                 result = steps.as_ref().map(|_| ()).map_err(|e| *e);
@@ -611,6 +646,74 @@ impl AppView {
             }
             _ => Err("unknown_action"),
         }
+    }
+
+    /// `spawn`: a new local terminal in workspace `workspace_id`, in its working directory, beside its focused
+    /// (else last) pane, without taking the focus or switching workspaces; started at once (also in a workspace
+    /// that isn't shown, whose panes would otherwise start only when it is), persistent when terminals are. Its
+    /// launcher is typed once the shell has drawn its prompt ([`Self::remote_type_launcher`]); Ok means the pane
+    /// was created.
+    fn remote_spawn(&mut self, control: bool, workspace_id: &str, launcher: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let known = self.remote_launchers().iter().any(|l| l.cmd == launcher);
+        let ws_ix = self.state.workspaces.iter().position(|w| w.id == workspace_id);
+        messages::gate_spawn(control, known, ws_ix.is_some())?;
+        let ws_ix = ws_ix.expect("gated");
+        let id = crate::model::workspace::new_id("c");
+        let ws = &mut self.state.workspaces[ws_ix];
+        let cwd = ws.working_directory.clone().filter(|c| !c.trim().is_empty());
+        let content = crate::model::workspace::ContainerContent::local_terminal(cwd.clone());
+        // Across the target's longer side, as a pane brought back from its chip is (when it is on screen).
+        let bounds = self.pane_bounds.borrow();
+        let direction = |target: &str| match bounds.get(target) {
+            Some(b) if b.size.height > b.size.width => crate::model::layout::Direction::Vertical,
+            _ => crate::model::layout::Direction::Horizontal,
+        };
+        ws.add_beside_focused(crate::model::workspace::Container { id: id.clone(), content }, direction);
+        drop(bounds);
+        // The container is in the workspace now: the persistent session's metadata names it.
+        let spawned = crate::terminal::view::TerminalView::spawn_local(&id, cwd.map(PathBuf::from), self.agent_env(&id), self.ptyd_meta(&id));
+        match spawned {
+            Ok(spawned) => self.add_pane(id.clone(), spawned, None, window, cx),
+            Err(e) => {
+                // The pane stays, as one whose shell failed at startup does: tried again when its workspace shows.
+                log::error!("[remote] env={}: starting a shell for {id}: {e:#}", self.env_id);
+                self.changed(cx);
+                return Err("open_failed");
+            }
+        }
+        self.changed(cx);
+        log::info!("[remote] env={}: spawn {launcher} in {id} (workspace {workspace_id})", self.env_id);
+        self.remote_type_launcher(id, launcher.to_owned(), cx);
+        Ok(())
+    }
+
+    /// Type `launcher` and Enter into a new pane once its shell is ready: its screen shows something (the prompt)
+    /// and stayed the same for one look, or [`SHELL_READY_WAIT`] passed. Typed as the Resume button types its
+    /// line, so the pane learns the launcher (agentResume) from it. Stops if the pane closes first.
+    fn remote_type_launcher(&self, pane_id: String, launcher: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut last: Option<String> = None;
+            loop {
+                cx.background_executor().timer(SHELL_READY_TICK).await;
+                let screen = this.update(cx, |view, cx| view.panes.get(&pane_id).map(|p| p.view.read(cx).screen_text()));
+                let Ok(Some(screen)) = screen else {
+                    log::info!("[remote] {pane_id}: closed before its launcher was typed");
+                    return;
+                };
+                let drawn = !screen.trim().is_empty();
+                if (drawn && last.as_deref() == Some(screen.as_str())) || started.elapsed() >= SHELL_READY_WAIT {
+                    break;
+                }
+                last = drawn.then_some(screen);
+            }
+            let _ = this.update(cx, |view, cx| {
+                if let Some(pane) = view.panes.get(&pane_id) {
+                    pane.view.update(cx, |v, cx| v.type_text(&format!("{launcher}\r"), cx));
+                }
+            });
+        })
+        .detach();
     }
 
     /// Type `steps` into a pane ~120 ms apart, as a person would; stops when the pane closes or follows another

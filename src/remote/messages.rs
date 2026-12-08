@@ -31,11 +31,16 @@ fn redact(s: &str) -> String {
     sg_history::transcripts::redact_secrets(s)
 }
 
-pub fn hello(device_id: &str, device_name: &str, env_id: &str, env_name: &str, control: bool) -> Value {
-    json!({
+/// `launchers`: what `spawn` may start (super::launch); none: the field is left out.
+pub fn hello(device_id: &str, device_name: &str, env_id: &str, env_name: &str, control: bool, launchers: &[super::launch::Launcher]) -> Value {
+    let mut h = json!({
         "t": "hello", "v": 1, "producerId": format!("{device_id}:{env_id}"), "deviceId": device_id, "deviceName": device_name,
         "envId": env_id, "envName": env_name, "control": control,
-    })
+    });
+    if !launchers.is_empty() {
+        h["launchers"] = super::launch::to_json(launchers);
+    }
+    h
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -432,6 +437,8 @@ pub enum Action {
     Permission { key: String, option: u32 },
     /// Answer an `AskUserQuestion` dialog, one [`Answer`] per question in order.
     Answer { key: String, answers: Vec<Answer> },
+    /// Open a terminal in a workspace and run one of the window's launchers there (no session).
+    Spawn { workspace_id: String, launcher: String },
 }
 
 /// One question's answer: 1-based option numbers, or (single choice only) text for "Type something else".
@@ -449,6 +456,7 @@ impl Action {
             Action::Interrupt => "interrupt",
             Action::Permission { .. } => "permission",
             Action::Answer { .. } => "answer",
+            Action::Spawn { .. } => "spawn",
         }
     }
 
@@ -472,6 +480,12 @@ pub struct Cmd {
 pub fn parse_cmd(v: &Value) -> Result<Cmd, (Option<String>, &'static str)> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let id = s("id").filter(|i| !i.is_empty()).ok_or((None, "missing_id"))?;
+    // No session: the workspace and the launcher are checked against the window's.
+    if s("action").as_deref() == Some("spawn") {
+        let workspace_id = s("workspaceId").filter(|w| !w.is_empty()).ok_or((Some(id.clone()), "unknown_workspace"))?;
+        let launcher = s("launcher").filter(|l| super::launch::valid(l)).ok_or((Some(id.clone()), "unknown_launcher"))?;
+        return Ok(Cmd { id, session_id: String::new(), action: Action::Spawn { workspace_id, launcher } });
+    }
     let session_id = s("sessionId").filter(|i| !i.is_empty()).ok_or((Some(id.clone()), "missing_session"))?;
     let action = match s("action").as_deref() {
         Some("prompt") => match s("text").filter(|t| !t.trim().is_empty()) {
@@ -531,14 +545,28 @@ pub fn gate(control: bool, published: bool, pane_alive: bool, current: bool) -> 
     }
 }
 
+/// Whether a `spawn` may run: the window allows control, the launcher is one of its `hello.launchers`, the
+/// workspace is one of its own.
+pub fn gate_spawn(control: bool, launcher_known: bool, workspace_exists: bool) -> Result<(), &'static str> {
+    if !control {
+        Err("control_disabled")
+    } else if !launcher_known {
+        Err("unknown_launcher")
+    } else if !workspace_exists {
+        Err("unknown_workspace")
+    } else {
+        Ok(())
+    }
+}
+
 /// What a command types: a prompt pasted then submitted with ctrl-m (as the terminal bridge tells agents to
 /// submit to TUI agents), an interrupt is Esc.
 pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
     match action {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
-        // Typed step by step instead ([`permission_steps`], [`answer_steps`]).
-        Action::Permission { .. } | Action::Answer { .. } => (None, b""),
+        // Typed step by step instead ([`permission_steps`], [`answer_steps`]); a spawn types into a new pane.
+        Action::Permission { .. } | Action::Answer { .. } | Action::Spawn { .. } => (None, b""),
     }
 }
 

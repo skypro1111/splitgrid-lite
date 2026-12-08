@@ -194,6 +194,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_added_beside_the_focused_one_leaves_the_focus() {
+        let new = |id: &str| Container { id: id.into(), content: ContainerContent::local_terminal(None) };
+        let mut ws = ws3();
+        ws.add_beside_focused(new("d"), |t| {
+            assert_eq!(t, "c");
+            Direction::Vertical
+        });
+        assert_eq!(ws.leaves(), ["a", "b", "c", "d"]);
+        assert_eq!(ws.focused_container_id.as_deref(), Some("c"), "focus stays");
+        assert!(ws.container("d").is_some());
+        // The focused pane collapsed (not in the layout): beside the last pane.
+        let mut ws = ws3();
+        ws.collapse("c", None);
+        ws.focused_container_id = Some("c".into());
+        ws.add_beside_focused(new("d"), |t| {
+            assert_eq!(t, "b");
+            Direction::Horizontal
+        });
+        assert_eq!(ws.leaves(), ["a", "b", "d"]);
+        assert_eq!(ws.collapsed_in("b"), ["c"], "the collapsed pane stays where it was");
+        // No layout at all: the only pane.
+        let mut ws = ws3();
+        ws.layout_tree = None;
+        ws.focused_container_id = None;
+        ws.add_beside_focused(new("d"), |_| Direction::Horizontal);
+        assert_eq!((ws.leaves(), ws.focused_container_id.as_deref()), (vec!["d".to_owned()], Some("d")));
+    }
+
+    #[test]
     fn the_last_pane_cannot_collapse() {
         let mut ws = ws3();
         ws.collapse("a", None);

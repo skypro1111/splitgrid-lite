@@ -55,6 +55,8 @@ describe('answer form', () => {
   it('turns error codes into readable words', () => {
     expect(cmdErrorText('stale_pending')).toMatch(/changed or was already answered/);
     expect(cmdErrorText('bad_answer')).toMatch(/doesn't fit/);
+    expect(cmdErrorText('unknown_launcher')).toMatch(/no longer offers this launcher/);
+    expect(cmdErrorText('unknown_workspace')).toMatch(/no longer open/);
     expect(cmdErrorText('unsupported_agent')).toMatch(/only for Claude Code/);
     expect(cmdErrorText('control is off in this window')).toBe('Control is off in this window.');
     expect(cmdErrorText(undefined)).toMatch(/refused/);

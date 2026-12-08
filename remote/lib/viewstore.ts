@@ -3,7 +3,7 @@ import { mergeItems } from './items';
 import { BACKLOG_CAP, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
 
 export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
-export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer';
+export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn';
 export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: CmdAction; at: number };
 
 export interface ViewState {
@@ -89,6 +89,8 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
         workspaces: fresh ? [] : prev.workspaces,
         sessions: fresh ? [] : prev.sessions,
       };
+      if (msg.launchers) p.launchers = msg.launchers;
+      if (!fresh && prev.commands) p.commands = prev.commands;
       const pre = `${pid}\n`;
       return { ...s, producers: { ...s.producers, [pid]: p }, ...(fresh ? { loaded: dropKeys(s.loaded, (k) => k.startsWith(pre)) } : {}) };
     }
@@ -103,9 +105,11 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
       const ids = new Set([msg.sessionId]);
       for (const x of s.producers[pid]?.sessions ?? []) if (x.parentId === msg.sessionId) ids.add(x.id);
       const keys = new Set([...ids].map((id) => itemKey(pid, id)));
-      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => !ids.has(x.id)) }));
+      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => !ids.has(x.id)), commands: dropIds(p.commands, ids) }));
       return { ...next, items: dropKeys(next.items, (x) => keys.has(x)), loaded: dropKeys(next.loaded, (x) => keys.has(x)) };
     }
+    case 'commands':
+      return withProducer(s, pid, (p) => ({ ...p, commands: { ...p.commands, [msg.sessionId]: msg.commands } }));
     case 'items': {
       const k = itemKey(pid, msg.sessionId);
       // A reset replaces whatever we had; a delta only applies on top of a loaded backlog.
@@ -115,6 +119,11 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
     }
   }
   return s;
+}
+
+function dropIds<T>(rec: Record<string, T> | undefined, ids: Set<string>): Record<string, T> | undefined {
+  if (!rec || ![...ids].some((id) => Object.hasOwn(rec, id))) return rec;
+  return dropKeys(rec, (k) => ids.has(k));
 }
 
 function upsertSession(list: Session[], sess: Session): Session[] {
@@ -138,8 +147,11 @@ export interface PaneNode {
 export interface WorkspaceNode {
   id: string;
   name: string;
+  /** Empty for a workspace of the window without agent sessions (shown only where a new agent can be started). */
   panes: PaneNode[];
   waiting: number;
+  /** False for the "Other" group of sessions whose pane is not in the tree. */
+  real: boolean;
 }
 export interface EnvNode {
   producer: ProducerState;
@@ -215,7 +227,7 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
         sessions.sort(newestFirst);
         panes.push({ id: pane.id, title: pane.title, sessions, subs: subsFor(sessions), waiting: sessions.filter(isWaiting).length });
       }
-      if (panes.length) workspaces.push({ id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0) });
+      workspaces.push({ id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0), real: true });
     }
     // Sessions whose pane is not (yet) in the tree.
     const rest = top.filter((x) => !placed.has(x.id)).sort(newestFirst);
@@ -230,7 +242,7 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
         if (isWaiting(sess)) pn.waiting++;
       }
       const list = [...panes.values()];
-      workspaces.push({ id: '\u0000other', name: 'Other', panes: list, waiting: list.reduce((n, x) => n + x.waiting, 0) });
+      workspaces.push({ id: '\u0000other', name: 'Other', panes: list, waiting: list.reduce((n, x) => n + x.waiting, 0), real: false });
     }
     const env: EnvNode = {
       producer: p,

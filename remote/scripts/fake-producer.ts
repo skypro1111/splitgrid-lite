@@ -7,7 +7,7 @@
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
 import WebSocket from 'ws';
-import type { Item, Pending, RelayCmd, Session, Task, Workspace } from '../lib/protocol';
+import type { Item, Launcher, Pending, RelayCmd, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -19,12 +19,46 @@ const USER = process.env.FAKE_USER ?? 'dev-user';
 const DEVICE_ID = 'demo-device-0001';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// What `spawn` may start. `old-wrapper` is still in the hello but (as if just removed in Settings → Remote) the
+// window refuses it with `unknown_launcher`, so the web's inline error can be seen.
+const LAUNCHERS: Launcher[] = [
+  { cmd: 'ccc', agent: 'claude' },
+  { cmd: 'claude', agent: 'claude' },
+  { cmd: 'ggg', agent: 'antigravity' },
+  { cmd: 'codex', agent: 'codex' },
+  { cmd: 'old-wrapper', agent: 'claude' },
+];
+const REFUSED_LAUNCHERS = new Set(['old-wrapper']);
+
+// A Claude Code session's slash commands: built-ins, the user's skills and commands, a project one and plugin ones.
+const CLAUDE_COMMANDS: SlashCommand[] = [
+  { name: 'clear', description: 'Clear the conversation history and free up context', source: 'builtin' },
+  { name: 'compact', description: 'Clear the history but keep a summary in context', source: 'builtin', args: '[instructions]' },
+  { name: 'context', description: 'Show the current context usage', source: 'builtin' },
+  { name: 'cost', description: 'Show the total cost and duration of the session', source: 'builtin' },
+  { name: 'demo-tools:changelog', description: 'Draft a changelog entry from the commits since the last tag', source: 'plugin', args: '[since]' },
+  { name: 'demo-tools:lint-fix', description: 'Run the linters and fix what they report', source: 'plugin' },
+  { name: 'deploy-demo', description: 'Build and deploy the demo service to the staging box (synthetic)', source: 'project', args: '[env]' },
+  { name: 'explain', description: 'Explain a file or symbol in plain words', source: 'user', args: '<path or symbol>' },
+  { name: 'init', description: 'Write a CLAUDE.md with notes about this codebase', source: 'builtin' },
+  { name: 'pr-summary', description: 'Summarize the current branch as a pull request description', source: 'user' },
+  { name: 'review', description: 'Review a pull request', source: 'builtin', args: '[pr number]' },
+  { name: 'security-review', description: 'Review the pending changes on this branch for security problems', source: 'builtin' },
+  { name: 'test-plan', description: 'Write a test plan for the change in progress, with edge cases and the commands to run each check', source: 'user', args: '[scope]' },
+];
+const AGY_COMMANDS: SlashCommand[] = [
+  { name: 'compact', description: 'Summarize the conversation to save context', source: 'builtin' },
+  { name: 'review', description: 'Review the working tree changes', source: 'builtin' },
+];
+
 class FakeWindow {
   ws: WebSocket | null = null;
   sessions = new Map<string, Session>();
   items = new Map<string, Item[]>();
   workspaces: Workspace[] = [];
   seq = new Map<string, number>();
+  commands = new Map<string, SlashCommand[]>();
+  spawned = 0;
   constructor(
     readonly envId: string,
     readonly envName: string,
@@ -58,9 +92,10 @@ class FakeWindow {
   }
 
   sendAll() {
-    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control });
+    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS });
     this.send({ t: 'tree', workspaces: this.workspaces });
     for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
+    for (const [sid, commands] of this.commands) this.send({ t: 'commands', sessionId: sid, commands });
     for (const [sid, items] of this.items) this.send({ t: 'items', sessionId: sid, reset: true, items: items.slice(-300) });
   }
 
@@ -70,9 +105,18 @@ class FakeWindow {
   }
 
   upsert(s: Session) {
+    const fresh = !this.sessions.has(s.id);
     this.sessions.set(s.id, s);
     if (!this.items.has(s.id)) this.items.set(s.id, []);
     this.send({ t: 'session', session: s });
+    // As in Lite: commands after the session's first `session` frame (subagent sessions take none).
+    if (fresh && !s.parentId) {
+      const commands = s.agent === 'claude' ? CLAUDE_COMMANDS : s.agent === 'antigravity' ? AGY_COMMANDS : null;
+      if (commands) {
+        this.commands.set(s.id, commands);
+        this.send({ t: 'commands', sessionId: s.id, commands });
+      }
+    }
   }
 
   patch(id: string, p: Partial<Session>) {
@@ -136,6 +180,7 @@ class FakeWindow {
   gone(sessionId: string) {
     this.sessions.delete(sessionId);
     this.items.delete(sessionId);
+    this.commands.delete(sessionId);
     this.send({ t: 'gone', sessionId });
   }
 
@@ -146,6 +191,7 @@ class FakeWindow {
 
   onCmd(cmd: RelayCmd) {
     if (cmd.t !== 'cmd') return;
+    if (cmd.action === 'spawn') return this.spawn(cmd);
     const s = this.sessions.get(cmd.sessionId);
     if (!this.control || !s || s.parentId) {
       const error = !this.control ? 'control is off' : !s ? 'unknown session' : 'a subagent session is read only';
@@ -173,6 +219,27 @@ class FakeWindow {
       return;
     }
     void this.reply(s.id, cmd.text);
+  }
+
+  /** Lite's `spawn`: a new terminal pane in the workspace running the launcher; its session shows up with the
+   *  agent's first hook, a couple of seconds later. */
+  spawn(cmd: Extract<RelayCmd, { action: 'spawn' }>) {
+    const l = LAUNCHERS.find((x) => x.cmd === cmd.launcher && !REFUSED_LAUNCHERS.has(x.cmd));
+    const w = this.workspaces.find((x) => x.id === cmd.workspaceId);
+    const error = !this.control ? 'control is off' : !l ? 'unknown_launcher' : !w ? 'unknown_workspace' : null;
+    console.log(`[${this.envName}] spawn ${cmd.launcher} in ${cmd.workspaceId}: ${error ?? 'ok'}`);
+    if (error || !l || !w) return this.send({ t: 'cmdResult', id: cmd.id, ok: false, error });
+    const n = ++this.spawned;
+    const paneId = `pane-spawn-${n}`;
+    const sid = `demo-spawn-${this.envId}-${n}`;
+    this.setTree(this.workspaces.map((x) => (x.id === w.id ? { ...x, panes: [...x.panes, { id: paneId, title: l.cmd, sessionIds: [] }] } : x)));
+    this.send({ t: 'cmdResult', id: cmd.id, ok: true });
+    setTimeout(() => {
+      const at = Date.now();
+      this.setTree(this.workspaces.map((x) => ({ ...x, panes: x.panes.map((p) => (p.id === paneId ? { ...p, sessionIds: [sid] } : p)) })));
+      this.upsert({ id: sid, paneId, workspaceId: w.id, agent: l.agent ?? 'claude', cwd: w.cwd, state: 'ready', detail: 'Started from the web', startedAt: at, updatedAt: at, pending: null });
+      this.add(sid, { kind: 'notice', text: `Started \`${l.cmd}\` from the web (fake producer)` });
+    }, 2500);
   }
 
   /** What the dialog on the (fake) screen asks: by default the published pending's key. A different value
@@ -244,6 +311,8 @@ function seed() {
         { id: 'pane-b', title: 'codex', sessionIds: [S_CODEX] },
       ],
     },
+    // No agent sessions: listed only to start one there.
+    { id: 'ws-empty', name: 'demo-empty', cwd: '/tmp/demo-empty', panes: [] },
     {
       id: ws3,
       name: 'demo-dialogs',

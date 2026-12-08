@@ -24,6 +24,7 @@ use tungstenite::{Message, WebSocket};
 
 use super::auth::{self, TokenError};
 use super::messages;
+use super::slash::{self, SlashCommand};
 use super::tail::{self, Tail};
 use super::tasks::Kind;
 use super::{ConnStatus, Event};
@@ -43,6 +44,8 @@ const TICK: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A session's slash commands are read again on a hook at most this often (and when its cwd changes).
+const COMMANDS_EVERY: Duration = Duration::from_secs(60);
 
 /// What the window tells its producer.
 pub enum ToProducer {
@@ -74,8 +77,18 @@ pub struct Producer {
     tails: HashMap<String, Tail>,
     /// Per Claude session: its subagents streamed as sessions of their own.
     subagents: HashMap<String, Subagents>,
-    /// Transcripts are read only under this folder's agent homes (the user's home; a temp dir in tests).
+    /// Per announced session (not subagents) of an agent that has them: its slash commands, as last sent.
+    commands: HashMap<String, Commands>,
+    /// Transcripts and slash commands are read only under this folder's agent homes (the user's home; a temp
+    /// dir in tests).
     home: PathBuf,
+}
+
+/// A session's slash commands (super::slash), when they were read, and for which cwd.
+struct Commands {
+    list: Vec<SlashCommand>,
+    read_at: Instant,
+    cwd: Option<String>,
 }
 
 /// A Claude session's subagents (remote/PROTOCOL.md, "Subagent sessions"). Each `subagent` task in the
@@ -151,7 +164,8 @@ pub fn producer_url(relay: &str) -> Option<String> {
 impl Producer {
     pub fn new(id: u64, env: String, url: String, dir: PathBuf, keys: Arc<SecretBox>, rx: Receiver<ToProducer>, events: UnboundedSender<Event>) -> Self {
         let home = std::env::home_dir().unwrap_or_default();
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions: BTreeMap::new(), tails: HashMap::new(), subagents: HashMap::new(), home }
+        let (sessions, tails, subagents, commands) = (BTreeMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, home }
     }
 
     fn status(&self, s: ConnStatus) {
@@ -253,6 +267,8 @@ impl Producer {
                 self.with_tasks(&id, &mut s);
                 let new = self.sessions.insert(id.clone(), s.clone()).is_none();
                 let mut out = vec![messages::session_frame(s)];
+                // Its slash commands right after it: read when it is new or its cwd changed.
+                out.extend(self.refresh_commands(&id, false));
                 // Its transcript was read before the session was announced: its items now, after it.
                 if new && let Some(tail) = self.tails.get(&id) {
                     out.extend(messages::items_frames(&id, true, tail.backlog()));
@@ -266,6 +282,7 @@ impl Producer {
                 let mut out = self.drop_children(&id);
                 self.sessions.remove(&id);
                 self.tails.remove(&id);
+                self.commands.remove(&id);
                 out.push(messages::gone(&id));
                 out
             }
@@ -275,9 +292,36 @@ impl Producer {
                 }
                 vec![messages::control(on)]
             }
-            ToProducer::Transcript { session_id, agent, path, settle } => self.read_transcript(session_id, agent, path, settle),
+            ToProducer::Transcript { session_id, agent, path, settle } => {
+                let id = session_id.clone();
+                let mut out = self.read_transcript(session_id, agent, path, settle);
+                out.extend(self.refresh_commands(&id, true));
+                out
+            }
             ToProducer::CmdResult(v) => vec![v],
         }
+    }
+
+    /// The `commands` frame for an announced session when its list changed: read the first time, when its cwd
+    /// changed, and (`hook`) on a hook once [`COMMANDS_EVERY`] has passed. Subagents and agents without slash
+    /// commands (Codex) get none; an empty first list sends nothing.
+    fn refresh_commands(&mut self, id: &str, hook: bool) -> Option<Value> {
+        let s = self.sessions.get(id)?;
+        if s.get("parentId").is_some() {
+            return None;
+        }
+        let agent = s.get("agent").and_then(Value::as_str)?;
+        let cwd = s.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let due = match self.commands.get(id) {
+            None => true,
+            Some(c) => c.cwd != cwd || (hook && c.read_at.elapsed() >= COMMANDS_EVERY),
+        };
+        if !due {
+            return None;
+        }
+        let list = slash::for_session(agent, &self.home, cwd.as_deref().map(Path::new))?;
+        let old = self.commands.insert(id.to_owned(), Commands { list: list.clone(), read_at: Instant::now(), cwd });
+        (old.map(|o| o.list).unwrap_or_default() != list).then(|| slash::frame(id, &list))
     }
 
     fn with_title(&self, id: &str, s: &mut Value) {
@@ -457,12 +501,15 @@ impl Producer {
         out
     }
 
-    /// Everything, after a (re)connect: hello, tree, sessions (subagents after the parents), then each session's
-    /// backlog.
+    /// Everything, after a (re)connect: hello, tree, sessions (subagents after the parents), their slash
+    /// commands, then each session's backlog.
     fn snapshot(&self) -> Vec<Value> {
         let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
         let (children, parents): (Vec<&Value>, Vec<&Value>) = self.sessions.values().partition(|s| s.get("parentId").is_some());
         out.extend(parents.into_iter().chain(children).cloned().map(messages::session_frame));
+        let mut commands: Vec<(&String, &Commands)> = self.commands.iter().filter(|(id, c)| !c.list.is_empty() && self.sessions.contains_key(*id)).collect();
+        commands.sort_by_key(|(id, _)| *id);
+        out.extend(commands.into_iter().map(|(id, c)| slash::frame(id, &c.list)));
         for (id, tail) in &self.tails {
             if self.sessions.contains_key(id) {
                 out.extend(messages::items_frames(id, true, tail.backlog()));
@@ -791,11 +838,12 @@ mod tests {
         moved["state"] = "done".into();
         assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), moved))), ["session:s1"]);
 
-        // A reconnect: the parent, then its child, then the backlogs.
+        // A reconnect: the parent, then its child, the parent's slash commands (none for the child), then the
+        // backlogs.
         let snapshot = p.snapshot();
         let order = kinds(&snapshot);
-        assert_eq!(&order[..2], ["session:s1", "session:s1/a1"]);
-        let mut items: Vec<&str> = order[2..].iter().map(String::as_str).collect();
+        assert_eq!(&order[..3], ["session:s1", "session:s1/a1", "commands:s1"]);
+        let mut items: Vec<&str> = order[3..].iter().map(String::as_str).collect();
         items.sort_unstable();
         assert_eq!(items, ["items:s1", "items:s1/a1"]);
         assert_eq!(snapshot.iter().find(|f| f["sessionId"] == "s1/a1").unwrap()["items"].as_array().unwrap().len(), 3);
@@ -851,6 +899,67 @@ mod tests {
         assert_eq!(kinds(&frames), ["session:s1", "items:s1", "gone:s1/a1"]);
         assert!(!p.sessions.contains_key("s1/a1") && !p.tails.contains_key("s1/a1"));
         assert!(frames[0]["session"]["tasks"].as_array().unwrap().iter().all(|t| t["id"] != "t1"));
+    }
+
+    /// A session's slash commands follow its first `session` frame, again only when the list changes (a hook
+    /// re-reads them at most once a minute, a new cwd at once), come back on a reconnect after the sessions, and
+    /// go with it. Subagents, Codex, and an agent without any get none.
+    #[test]
+    fn slash_commands_follow_their_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, _) = subagent_home(dir.path());
+        let project = dir.path().join("work/app");
+        std::fs::create_dir_all(project.join(".claude/commands")).unwrap();
+        std::fs::write(project.join(".claude/commands/ship.md"), "---\ndescription: Ship it\n---\n").unwrap();
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } })]);
+        let session = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "cwd": project, "state": "working", "pending": null });
+
+        // Read before its session (Lite's startup): nothing; then the session, its commands, its items.
+        assert!(p.apply(ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false }).is_empty());
+        let frames = p.apply(ToProducer::Session("s1".into(), session.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1", "items:s1"]);
+        let list = frames[1]["commands"].as_array().unwrap();
+        assert!(list.iter().any(|c| c["name"] == "ship" && c["source"] == "project" && c["description"] == "Ship it"));
+        assert!(list.iter().any(|c| c["name"] == "compact" && c["source"] == "builtin"));
+        let names: Vec<&str> = list.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert!(names.windows(2).all(|w| w[0] <= w[1]), "sorted");
+
+        // An unchanged upsert, and a hook within the minute: no commands.
+        assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), session.clone()))), ["session:s1"]);
+        std::fs::write(project.join(".claude/commands/land.md"), "x").unwrap();
+        append(&path, json!({ "type": "user", "uuid": "u2", "message": { "content": "And the lexer" } }));
+        let hook = || ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false };
+        assert_eq!(kinds(&p.apply(hook())), ["items:s1"]);
+        // A minute later: read again, sent as it changed; read again unchanged: nothing.
+        let backdate = |p: &mut Producer| p.commands.get_mut("s1").unwrap().read_at = Instant::now().checked_sub(COMMANDS_EVERY).unwrap();
+        backdate(&mut p);
+        let frames = p.apply(hook());
+        assert_eq!(kinds(&frames), ["commands:s1"]);
+        assert!(frames[0]["commands"].as_array().unwrap().iter().any(|c| c["name"] == "land"));
+        backdate(&mut p);
+        assert!(p.apply(hook()).is_empty());
+
+        // Another cwd: read at once.
+        let mut moved = session.clone();
+        moved["cwd"] = dir.path().join("elsewhere").to_string_lossy().into_owned().into();
+        let frames = p.apply(ToProducer::Session("s1".into(), moved));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1"]);
+        assert!(!frames[1]["commands"].as_array().unwrap().iter().any(|c| c["source"] == "project"));
+
+        // Codex has none; an Antigravity session without skills sends nothing either.
+        for (id, agent) in [("s2", "codex"), ("s3", "antigravity")] {
+            assert_eq!(kinds(&p.apply(ToProducer::Session(id.into(), json!({ "id": id, "agent": agent, "state": "working" })))), [format!("session:{id}")]);
+        }
+
+        // A reconnect: sessions, then commands, then backlogs.
+        let order = kinds(&p.snapshot());
+        assert_eq!(order.iter().filter(|k| k.starts_with("commands:")).collect::<Vec<_>>(), ["commands:s1"]);
+        let first_commands = order.iter().position(|k| k.starts_with("commands:")).unwrap();
+        assert!(order[..first_commands].iter().all(|k| k.starts_with("session:")));
+        assert!(order[first_commands + 1..].iter().all(|k| k.starts_with("items:")));
+
+        assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1"]);
+        assert!(!p.commands.contains_key("s1"));
     }
 
     /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.
@@ -914,7 +1023,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (etx, mut erx) = futures::channel::mpsc::unbounded();
         let mut p = Producer::new(1, "env-a".into(), format!("ws://127.0.0.1:{port}/ws/producer"), dir.path().into(), keys, rx, etx);
-        p.apply(ToProducer::Hello(messages::hello("d", "Mac", "env-a", "Work", true)));
+        p.apply(ToProducer::Hello(messages::hello("d", "Mac", "env-a", "Work", true, &[])));
         p.apply(ToProducer::Tree(json!({ "t": "tree", "workspaces": [] })));
         p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
         let ws = connect(&p.url, "tok-123").unwrap();

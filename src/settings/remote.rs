@@ -1,7 +1,8 @@
 //! Settings → Remote: SplitGrid Remote for this window (crate::remote). Sign in / Sign out act at once (they are
 //! not settings); the two switches and the relay address follow Settings' draft (Save applies them). All of it is
 //! Lite-only (native-settings.json, `remote`), so it has a draft of its own rather than the app-settings one.
-//! The switches are per environment; the relay address is one for the app.
+//! The switches are per environment; the relay address and the launch commands are one for the app (the launch
+//! commands' defaults come from each window's panes).
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,6 +11,7 @@ use gpui_kit::*;
 use super::{card, ghost_button, toggle};
 use crate::app::AppView;
 use crate::remote::ConnStatus;
+use crate::remote::launch;
 use crate::theme::*;
 use crate::ui::px;
 
@@ -21,17 +23,28 @@ pub struct RemoteDraft {
     pub relay_url: Option<String>,
     pub(crate) relay_input: Option<Entity<InputState>>,
     _relay_sub: Option<Subscription>,
+    /// The launch commands: Some(None) puts them back to the defaults.
+    pub launchers: Option<Option<Vec<String>>>,
+    pub(crate) launchers_input: Option<Entity<InputState>>,
+    _launchers_sub: Option<Subscription>,
 }
 
 impl RemoteDraft {
     pub fn len(&self) -> usize {
-        [self.stream.is_some(), self.control.is_some(), self.relay_url.is_some()].iter().filter(|b| **b).count()
+        [self.stream.is_some(), self.control.is_some(), self.relay_url.is_some(), self.launchers.is_some()].iter().filter(|b| **b).count()
     }
 
     /// Drop the staged values (the field keeps its entity).
     pub fn clear(&mut self) {
-        (self.stream, self.control, self.relay_url) = (None, None, None);
+        (self.stream, self.control, self.relay_url, self.launchers) = (None, None, None, None);
     }
+}
+
+/// The launch-commands field as typed, as it is saved: the defaults' list is "not set" (so it keeps following the
+/// window's panes), anything else the list itself (empty: none).
+fn launchers_value(text: &str, defaults: &[String]) -> Option<Vec<String>> {
+    let typed = launch::parse_field(text);
+    (typed != defaults).then_some(typed)
 }
 
 /// Stage `value`; one equal to the saved value leaves the draft (as `stage` does for app settings).
@@ -46,8 +59,36 @@ impl AppView {
         (env.stream, env.control, cfg.relay_url)
     }
 
-    /// The relay field: every edit is staged (Save applies it).
+    /// The saved launch commands (None: never set).
+    fn launchers_saved(&self) -> Option<Vec<String>> {
+        self.store.settings().remote.launchers
+    }
+
+    fn launchers_defaults(&self) -> Vec<String> {
+        self.remote_default_launchers().into_iter().map(|l| l.cmd).collect()
+    }
+
+    /// The field's text for a list (None: the defaults).
+    fn launchers_text(&self, list: Option<&[String]>) -> String {
+        list.map_or_else(|| self.launchers_defaults(), <[String]>::to_vec).join(", ")
+    }
+
+    /// The relay and launch-commands fields: every edit is staged (Save applies it).
     pub(crate) fn ensure_relay_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manager.remote.launchers_input.is_none() {
+            let text = self.launchers_text(self.launchers_saved().as_deref());
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("ccc, claude, agy, codex").default_value(text));
+            self.manager.remote._launchers_sub = Some(cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+                if !matches!(ev, InputEvent::Change) {
+                    return;
+                }
+                let value = launchers_value(&input.read(cx).value(), &this.launchers_defaults());
+                let saved = this.launchers_saved();
+                stage_value(&mut this.manager.remote.launchers, value, &saved);
+                cx.notify();
+            }));
+            self.manager.remote.launchers_input = Some(input);
+        }
         if self.manager.remote.relay_input.is_some() {
             return;
         }
@@ -71,11 +112,14 @@ impl AppView {
         if d.len() == 0 {
             return;
         }
-        let (stream, control, url) = (d.stream.take(), d.control.take(), d.relay_url.take());
+        let (stream, control, url, launchers) = (d.stream.take(), d.control.take(), d.relay_url.take(), d.launchers.take());
         let env = self.env_id.clone();
         let saved = self.store.update_remote(|r| {
             if let Some(u) = url {
                 r.relay_url = u;
+            }
+            if let Some(l) = launchers {
+                r.launchers = l;
             }
             let e = r.envs.entry(env).or_default();
             if let Some(s) = stream {
@@ -91,15 +135,31 @@ impl AppView {
         crate::remote::bump();
     }
 
-    /// Discard: the field back to the saved address.
+    /// Discard: the fields back to the saved address and launch commands.
     pub(super) fn discard_remote_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.manager.remote.clear();
         let saved = self.remote_saved().2;
         if let Some(input) = &self.manager.remote.relay_input {
             input.update(cx, |i, cx| i.set_value(saved, window, cx));
         }
-        // Its Change staged the saved value, which stage_value drops again.
+        let text = self.launchers_text(self.launchers_saved().as_deref());
+        if let Some(input) = &self.manager.remote.launchers_input {
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+        // Their Change staged the saved values, which stage_value drops again.
         self.manager.remote.relay_url = None;
+        self.manager.remote.launchers = None;
+    }
+
+    /// "Use the defaults": the field shows them, which stages "not set".
+    fn launchers_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.launchers_text(None);
+        if let Some(input) = &self.manager.remote.launchers_input {
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+        let saved = self.launchers_saved();
+        stage_value(&mut self.manager.remote.launchers, None, &saved);
+        cx.notify();
     }
 
     pub(super) fn render_remote(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -182,13 +242,57 @@ impl AppView {
             .child(div().mt(px(12.)).children(d.relay_input.as_ref().map(Input::new)))
             .child(line(conn.0, conn.1));
 
-        div().id("settings-remote").size_full().overflow_y_scroll().bg(bg_primary()).p(px(20.)).child(account).child(streaming).child(relay).into_any_element()
+        // What the web may start in a new pane: as staged, else as saved (None: the defaults).
+        let list = d.launchers.clone().unwrap_or_else(|| self.launchers_saved());
+        let effective = launch::launchers(list.as_deref(), &self.saved_launchers());
+        let sent = if effective.is_empty() {
+            ("None: the web page can't start agents in this window.".to_owned(), TEXT_MUTED)
+        } else {
+            let names: Vec<String> = effective
+                .iter()
+                .map(|l| match &l.agent {
+                    Some(a) if *a != l.cmd => format!("{} ({a})", l.cmd),
+                    _ => l.cmd.clone(),
+                })
+                .collect();
+            (format!("Offered: {}", names.join(", ")), TEXT_MUTED)
+        };
+        let ignored = launch::invalid(list.as_deref().unwrap_or_default());
+        let launchers = card(
+            "Launch commands",
+            Some("With control allowed, the web page can open a terminal in a workspace and run one of these there, as typed: commas between them, one word each, no arguments. By default: the wrappers this window's agents were started with, then claude, agy and codex."),
+        )
+        .child(div().mt(px(12.)).children(d.launchers_input.as_ref().map(Input::new)))
+        .child(line(sent.0, sent.1))
+        .when(!ignored.is_empty(), |c| c.child(line(format!("Ignored (not one word): {}", ignored.join(", ")), ACCENT_YELLOW)))
+        .when(list.is_some(), |c| {
+            c.child(
+                div()
+                    .mt(px(12.))
+                    .child(
+                        ghost_button("remote-launchers-default", "Use the defaults")
+                            .on_click(cx.listener(|this, _, window, cx| this.launchers_to_defaults(window, cx))),
+                    ),
+            )
+        });
+
+        div()
+            .id("settings-remote")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(bg_primary())
+            .p(px(20.))
+            .child(account)
+            .child(streaming)
+            .child(relay)
+            .child(launchers)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stage_value;
+    use super::{launchers_value, stage_value};
 
     #[test]
     fn a_value_back_to_its_saved_one_leaves_the_draft() {
@@ -200,5 +304,18 @@ mod tests {
         let mut url = None;
         stage_value(&mut url, "wss://a".to_owned(), &String::new());
         assert_eq!(url.as_deref(), Some("wss://a"));
+    }
+
+    #[test]
+    fn the_defaults_typed_back_mean_not_set() {
+        let defaults: Vec<String> = ["ccc", "claude", "agy", "codex"].map(String::from).to_vec();
+        assert_eq!(launchers_value("ccc, claude,agy , codex", &defaults), None);
+        assert_eq!(launchers_value("ccc, claude", &defaults), Some(vec!["ccc".to_owned(), "claude".to_owned()]));
+        assert_eq!(launchers_value("  ", &defaults), Some(vec![]), "emptied: none");
+        let mut slot = None;
+        stage_value(&mut slot, launchers_value("claude", &defaults), &None);
+        assert_eq!(slot, Some(Some(vec!["claude".to_owned()])));
+        stage_value(&mut slot, launchers_value("ccc, claude, agy, codex", &defaults), &None);
+        assert_eq!(slot, None, "back to the saved \"not set\"");
     }
 }

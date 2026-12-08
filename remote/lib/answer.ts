@@ -61,5 +61,7 @@ export function cmdErrorText(error: string | undefined): string {
   if (e.startsWith('stale_pending')) return 'The question changed or was already answered. Check the current one and try again.';
   if (e.startsWith('bad_answer')) return "That answer doesn't fit the question (an option number is out of range). Pick again.";
   if (e.startsWith('unsupported_agent')) return 'Answering from the web works only for Claude Code sessions.';
+  if (e.startsWith('unknown_launcher')) return 'The window no longer offers this launcher. Check Settings → Remote in SplitGrid Lite.';
+  if (e.startsWith('unknown_workspace')) return 'This workspace is no longer open in the window.';
   return e.charAt(0).toUpperCase() + e.slice(1) + (/[.!?]$/.test(e) ? '' : '.');
 }

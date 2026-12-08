@@ -20,9 +20,13 @@ fn cut_keeps_char_boundaries_and_marks_the_cut() {
 
 #[test]
 fn hello_tree_and_session_shapes() {
-    let h = hello("dev-1", "Mac", "env-a", "Work", false);
+    let h = hello("dev-1", "Mac", "env-a", "Work", false, &[]);
     assert_eq!(h, json!({ "t": "hello", "v": 1, "producerId": "dev-1:env-a", "deviceId": "dev-1", "deviceName": "Mac",
                           "envId": "env-a", "envName": "Work", "control": false }));
+    let launchers = crate::remote::launch::launchers(None, &[("claude".into(), "ccc".into())]);
+    let h = hello("dev-1", "Mac", "env-a", "Work", true, &launchers);
+    assert_eq!(h["launchers"][0], json!({ "cmd": "ccc", "agent": "claude" }));
+    assert_eq!(h["launchers"].as_array().unwrap().len(), 4);
 
     let ws = vec![
         WorkspaceInfo {
@@ -443,4 +447,28 @@ fn two_questions_end_with_the_review_step() {
     assert_eq!(answer_steps(&call, &[pick(&[2]), pick(&[1])]), Ok(want));
     let call = ask(json!([question(2, false), question(2, false)]));
     assert_eq!(answer_steps(&call, &[other("x"), pick(&[1])]), Ok(vec![b"3".to_vec(), b"x".to_vec(), b"\r".to_vec(), b"1".to_vec(), b"1".to_vec()]));
+}
+
+#[test]
+fn spawn_parses_without_a_session_and_is_gated() {
+    let ok = parse_cmd(&json!({ "t": "cmd", "id": "k1", "sessionId": "", "action": "spawn", "workspaceId": "w1", "launcher": "ccc" })).unwrap();
+    assert_eq!(ok, Cmd { id: "k1".into(), session_id: String::new(), action: Action::Spawn { workspace_id: "w1".into(), launcher: "ccc".into() } });
+    assert_eq!((ok.action.name(), ok.action.key(), keystrokes(&ok.action)), ("spawn", None, (None, &b""[..])));
+    // No sessionId at all is fine too; arguments never pass as a launcher.
+    assert!(parse_cmd(&json!({ "t": "cmd", "id": "k2", "action": "spawn", "workspaceId": "w1", "launcher": "claude" })).is_ok());
+    for bad in ["ccc --dangerously-skip-permissions", "ccc; rm -rf ~", "", "$(x)"] {
+        let v = json!({ "t": "cmd", "id": "k3", "sessionId": "", "action": "spawn", "workspaceId": "w1", "launcher": bad });
+        assert_eq!(parse_cmd(&v).unwrap_err(), (Some("k3".into()), "unknown_launcher"), "{bad}");
+    }
+    let no_ws = json!({ "t": "cmd", "id": "k4", "sessionId": "", "action": "spawn", "launcher": "ccc" });
+    assert_eq!(parse_cmd(&no_ws).unwrap_err(), (Some("k4".into()), "unknown_workspace"));
+    // Other actions still need their session.
+    assert_eq!(parse_cmd(&json!({ "t": "cmd", "id": "k5", "sessionId": "", "action": "interrupt" })).unwrap_err().1, "missing_session");
+
+    assert_eq!(gate_spawn(true, true, true), Ok(()));
+    assert_eq!(gate_spawn(false, true, true), Err("control_disabled"));
+    assert_eq!(gate_spawn(false, false, false), Err("control_disabled"), "control first");
+    assert_eq!(gate_spawn(true, false, true), Err("unknown_launcher"));
+    assert_eq!(gate_spawn(true, false, false), Err("unknown_launcher"));
+    assert_eq!(gate_spawn(true, true, false), Err("unknown_workspace"));
 }

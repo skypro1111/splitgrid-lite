@@ -68,6 +68,10 @@ pub struct RemoteSettings {
     /// Per environment (= window): stream its agents, allow commands from the web. Both off by default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub envs: BTreeMap<String, RemoteEnv>,
+    /// What the web may start in a new pane (`spawn`), as typed in Settings → Remote; one for the app. None: never
+    /// set, so each window uses its defaults (crate::remote::launch); empty: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchers: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -509,6 +513,21 @@ mod tests {
         assert_eq!(store.remote_device_id(), id, "made once");
         let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
         assert!(raw.contains("\"relayUrl\"") && raw.contains("\"deviceId\""), "{raw}");
+    }
+
+    #[test]
+    fn remote_launchers_tell_never_set_from_none() {
+        let old: RemoteSettings = serde_json::from_str(r#"{ "relayUrl": "wss://r", "envs": { "e": { "stream": true } } }"#).unwrap();
+        assert_eq!(old.launchers, None, "an older file: never set");
+        assert!(!serde_json::to_string(&old).unwrap().contains("launchers"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.update_remote(|r| r.launchers = Some(Vec::new())).unwrap();
+        assert_eq!(store.settings().remote.launchers, Some(Vec::new()), "set to none is kept");
+        store.update_remote(|r| r.launchers = Some(vec!["ccc".into()])).unwrap();
+        assert_eq!(store.settings().remote.launchers.as_deref(), Some(&["ccc".to_owned()][..]));
+        let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"launchers\""), "{raw}");
     }
 
     #[test]
