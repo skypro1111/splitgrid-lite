@@ -2,8 +2,9 @@
 
 import { useState } from 'react';
 import type { Session } from '@/lib/protocol';
+import { runningTasks, taskSummary } from '@/lib/tasks';
 import type { DeviceNode, EnvNode, PaneNode } from '@/lib/viewstore';
-import { agentLabel, relTime, StateDot } from './bits';
+import { agentLabel, relTime, StateDot, TaskIcon } from './bits';
 
 export interface Selection {
   producerId: string;
@@ -19,6 +20,20 @@ function Waiting({ n }: { n: number }) {
   );
 }
 
+/** Running subagents / shells of a session, as a small count. */
+function RunningTasks({ s }: { s: Session }) {
+  const running = runningTasks(s);
+  if (!running.length) return null;
+  const kind = running.every((t) => t.kind === 'shell') ? 'shell' : 'subagent';
+  const label = taskSummary(s) ?? '';
+  return (
+    <span className="t-tasks" title={label} aria-label={label}>
+      <TaskIcon kind={kind} />
+      {running.length}
+    </span>
+  );
+}
+
 function SessionRow({ s, producerId, sel, onSelect, now }: { s: Session; producerId: string; sel: Selection | null; onSelect: (s: Selection) => void; now: number }) {
   const active = sel?.producerId === producerId && sel.sessionId === s.id;
   return (
@@ -30,6 +45,7 @@ function SessionRow({ s, producerId, sel, onSelect, now }: { s: Session; produce
     >
       <StateDot state={s.state} />
       <span className="t-title">{s.title || `${agentLabel(s.agent)} session`}</span>
+      <RunningTasks s={s} />
       <span className="t-meta">{relTime(s.updatedAt, now)}</span>
     </button>
   );

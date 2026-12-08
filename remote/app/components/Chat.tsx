@@ -2,8 +2,9 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Item, Pending, ProducerState, Session } from '@/lib/protocol';
+import { elapsed, taskCounts, taskStateLabel, taskSummary } from '@/lib/tasks';
 import type { CmdState } from '@/lib/viewstore';
-import { agentLabel, clock, StateBadge } from './bits';
+import { agentLabel, clock, StateBadge, TaskIcon } from './bits';
 import { Markdown } from './Markdown';
 
 type Row =
@@ -124,6 +125,72 @@ function PendingPanel({ pending }: { pending: Pending }) {
   );
 }
 
+/** `Date.now()`, every `ms` while `ms` is set. */
+function useTick(ms: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (ms === null) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(t);
+  }, [ms]);
+  return now;
+}
+
+/** The session's subagents and background shells: counts that open into a list. */
+function TaskStrip({ session }: { session: Session }) {
+  const [open, setOpen] = useState(false);
+  const tasks = session.tasks ?? [];
+  const c = taskCounts(session);
+  const anyRunning = c.subagents + c.shells + c.other > 0;
+  const now = useTick(open && anyRunning ? 1000 : null);
+  if (!tasks.length) return null;
+  const summary = taskSummary(session) ?? '';
+  return (
+    <div className="tasks">
+      <button type="button" className="tasks-toggle" aria-expanded={open} onClick={() => setOpen(!open)} title={summary}>
+        {c.subagents > 0 && (
+          <span className="chip chip-run">
+            <TaskIcon kind="subagent" />
+            {c.subagents} {c.subagents === 1 ? 'subagent' : 'subagents'}
+          </span>
+        )}
+        {c.shells > 0 && (
+          <span className="chip chip-run">
+            <TaskIcon kind="shell" />
+            {c.shells} {c.shells === 1 ? 'shell' : 'shells'}
+          </span>
+        )}
+        {c.other > 0 && <span className="chip chip-run">{c.other} other</span>}
+        {anyRunning && <span className="tasks-word">running</span>}
+        {c.unknown > 0 && <span className="chip">{c.unknown} unknown</span>}
+        {c.finished > 0 && <span className="chip">{c.finished} finished</span>}
+        <svg className="tasks-chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {open && (
+        <ul className="tasks-list" aria-label="Subagents and background shells">
+          {tasks.map((t) => {
+            const label = taskStateLabel(t, session);
+            const time = elapsed(t, now, session.state === 'ended');
+            return (
+              <li key={t.id} className={`task task-${label}`}>
+                <TaskIcon kind={t.kind} />
+                <span className="task-title" title={t.title}>
+                  {t.title || (t.kind === 'subagent' ? 'Subagent' : 'Shell')}
+                </span>
+                <span className="task-state">{label}</span>
+                <span className="task-time">{time ?? ''}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export interface ChatProps {
   producer: ProducerState;
   session: Session;
@@ -200,6 +267,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, onPrompt, onIn
           {session.cwd && <span className="mono" title={session.cwd}>{session.cwd}</span>}
           {session.detail && <span className="chat-detail">{session.detail}</span>}
         </div>
+        <TaskStrip session={session} />
       </header>
 
       <div className="chat-scroll" ref={scroller} onScroll={onScroll}>

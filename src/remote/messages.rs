@@ -176,6 +176,14 @@ pub fn session(s: &SessionInfo) -> Value {
     Value::Object(o)
 }
 
+/// A main-thread Stop hook that lists its background work and has none (`background_tasks: []`): nothing the
+/// session started still runs. Absent (older Claude Code) or from a subagent (`agent_id`): unknown.
+pub fn stop_without_background(payload: &Value) -> bool {
+    payload.get("hook_event_name").and_then(Value::as_str) == Some("Stop")
+        && payload.get("agent_id").is_none()
+        && payload.get("background_tasks").and_then(Value::as_array).is_some_and(Vec::is_empty)
+}
+
 pub fn session_frame(session: Value) -> Value {
     json!({ "t": "session", "session": session })
 }

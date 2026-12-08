@@ -58,6 +58,16 @@ describe('view reducer', () => {
     expect(s.producers['d:e']).toBeUndefined();
   });
 
+  it('a session update carries its tasks, and one without them clears none it never had', () => {
+    const tasks = [{ id: 'b1', kind: 'shell', title: 'npm run dev', state: 'running', startedAt: 5, background: true }];
+    let s = run([{ t: 'snapshot', producers: [producer()] }]);
+    s = run([{ t: 'fwd', producerId: 'd:e', msg: { t: 'session', session: sess('s1', { tasks }) } }], s);
+    expect(s.producers['d:e'].sessions.find((x) => x.id === 's1')?.tasks).toEqual(tasks);
+    expect(s.producers['d:e'].sessions.find((x) => x.id === 's2')?.tasks).toBeUndefined();
+    s = run([{ t: 'fwd', producerId: 'd:e', msg: { t: 'session', session: sess('s1', { tasks: [{ ...tasks[0], state: 'done', endedAt: 9 }] }) } }], s);
+    expect(s.producers['d:e'].sessions.find((x) => x.id === 's1')?.tasks?.[0].state).toBe('done');
+  });
+
   it('matches command results to sent commands', () => {
     let s = viewReducer(initialView, { type: 'cmdSent', id: 'c1', action: 'prompt', at: 0 });
     s = run([{ t: 'cmdResult', id: 'c1', ok: false, error: 'control is off' }, { t: 'cmdResult', id: 'zz', ok: true }], s);

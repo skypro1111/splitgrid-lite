@@ -106,6 +106,43 @@ describe('snapshot and forwarding', () => {
     expect(JSON.stringify(snap)).not.toContain('msg 1');
   });
 
+  it('forwards and keeps a session\'s tasks; old producers without tasks stay valid', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    const tasks = [
+      { id: 'b1', kind: 'shell', title: 'npm run dev', state: 'running', startedAt: 10, background: true },
+      { id: 'c1', kind: 'subagent', title: 'Review (reviewer)', state: 'done', startedAt: 5, endedAt: 9 },
+    ];
+    p.send({ t: 'session', session: session('s1', { tasks }) });
+    p.send({ t: 'session', session: session('s2') });
+    const v = connectViewer(relay);
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
+    expect(byId.s1.tasks).toEqual(tasks);
+    expect(byId.s2.tasks).toBeUndefined();
+    // An update without tasks replaces the list (the producer always sends the current one).
+    p.send({ t: 'session', session: session('s1', { tasks: [{ ...tasks[0], state: 'killed', endedAt: 20 }] }) });
+    const [fwd] = v.conn.take();
+    expect(fwd.t === 'fwd' && fwd.msg.t === 'session' && fwd.msg.session.tasks?.[0].state).toBe('killed');
+    // Unknown kinds and states pass as strings (forward compatible).
+    p.send({ t: 'session', session: session('s1', { tasks: [{ id: 'w1', kind: 'workflow', title: 'Deploy', state: 'paused' }] }) });
+    expect(v.conn.take()).toHaveLength(1);
+  });
+
+  it('a malformed task list is dropped, not the session or the socket', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.send({ t: 'session', session: { ...session('s1'), tasks: [{ id: 'x', kind: 'shell' }] } });
+    p.send({ t: 'session', session: { ...session('s2'), tasks: 'nope' } });
+    const msgs = v.conn.take();
+    expect(msgs.map((m) => m.t === 'fwd' && m.msg.t === 'session' && m.msg.session.id)).toEqual(['s1', 's2']);
+    expect(msgs.every((m) => m.t === 'fwd' && m.msg.t === 'session' && m.msg.session.tasks === undefined)).toBe(true);
+    expect(p.conn.closed).toBeNull();
+  });
+
   it('open returns the backlog', () => {
     const { relay } = setup();
     const p = connectProducer(relay);

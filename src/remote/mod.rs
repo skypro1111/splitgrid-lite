@@ -17,6 +17,7 @@ pub mod auth;
 pub mod client;
 pub mod messages;
 pub mod tail;
+pub mod tasks;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -261,7 +262,8 @@ impl AppView {
         }
         self.remote_sync(cx);
         if let (Some(run), Some(path)) = (&self.remote.running, transcript) {
-            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path: PathBuf::from(path) });
+            let settle = agent == "claude" && messages::stop_without_background(payload);
+            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path: PathBuf::from(path), settle });
         }
     }
 
@@ -424,7 +426,7 @@ impl AppView {
                 for (id, k) in &self.remote.sessions {
                     if let Some(path) = self.remote.transcripts.get(id).cloned() {
                         let tx = &self.remote.running.as_ref().expect("just set").tx;
-                        let _ = tx.send(ToProducer::Transcript { session_id: id.clone(), agent: k.agent.clone(), path });
+                        let _ = tx.send(ToProducer::Transcript { session_id: id.clone(), agent: k.agent.clone(), path, settle: false });
                     }
                 }
                 cx.notify();

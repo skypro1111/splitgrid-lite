@@ -32,7 +32,8 @@ const nextUpgrade = app.getUpgradeHandler();
 // On its first request Next adds its own 'upgrade' listener to the request's server, which then also handles
 // /ws/producer and /ws/viewer and closes them while our auth is still awaiting. Upgrades that are Next's go to
 // `nextUpgrade` below, so keep Next from adding that listener.
-(app as unknown as { didWebSocketSetup: boolean }).didWebSocketSetup = true;
+// In dev Next's own listener is what answers /_next/hmr, and fake auth doesn't await, so leave it there.
+if (!dev) (app as unknown as { didWebSocketSetup: boolean }).didWebSocketSetup = true;
 
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {

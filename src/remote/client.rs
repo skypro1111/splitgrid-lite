@@ -51,7 +51,8 @@ pub enum ToProducer {
     Gone(String),
     Control(bool),
     /// A hook came for a session: read what its transcript gained (the path already passed the gate).
-    Transcript { session_id: String, agent: String, path: PathBuf },
+    /// `settle`: it was a Stop that reported no background work left, so nothing of the session still runs.
+    Transcript { session_id: String, agent: String, path: PathBuf, settle: bool },
     CmdResult(Value),
 }
 
@@ -197,6 +198,7 @@ impl Producer {
             }
             ToProducer::Session(id, mut s) => {
                 self.with_title(&id, &mut s);
+                self.with_tasks(&id, &mut s);
                 let new = self.sessions.insert(id.clone(), s.clone()).is_none();
                 let mut out = vec![messages::session_frame(s)];
                 // Its transcript was read before the session was announced: its items now, after it.
@@ -216,7 +218,7 @@ impl Producer {
                 }
                 vec![messages::control(on)]
             }
-            ToProducer::Transcript { session_id, agent, path } => self.read_transcript(session_id, agent, path),
+            ToProducer::Transcript { session_id, agent, path, settle } => self.read_transcript(session_id, agent, path, settle),
             ToProducer::CmdResult(v) => vec![v],
         }
     }
@@ -229,13 +231,27 @@ impl Producer {
         }
     }
 
-    fn read_transcript(&mut self, id: String, agent: String, path: PathBuf) -> Vec<Value> {
+    /// The session's tasks (the window's session object never has them).
+    fn with_tasks(&self, id: &str, s: &mut Value) {
+        let Some(o) = s.as_object_mut() else { return };
+        match self.tails.get(id).and_then(|t| t.tasks().json()) {
+            Some(tasks) => o.insert("tasks".into(), tasks),
+            None => o.remove("tasks"),
+        };
+    }
+
+    fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         // The path came from a hook (no token) and what is read leaves the machine.
         let home = std::env::home_dir().unwrap_or_default();
         let Some(path) = super::tail::allowed_transcript(&path, &home) else {
             log::debug!("[remote] not reading a transcript outside the agents' folders");
             return Vec::new();
         };
+        self.read_allowed(id, agent, path, settle)
+    }
+
+    /// [`Self::read_transcript`] past the path gate.
+    fn read_allowed(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         let tail = match self.tails.get(&id) {
             Some(t) if t.path() == path => self.tails.get_mut(&id).expect("present"),
             _ => self.tails.entry(id.clone()).insert_entry(Tail::new(&id, &agent, path)).into_mut(),
@@ -252,16 +268,22 @@ impl Producer {
                 Vec::new()
             }
         };
-        // A title just learnt: the session again, with it.
-        let has_title = self.tails.get(&id).and_then(Tail::title).is_some();
-        if !had_title
-            && has_title
-            && let Some(mut s) = self.sessions.get(&id).cloned()
-            && s.get("title").is_none()
-        {
-            self.with_title(&id, &mut s);
-            self.sessions.insert(id.clone(), s.clone());
-            out.insert(0, messages::session_frame(s));
+        let tail = self.tails.get_mut(&id).expect("present");
+        // After the read: what the transcript says ended first, then whatever the Stop says is left.
+        if settle {
+            tail.tasks_mut().settle(now_ms());
+        }
+        let tasks_changed = tail.tasks_mut().take_changed();
+        // A title just learnt, or the tasks changed: the session again, with them.
+        let has_title = tail.title().is_some();
+        if let Some(mut s) = self.sessions.get(&id).cloned() {
+            let new_title = !had_title && has_title && s.get("title").is_none();
+            if new_title || tasks_changed {
+                self.with_title(&id, &mut s);
+                self.with_tasks(&id, &mut s);
+                self.sessions.insert(id.clone(), s.clone());
+                out.insert(0, messages::session_frame(s));
+            }
         }
         out
     }
@@ -381,6 +403,10 @@ impl Producer {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn unix_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -460,6 +486,51 @@ mod tests {
         assert_eq!(p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" }))).len(), 1);
         let snapshot: Vec<String> = p.snapshot().iter().map(|f| f["t"].as_str().unwrap().to_owned()).collect();
         assert_eq!(snapshot, ["session", "items"]);
+    }
+
+    /// The session carries its tasks; a line that only ends a task (no items) still sends the session again.
+    #[test]
+    fn tasks_ride_on_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let launch = [
+            json!({ "type": "user", "uuid": "u1", "message": { "content": "Run the tests in the background" } }),
+            json!({ "type": "assistant", "uuid": "a1", "message": { "model": "m", "content": [{ "type": "tool_use", "id": "b1", "name": "Bash",
+                    "input": { "command": "cargo test", "run_in_background": true } }] } }),
+            json!({ "type": "user", "uuid": "r1", "toolUseResult": { "backgroundTaskId": "x1" },
+                    "message": { "content": [{ "type": "tool_result", "tool_use_id": "b1", "content": "running in background" }] } }),
+        ];
+        std::fs::write(&path, launch.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let frames = p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let session = frames.iter().find(|f| f["t"] == "session").expect("the session with its tasks");
+        assert_eq!(session["session"]["tasks"][0]["state"], "running");
+        assert_eq!(session["session"]["tasks"][0]["title"], "cargo test");
+
+        // A state change from the window keeps the tasks.
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "running");
+
+        let note = "<task-notification>\n<task-id>x1</task-id>\n<tool-use-id>b1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{}", json!({ "type": "queue-operation", "operation": "enqueue", "content": note })).unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let kinds: Vec<&str> = frames.iter().map(|f| f["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session"], "no items, only the session");
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
+        assert_eq!(p.snapshot()[0]["session"]["tasks"][0]["state"], "done", "a reconnect sends the latest");
+        assert!(p.read_allowed("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing new, nothing sent");
+
+        // A Stop that reports no background work settles a task whose end never showed up.
+        writeln!(f, "{}", json!({ "type": "assistant", "uuid": "a2", "message": { "model": "m", "content": [{ "type": "tool_use", "id": "b2", "name": "Bash",
+                    "input": { "command": "sleep 999", "run_in_background": true } }] } })).unwrap();
+        p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, true);
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
     }
 
     /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.

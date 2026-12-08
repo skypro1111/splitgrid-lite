@@ -196,3 +196,17 @@ fn a_big_backlog_is_split_under_the_frame_limit_with_reset_first() {
     assert_eq!(items_frames("s1", true, vec![]).len(), 1);
     assert!(items_frames("s1", false, vec![]).is_empty());
 }
+
+#[test]
+fn only_a_main_stop_with_an_empty_background_list_settles_tasks() {
+    let stop = |extra: Value| {
+        let mut p = json!({ "session_id": "s1", "hook_event_name": "Stop" });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        stop_without_background(&p)
+    };
+    assert!(stop(json!({ "background_tasks": [] })));
+    assert!(!stop(json!({})), "older Claude Code: unknown");
+    assert!(!stop(json!({ "background_tasks": [{ "type": "shell", "id": "x1" }] })));
+    assert!(!stop(json!({ "background_tasks": [], "agent_id": "a1" })), "a subagent's stop");
+    assert!(!stop_without_background(&json!({ "hook_event_name": "PostToolUse", "background_tasks": [] })));
+}

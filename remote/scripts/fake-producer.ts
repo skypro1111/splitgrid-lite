@@ -7,7 +7,7 @@
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
 import WebSocket from 'ws';
-import type { Item, Pending, RelayCmd, Session, Workspace } from '../lib/protocol';
+import type { Item, Pending, RelayCmd, Session, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -89,6 +89,19 @@ class FakeWindow {
     return item;
   }
 
+  /** Start or update a task of the session (the producer sends the whole list each time). */
+  task(sessionId: string, t: Task) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const tasks = (s.tasks ?? []).filter((x) => x.id !== t.id);
+    this.patch(sessionId, { tasks: [t, ...tasks] });
+  }
+
+  endTask(sessionId: string, id: string, state: 'done' | 'failed' | 'killed') {
+    const t = this.sessions.get(sessionId)?.tasks?.find((x) => x.id === id);
+    if (t) this.task(sessionId, { ...t, state, endedAt: Date.now() });
+  }
+
   gone(sessionId: string) {
     this.sessions.delete(sessionId);
     this.items.delete(sessionId);
@@ -154,7 +167,12 @@ function seed() {
       ],
     },
   ];
-  main.upsert({ id: S_OLD, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Rename the config loader', state: 'ended', startedAt: now - 3 * 3600e3, updatedAt: now - 2 * 3600e3, pending: null });
+  // Ended while a shell still ran: the UI shows its state as unknown.
+  const oldTasks: Task[] = [
+    { id: 'old-b1', kind: 'shell', title: 'npm run watch', state: 'running', startedAt: now - 3 * 3600e3 + 60e3, background: true },
+    { id: 'old-c1', kind: 'subagent', title: 'Find every caller of loadCfg (Explore)', state: 'done', startedAt: now - 3 * 3600e3, endedAt: now - 3 * 3600e3 + 95e3 },
+  ];
+  main.upsert({ id: S_OLD, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Rename the config loader', state: 'ended', startedAt: now - 3 * 3600e3, updatedAt: now - 2 * 3600e3, pending: null, tasks: oldTasks });
   main.add(S_OLD, { kind: 'user', text: 'Rename `loadCfg` to `loadConfig` everywhere.' });
   main.add(S_OLD, { kind: 'assistant', text: 'Renamed in 4 files. Tests pass.' });
   main.add(S_OLD, { kind: 'notice', text: 'Session ended' });
@@ -182,6 +200,7 @@ function seed() {
     ],
   };
   side.upsert({ id: S_AGY, paneId: 'pane-c', workspaceId: ws2, agent: 'antigravity', title: 'Landing page draft', state: 'waiting', detail: 'Asking a question', startedAt: now - 15 * 60e3, updatedAt: now - 5 * 60e3, pending: q });
+  side.task(S_AGY, { id: 'demo/task-7', kind: 'shell', title: 'npm run dev -- --port 4100', state: 'running', startedAt: now - 12 * 60e3, background: true });
   side.add(S_AGY, { kind: 'user', text: 'Draft a landing page for the demo product.' });
   side.add(S_AGY, { kind: 'assistant', text: 'Before I start: one choice about styling.' });
 }
@@ -195,10 +214,18 @@ async function playClaude() {
     w.items.set(sid, []);
     w.seq.set(sid, 0);
     w.send({ t: 'items', sessionId: sid, reset: true, items: [] });
-    w.patch(sid, { state: 'working', detail: 'Reading files', pending: null });
+    w.patch(sid, { state: 'working', detail: 'Reading files', pending: null, tasks: [] });
     w.add(sid, { kind: 'user', text: 'The `retry` test in `test/client.test.ts` fails about one run in five. Find out why and fix it.' });
     await step(1200);
-    w.add(sid, { kind: 'assistant', text: "I'll look at the test and the retry helper first." });
+    w.add(sid, { kind: 'assistant', text: "I'll look at the test and the retry helper first, and have two subagents check the other callers meanwhile." });
+    for (const [id, title] of [
+      ['ag1', 'Find other callers of retry (Explore)'],
+      ['ag2', 'Check the CI logs for the same failure (general-purpose)'],
+    ]) {
+      const c = w.add(sid, { kind: 'tool_call', callId: id, tool: { name: 'Agent', summary: title, input: { description: title, run_in_background: true } } });
+      w.add(sid, { kind: 'tool_result', callId: c.callId, text: 'Async agent launched successfully.' });
+      w.task(sid, { id, kind: 'subagent', title, state: 'running', startedAt: Date.now(), background: true });
+    }
     const r1 = w.add(sid, { kind: 'tool_call', callId: 't1', tool: { name: 'Read', summary: 'test/client.test.ts', input: { file_path: 'test/client.test.ts' } } });
     await step(900);
     w.add(sid, { kind: 'tool_result', callId: r1.callId, text: "it('retries 3 times', async () => {\n  const start = Date.now();\n  await client.get('/flaky');\n  expect(Date.now() - start).toBeLessThan(300);\n});" });
@@ -207,6 +234,9 @@ async function playClaude() {
     w.add(sid, { kind: 'tool_result', callId: r2.callId, text: 'export async function retry(fn, n = 3) {\n  for (let i = 0; i < n; i++) {\n    try { return await fn(); } catch { await sleep(100 * 2 ** i); }\n  }\n}' });
     await step(1000);
     w.patch(sid, { detail: 'Running tests' });
+    const bg = w.add(sid, { kind: 'tool_call', callId: 'bg1', tool: { name: 'Bash', summary: 'npm run test:watch', input: { command: 'npm run test:watch', run_in_background: true } } });
+    w.add(sid, { kind: 'tool_result', callId: bg.callId, text: 'Command running in background with ID: demo1' });
+    w.task(sid, { id: 'bg1', kind: 'shell', title: 'npm run test:watch', state: 'running', startedAt: Date.now(), background: true });
     const r3 = w.add(sid, { kind: 'tool_call', callId: 't3', tool: { name: 'Bash', summary: 'npm test -- client.test.ts', input: { command: 'npm test -- client.test.ts', description: 'Run the client tests' } } });
     await step(2200);
     w.add(sid, { kind: 'tool_result', callId: r3.callId, isError: true, text: 'FAIL test/client.test.ts\n  ✕ retries 3 times (412 ms)\n    Expected: < 300\n    Received:   412' });
@@ -236,16 +266,23 @@ async function playClaude() {
       ].join('\n'),
     });
     await step(1500);
+    w.endTask(sid, 'ag2', 'failed');
+    w.add(sid, { kind: 'notice', text: 'Agent "Check the CI logs for the same failure" failed: no CI access (synthetic)' });
     w.patch(sid, { state: 'waiting', detail: 'Needs permission: Edit', pending: { kind: 'permission', tool: 'Edit', summary: 'Edit: src/retry.ts (+4 −3)' } });
     await step(9000);
     w.patch(sid, { state: 'working', detail: 'Editing', pending: null });
     const r4 = w.add(sid, { kind: 'tool_call', callId: 't4', tool: { name: 'Edit', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts', old_string: 'await sleep(', new_string: 'await wait(' } } });
     await step(700);
     w.add(sid, { kind: 'tool_result', callId: r4.callId, text: 'The file src/retry.ts has been updated.' });
+    w.endTask(sid, 'ag1', 'done');
+    w.add(sid, { kind: 'notice', text: 'Agent "Find other callers of retry" finished' });
     const r5 = w.add(sid, { kind: 'tool_call', callId: 't5', tool: { name: 'Bash', summary: 'npm test', input: { command: 'npm test' } } });
     await step(2500);
     w.add(sid, { kind: 'tool_result', callId: r5.callId, text: ' ✓ test/client.test.ts (6 tests) 41 ms\n ✓ test/retry.test.ts (4 tests) 12 ms\n\n Test Files  2 passed (2)\n      Tests  10 passed (10)' });
     w.add(sid, { kind: 'assistant', text: 'Fixed. `retry` now takes an injectable `wait`, and the test passes a no-op, so it no longer depends on timing. All 10 tests pass (ran it 20 times in a loop, no failures).' });
+    const stop = w.add(sid, { kind: 'tool_call', callId: 'k1', tool: { name: 'TaskStop', summary: 'demo1', input: { task_id: 'demo1' } } });
+    w.add(sid, { kind: 'tool_result', callId: stop.callId, text: 'Stopped demo1' });
+    w.endTask(sid, 'bg1', 'killed');
     w.patch(sid, { state: 'done', detail: 'Done' });
     await step(25000);
   }

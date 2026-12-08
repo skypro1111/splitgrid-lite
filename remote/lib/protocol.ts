@@ -34,6 +34,18 @@ export const PendingSchema = z.union([
   z.object({ kind: z.literal('permission'), tool: z.string().max(1024), summary: z.string().max(16384) }),
 ]);
 
+// A subagent or background shell of a session. `kind` and `state` are open strings, like `state` above: an
+// unknown value is shown as is instead of making the whole `session` frame invalid.
+export const TaskSchema = z.object({
+  id,
+  kind: z.string().max(32), // "subagent" | "shell"
+  title: z.string().max(1024),
+  state: z.string().max(32), // "running" | "done" | "failed" | "killed"
+  startedAt: ms.optional(),
+  endedAt: ms.optional(),
+  background: z.boolean().optional(),
+});
+
 export const SessionSchema = z.object({
   id,
   paneId: id,
@@ -46,6 +58,8 @@ export const SessionSchema = z.object({
   startedAt: ms,
   updatedAt: ms,
   pending: PendingSchema.nullable(),
+  // Running ones and the last finished; absent from older producers. A malformed list is dropped, not the session.
+  tasks: z.array(TaskSchema).max(200).optional().catch(undefined),
 });
 
 export const ItemSchema = z.object({
@@ -105,6 +119,7 @@ const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
 export type Pane = z.infer<typeof PaneSchema>;
 export type Workspace = z.infer<typeof WorkspaceSchema>;
 export type Pending = z.infer<typeof PendingSchema>;
+export type Task = z.infer<typeof TaskSchema>;
 export type Session = z.infer<typeof SessionSchema>;
 export type Item = z.infer<typeof ItemSchema>;
 export type Hello = z.infer<typeof HelloSchema>;

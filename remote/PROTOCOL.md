@@ -65,6 +65,15 @@ type Session = {
   detail?: string;                                             // the one-line status Lite shows in the header
   startedAt: number; updatedAt: number;                        // unix ms
   pending: Pending | null;                                     // what the agent is waiting on, if anything
+  tasks?: Task[];                                              // subagents and background shells; absent: none known
+};
+type Task = {
+  id: string;                                                  // the launching tool call's id (Antigravity: its task id)
+  kind: "subagent" | "shell" | string;
+  title: string;                                               // "description (subagent_type)" or the command; one line, ≤200 chars
+  state: "running" | "done" | "failed" | "killed" | string;
+  startedAt?: number; endedAt?: number;                        // unix ms, from the transcript (endedAt: the Mac's clock on a settle)
+  background?: boolean;                                        // runs in the background (true is the only value sent)
 };
 type Pending =
   | { kind: "question"; questions: { question: string; header?: string; multi?: boolean;
@@ -96,6 +105,23 @@ Rules for Lite:
   of each (split across frames as above). Afterwards only deltas: new items in `seq` order, `session` on any state change, `tree` on layout change.
 - Thinking blocks are never sent. `tool_result` text is cut to 4 KiB, `tool.input` to 4 KiB of JSON (else omitted),
   assistant/user text to 64 KiB, each with a trailing `…` when cut.
+- `tasks` is the whole current list on every `session` upsert (a `session` without it means none): the running
+  ones (newest first, at most 50) then the last 20 finished. It is derived from the transcript, so it changes on
+  the hooks that make Lite read it, and Lite sends the session again when only the list changed.
+  - Claude Code: an `Agent`/`Task` call is a subagent, running until its tool result, or, when the result says
+    `toolUseResult.status: "async_launched"` (`agentId`), until a `<task-notification>` (queued, attached or
+    delivered) with that task id and a `<status>` (`completed` → done, `failed`, `killed`/`stopped` → killed; a
+    subagent "waiting on its own background work" is still running). A `Bash` with `run_in_background`, one whose
+    result has `backgroundTaskId` (moved to the background on a timeout), or a `Monitor` (`taskId`) is a shell,
+    running until its notification. A successful `TaskStop`/`KillShell` kills its target for good; a
+    `SendMessage` that resumed an agent (`resumedAgentId`) runs it again. A main-thread Stop hook with
+    `background_tasks: []` ends whatever still shows running (state `done`).
+  - Antigravity: a command that went async (a step "Tool is running as a background task with task id: …"; not
+    `schedule` timers) is a shell, ending with "Task id "…" finished with result" (exit code 0 → done, else
+    failed), a `manage_task` kill, or the notice that all background tasks were stopped. Its transcript records
+    no subagents. Codex sends no tasks.
+  - Viewers treat unknown `kind`/`state` values as text, and a session in state `ended` as having nothing
+    running (its transcript is no longer read). The relay drops a malformed `tasks` list, not the session.
 - A session appears once Lite has seen a hook for it in one of the window's panes; sessions outside Lite panes
   are not sent. `items` for a session not yet announced with `session` are dropped by the relay.
 

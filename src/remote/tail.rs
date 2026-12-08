@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::messages::{self, BACKLOG};
+use super::tasks::Tasks;
 
 /// The transcript at `path`, when it is one Lite may read: canonical, a `.jsonl`, under an agent's home folder.
 pub fn allowed_transcript(path: &Path, home: &Path) -> Option<PathBuf> {
@@ -37,6 +38,8 @@ pub struct Tail {
     seen: HashSet<String>,
     title: Option<String>,
     first_prompt: Option<String>,
+    /// The session's subagents and background shells, from every line read.
+    tasks: Tasks,
     /// Read at least once.
     started: bool,
 }
@@ -53,6 +56,7 @@ impl Tail {
             seen: HashSet::new(),
             title: None,
             first_prompt: None,
+            tasks: Tasks::default(),
             started: false,
         }
     }
@@ -71,6 +75,14 @@ impl Tail {
         self.title.as_deref().or(self.first_prompt.as_deref())
     }
 
+    pub fn tasks(&self) -> &Tasks {
+        &self.tasks
+    }
+
+    pub fn tasks_mut(&mut self) -> &mut Tasks {
+        &mut self.tasks
+    }
+
     /// The last items, for a (re)connect's `reset`.
     pub fn backlog(&self) -> Vec<Value> {
         self.backlog.iter().cloned().collect()
@@ -84,6 +96,8 @@ impl Tail {
         let reset = !self.started || len < self.offset;
         if len < self.offset {
             *self = Tail::new(&self.session_id.clone(), &self.agent.clone(), self.path.clone());
+            // The old list is gone with the old file: send what the new one gives, even nothing.
+            self.tasks.mark_changed();
         }
         if len == self.offset && !reset {
             return Ok(None);
@@ -139,6 +153,11 @@ impl Tail {
             && !self.seen.insert(id.clone())
         {
             return Vec::new();
+        }
+        // Records not seen before (a resume repeats some): a repeated result must not reopen a task.
+        match self.agent.as_str() {
+            "claude" => self.tasks.claude_line(line),
+            _ => self.tasks.antigravity_line(line),
         }
         let mut out = Vec::with_capacity(record.entries.len());
         for (part, e) in record.entries.into_iter().enumerate() {
