@@ -203,7 +203,8 @@ else
 fi
 
 say "starting $DEST"
-"$OPEN" "$DEST" || die "\"$OPEN\" failed to start $DEST"
+# LaunchServices sometimes refuses the first launch right after the old process quit (error -600): try again.
+"$OPEN" "$DEST" || { sleep 2; "$OPEN" "$DEST"; } || die "\"$OPEN\" failed to start $DEST"
 waited=0
 while :; do
   new=$(lite_pid)
