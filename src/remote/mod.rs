@@ -396,6 +396,18 @@ impl AppView {
         }
     }
 
+    /// Whether `session` is the one pane `pane` runs now: the session its hooks follow, or a seeded one (from the
+    /// pane's saved resume) while its agent runs and no hook named another. Shown and commanded alike.
+    fn remote_is_current(&self, pane: &str, session: &str) -> bool {
+        match self.attention.activity(pane).and_then(|a| a.session.as_deref()) {
+            Some(s) => s == session,
+            None => {
+                self.remote.seeded.contains(session)
+                    && self.process_name(pane).is_some_and(|p| crate::agent::attention::AGENT_COMMANDS.contains(&p))
+            }
+        }
+    }
+
     /// The window's workspaces with their agent panes (newest session first).
     fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
         self.state
@@ -428,11 +440,7 @@ impl AppView {
                 let activity = self.attention.activity(&c.id);
                 for id in ids {
                     let Some(k) = self.remote.sessions.get(id) else { continue };
-                    // A seeded session is the pane's while its agent runs and no hook named another.
-                    let seeded = self.remote.seeded.contains(id)
-                        && activity.is_none_or(|a| a.session.is_none())
-                        && self.process_name(&c.id).is_some_and(|p| crate::agent::attention::AGENT_COMMANDS.contains(&p));
-                    let current = seeded || activity.is_some_and(|a| a.session.as_deref() == Some(id.as_str()));
+                    let current = self.remote_is_current(&c.id, id);
                     let state = messages::state_name(activity.map_or(crate::agent::activity::State::Ready, |a| a.state), current);
                     let detail = current.then(|| self.attention.current_detail(&c.id)).flatten();
                     let call = activity.filter(|_| current).and_then(|a| a.pending.as_ref());
@@ -585,7 +593,7 @@ impl AppView {
         let published = run.sent.contains_key(&cmd.session_id);
         let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
         let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
-        let current = pane_id.as_deref().is_some_and(|p| self.attention.session(p) == Some(cmd.session_id.as_str()));
+        let current = pane_id.as_deref().is_some_and(|p| self.remote_is_current(p, &cmd.session_id));
         let mut result = messages::gate(control, published, pane.is_some(), current);
         let (Ok(()), Some(pane_id)) = (result, pane_id) else {
             let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
@@ -727,7 +735,7 @@ impl AppView {
                 }
                 let typed = this.update(cx, |view, cx| {
                     let Some(pane) = view.panes.get(&pane_id) else { return false };
-                    if view.attention.session(&pane_id) != Some(session_id.as_str()) {
+                    if !view.remote_is_current(&pane_id, &session_id) {
                         return false;
                     }
                     pane.view.update(cx, |v, _| v.write_input(step));

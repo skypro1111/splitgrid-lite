@@ -732,7 +732,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
           {why && <div className="composer-hint">{why}</div>}
           {composerErr && (
             <div className="composer-err">
-              {actionWord[composerErr.action]} failed: {composerErr.error ?? 'refused'}
+              {actionWord[composerErr.action]} failed: {cmdErrorText(composerErr.error)}
             </div>
           )}
           {menuOpen && <SlashMenu id={menuId} items={matches} active={activeIdx} onPick={pick} onHover={setActive} />}
