@@ -714,12 +714,34 @@ impl AppView {
     }
 
     pub(crate) fn new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = format!("Workspace {}", self.state.workspaces.len() + 1);
-        let ws = Workspace::new(name.clone(), None);
-        let id = ws.id.clone();
-        self.state.workspaces.push(ws);
+        let id = self.push_workspace(None, None);
+        let name = self.state.workspaces.last().map(|w| w.name.clone()).unwrap_or_default();
         self.switch_workspace(id.clone(), window, cx);
         self.start_rename(Renaming::Workspace(id), name, window, cx);
+    }
+
+    /// A new workspace at the end of the list (not switched to; the caller saves): named `name`, else after its
+    /// folder `dir`, else "Workspace N". Its id.
+    pub(crate) fn push_workspace(&mut self, name: Option<String>, dir: Option<String>) -> String {
+        let name = name
+            .or_else(|| dir.as_deref().and_then(|d| std::path::Path::new(d).file_name()).map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| format!("Workspace {}", self.state.workspaces.len() + 1));
+        let ws = Workspace::new(name, dir);
+        let id = ws.id.clone();
+        self.state.workspaces.push(ws);
+        id
+    }
+
+    /// Make `dir` workspace `ws_id`'s working directory (new panes start there); one still named "Workspace N"
+    /// takes the folder's name. The caller saves.
+    pub(crate) fn set_workspace_folder(&mut self, ws_id: &str, dir: &std::path::Path) {
+        if let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            let default_name = ws.name.starts_with("Workspace ");
+            ws.working_directory = Some(dir.to_string_lossy().into_owned());
+            if default_name && let Some(base) = dir.file_name() {
+                ws.name = base.to_string_lossy().into_owned();
+            }
+        }
     }
 
     /// A new workspace on a folder, named after it ("+ workspace → Open").
@@ -733,13 +755,7 @@ impl AppView {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                let name = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("Workspace {}", this.state.workspaces.len() + 1));
-                let ws = Workspace::new(name, Some(dir.to_string_lossy().into_owned()));
-                let id = ws.id.clone();
-                this.state.workspaces.push(ws);
+                let id = this.push_workspace(None, Some(dir.to_string_lossy().into_owned()));
                 this.switch_workspace(id, window, cx);
                 this.changed(cx);
             });
@@ -816,13 +832,7 @@ impl AppView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if let Some(ws) = this.state.workspaces.iter_mut().find(|w| w.id == ws_id) {
-                    let default_name = ws.name.starts_with("Workspace ");
-                    ws.working_directory = Some(dir.to_string_lossy().into_owned());
-                    if default_name && let Some(base) = dir.file_name() {
-                        ws.name = base.to_string_lossy().into_owned();
-                    }
-                }
+                this.set_workspace_folder(&ws_id, &dir);
                 this.changed(cx);
             });
         })

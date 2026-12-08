@@ -991,3 +991,218 @@ describe('slash commands', () => {
     expect(snapOf(relay).resumable).toBeUndefined();
   });
 });
+
+describe('workspace management and listDir', () => {
+  const PID = 'dev1:env1';
+  function ready(control = true, opts: ConstructorParameters<typeof Relay>[0] = {}) {
+    const env = setup(opts);
+    const p = connectProducer(env.relay, 'user_a', 'dev1', 'env1', control);
+    p.send({
+      t: 'tree',
+      workspaces: [
+        { id: 'ws1', name: 'W1', cwd: '/home/u/w1', panes: [{ id: 'pane1', title: 'claude', sessionIds: ['s1'] }], active: true },
+        { id: 'ws2', name: 'W2', panes: [] },
+      ],
+    });
+    p.send({ t: 'session', session: session('s1') });
+    const v = connectViewer(env.relay);
+    v.conn.take();
+    p.conn.take();
+    return { ...env, p, v };
+  }
+  const cmd = (id: string, action: string, over: Record<string, unknown> = {}) => ({ t: 'cmd', id, producerId: PID, sessionId: '', action, ...over });
+
+  it('keeps active on the tree; anything but true reads as absent and keeps the tree', () => {
+    const { p, v, relay } = ready();
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers[0].workspaces.map((w) => w.active)).toEqual([true, undefined]);
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W1', panes: [], active: false }, { id: 'ws2', name: 'W2', panes: [], active: 'yes' }] });
+    expect(p.conn.closed).toBeNull();
+    const [fwd] = v.conn.take();
+    expect(fwd).toEqual({ t: 'fwd', producerId: PID, msg: { t: 'tree', workspaces: [{ id: 'ws1', name: 'W1', panes: [] }, { id: 'ws2', name: 'W2', panes: [] }] } });
+  });
+
+  it('forwards each action with a relay id, an empty sessionId and only its own fields', () => {
+    const { p, v } = ready();
+    v.send(cmd('a', 'wsCreate', { name: 'New', cwd: '~/src', workspaceId: 'ws1', paneId: 'pane1', text: 'x', path: '/p' }));
+    v.send(cmd('b', 'wsCreate'));
+    v.send(cmd('c', 'wsRename', { sessionId: 's1', workspaceId: 'ws1', name: 'Renamed', cwd: '/x' }));
+    v.send(cmd('d', 'wsFolder', { workspaceId: 'ws2', cwd: '/abs/dir', name: 'n' }));
+    v.send(cmd('e', 'wsClose', { workspaceId: 'ws2', launcher: 'ccc' }));
+    v.send(cmd('f', 'wsActivate', { workspaceId: 'ws2' }));
+    v.send(cmd('g', 'listDir', { path: '~/projects', workspaceId: 'ws1' }));
+    v.send(cmd('h', 'listDir'));
+    expect(v.conn.take()).toEqual([]);
+    expect(p.conn.take()).toEqual([
+      { t: 'cmd', id: 'r1', sessionId: '', action: 'wsCreate', name: 'New', cwd: '~/src' },
+      { t: 'cmd', id: 'r2', sessionId: '', action: 'wsCreate' },
+      { t: 'cmd', id: 'r3', sessionId: '', action: 'wsRename', workspaceId: 'ws1', name: 'Renamed' },
+      { t: 'cmd', id: 'r4', sessionId: '', action: 'wsFolder', workspaceId: 'ws2', cwd: '/abs/dir' },
+      { t: 'cmd', id: 'r5', sessionId: '', action: 'wsClose', workspaceId: 'ws2' },
+      { t: 'cmd', id: 'r6', sessionId: '', action: 'wsActivate', workspaceId: 'ws2' },
+      { t: 'cmd', id: 'r7', sessionId: '', action: 'listDir', path: '~/projects' },
+      { t: 'cmd', id: 'r8', sessionId: '', action: 'listDir' },
+    ]);
+  });
+
+  it('refuses workspace ids that are not in the tree, and missing name or folder, without forwarding', () => {
+    const { p, v } = ready(true, { rateLimit: { count: 100, windowMs: 10_000 } });
+    for (const action of ['wsRename', 'wsFolder', 'wsClose', 'wsActivate']) {
+      v.send(cmd(`${action}-x`, action, { workspaceId: 'nope', name: 'N', cwd: '/d' }));
+      v.send(cmd(`${action}-y`, action, { name: 'N', cwd: '/d' }));
+    }
+    v.send(cmd('n1', 'wsRename', { workspaceId: 'ws1' }));
+    v.send(cmd('n2', 'wsRename', { workspaceId: 'ws1', name: '   ' }));
+    v.send(cmd('f1', 'wsFolder', { workspaceId: 'ws1' }));
+    v.send(cmd('f2', 'wsFolder', { workspaceId: 'ws1', cwd: '' }));
+    const errs = v.conn.take().map((m) => (m.t === 'cmdResult' ? [m.id, m.error] : null));
+    expect(errs).toEqual([
+      ...['wsRename', 'wsFolder', 'wsClose', 'wsActivate'].flatMap((a) => [
+        [`${a}-x`, 'unknown_workspace'],
+        [`${a}-y`, 'unknown_workspace'],
+      ]),
+      ['n1', 'bad_name'],
+      ['n2', 'bad_name'],
+      ['f1', 'bad_folder'],
+      ['f2', 'bad_folder'],
+    ]);
+    expect(p.conn.take()).toEqual([]);
+    // A workspace that appears in a later tree is accepted; one that left is refused.
+    p.send({ t: 'tree', workspaces: [{ id: 'ws3', name: 'W3', panes: [] }] });
+    v.send(cmd('k', 'wsActivate', { workspaceId: 'ws3' }));
+    v.send(cmd('l', 'wsActivate', { workspaceId: 'ws1' }));
+    expect(p.conn.take()).toHaveLength(1);
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'l', ok: false, error: 'unknown_workspace' });
+  });
+
+  it('enforces the field limits: name 100, cwd and path 4096', () => {
+    const { p, v } = ready();
+    v.send(cmd('a', 'wsCreate', { name: 'n'.repeat(100), cwd: '/'.padEnd(4096, 'd') }));
+    v.send(cmd('b', 'listDir', { path: '/'.padEnd(4096, 'd') }));
+    expect(p.conn.take()).toHaveLength(2);
+    v.send(cmd('c', 'wsCreate', { name: 'n'.repeat(101) }));
+    v.send(cmd('d', 'wsRename', { workspaceId: 'ws1', name: 'n'.repeat(101) }));
+    v.send(cmd('e', 'wsFolder', { workspaceId: 'ws1', cwd: '/'.padEnd(4097, 'd') }));
+    v.send(cmd('f', 'listDir', { path: '/'.padEnd(4097, 'd') }));
+    v.send(cmd('g', 'wsCreate', { name: 5 }));
+    v.send(cmd('h', 'wsMove', { workspaceId: 'ws1' }));
+    expect(p.conn.take()).toEqual([]);
+    const out = v.conn.take();
+    expect(out.map((m) => (m.t === 'cmdResult' ? m.id : null))).toEqual(['c', 'd', 'e', 'f', 'g', 'h']);
+    expect(out.every((m) => m.t === 'cmdResult' && !m.ok)).toBe(true);
+  });
+
+  it('passes the listing and the new workspace id through to the viewer', () => {
+    const { p, v } = ready();
+    v.send(cmd('c1', 'listDir', { path: '~' }));
+    v.send(cmd('c2', 'wsCreate', { cwd: '~/a' }));
+    v.send(cmd('c3', 'wsActivate', { workspaceId: 'ws2' }));
+    const listing = { path: '/home/u', parent: '/home', home: '/home/u', dirs: ['a', 'B', 'c'], truncated: true };
+    p.send({ t: 'cmdResult', id: 'r1', ok: true, data: listing });
+    p.send({ t: 'cmdResult', id: 'r2', ok: true, data: { workspaceId: 'ws9' } });
+    p.send({ t: 'cmdResult', id: 'r3', ok: true });
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c1', ok: true, data: listing },
+      { t: 'cmdResult', id: 'c2', ok: true, data: { workspaceId: 'ws9' } },
+      { t: 'cmdResult', id: 'c3', ok: true },
+    ]);
+    // The largest listing allowed: 1000 names of 1024 chars (a frame of about 1 MB is the socket's own limit).
+    v.send(cmd('c4', 'listDir'));
+    const big = { path: '/', home: '/home/u', dirs: Array.from({ length: 1000 }, (_, i) => `d${i}`) };
+    p.send({ t: 'cmdResult', id: 'r4', ok: true, data: big });
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c4', ok: true, data: big });
+    // An error with no data stays as it was.
+    v.send(cmd('c5', 'listDir', { path: '/nope' }));
+    p.send({ t: 'cmdResult', id: 'r5', ok: false, error: 'bad_folder' });
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c5', ok: false, error: 'bad_folder' });
+  });
+
+  it('drops malformed data but still delivers the result', () => {
+    const { p, v } = ready();
+    const bad = [
+      { path: '/', home: '/h', dirs: Array.from({ length: 1001 }, (_, i) => `d${i}`) },
+      { path: '/', home: '/h', dirs: ['x'.repeat(1025)] },
+      { path: '/'.padEnd(4097, 'p'), home: '/h', dirs: [] },
+      { path: '/', dirs: [] },
+      { path: '/', home: '/h', dirs: [], truncated: false },
+      { workspaceId: '' },
+      'listing',
+      [1, 2],
+    ];
+    bad.forEach((data, i) => {
+      v.send(cmd(`c${i}`, 'listDir'));
+      p.send({ t: 'cmdResult', id: `r${i + 1}`, ok: true, data });
+      expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: `c${i}`, ok: true }]);
+    });
+    expect(p.conn.closed).toBeNull();
+  });
+
+  it('gates the new actions like spawn: control, online, unknown window', () => {
+    const off = ready(false);
+    off.v.send(cmd('a', 'wsCreate'));
+    off.v.send(cmd('b', 'listDir'));
+    expect(off.v.conn.take()).toEqual([
+      expect.objectContaining({ id: 'a', ok: false, error: expect.stringContaining('control') }),
+      expect.objectContaining({ id: 'b', ok: false, error: expect.stringContaining('control') }),
+    ]);
+    expect(off.p.conn.take()).toEqual([]);
+
+    const { p, v } = ready();
+    v.send({ ...cmd('c', 'listDir'), producerId: 'dev1:other' });
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c', ok: false, error: 'unknown window' }]);
+    v.send(cmd('d', 'wsActivate', { workspaceId: 'ws2' }));
+    p.conn.take();
+    p.link.onClose();
+    expect(v.conn.take().find((m) => m.t === 'cmdResult')).toMatchObject({ id: 'd', ok: false });
+    v.send(cmd('e', 'listDir'));
+    v.send(cmd('f', 'wsRename', { workspaceId: 'ws1', name: 'x' }));
+    expect(v.conn.take()).toEqual([
+      expect.objectContaining({ id: 'e', ok: false, error: expect.stringContaining('offline') }),
+      expect.objectContaining({ id: 'f', ok: false, error: expect.stringContaining('offline') }),
+    ]);
+  });
+
+  it('times out a listing the window does not answer', () => {
+    const { v, relay, advance } = ready();
+    v.send(cmd('a', 'listDir'));
+    advance(30_000);
+    relay.sweep();
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'a', ok: false, error: 'no answer from the window' }]);
+  });
+
+  it('gives listDir its own budget of 30 per 10 s, apart from the other commands', () => {
+    const { p, v, advance } = ready();
+    for (let i = 0; i < 30; i++) v.send(cmd(`l${i}`, 'listDir'));
+    expect(p.conn.take()).toHaveLength(30);
+    v.send(cmd('l30', 'listDir'));
+    expect(v.conn.last()).toMatchObject({ id: 'l30', ok: false, error: expect.stringContaining('rate') });
+    expect(p.conn.take()).toEqual([]);
+    // Browsing used none of the general budget: 10 other commands still go.
+    for (let i = 0; i < 10; i++) v.send(i % 2 ? cmd(`w${i}`, 'wsActivate', { workspaceId: 'ws2' }) : { t: 'cmd', id: `p${i}`, producerId: PID, sessionId: 's1', action: 'prompt', text: 'hi' });
+    expect(p.conn.take()).toHaveLength(10);
+    v.send(cmd('w10', 'wsCreate'));
+    expect(v.conn.last()).toMatchObject({ id: 'w10', ok: false, error: expect.stringContaining('rate') });
+    expect(p.conn.take()).toEqual([]);
+    advance(10_000);
+    v.send(cmd('l31', 'listDir'));
+    v.send(cmd('w11', 'wsCreate'));
+    expect(p.conn.take()).toHaveLength(2);
+  });
+
+  it('a full general budget leaves listDir alone', () => {
+    const { p, v } = ready();
+    for (let i = 0; i < 11; i++) v.send(cmd(`w${i}`, 'wsCreate'));
+    expect(p.conn.take()).toHaveLength(10);
+    expect(v.conn.last()).toMatchObject({ id: 'w10', ok: false });
+    v.send(cmd('l', 'listDir'));
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r11', sessionId: '', action: 'listDir' }]);
+  });
+
+  it('takes its listDir budget from the options', () => {
+    const { p, v } = ready(true, { listDirRateLimit: { count: 2, windowMs: 1000 } });
+    for (let i = 0; i < 3; i++) v.send(cmd(`l${i}`, 'listDir'));
+    expect(p.conn.take()).toHaveLength(2);
+    expect(v.conn.last()).toMatchObject({ id: 'l2', ok: false, error: expect.stringContaining('rate') });
+  });
+});

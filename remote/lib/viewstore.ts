@@ -1,10 +1,11 @@
 // The web UI's state: a pure reducer over relay → viewer messages (PROTOCOL.md "Viewer ↔ relay").
 import { mergeItems } from './items';
-import { BACKLOG_CAP, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
+import { BACKLOG_CAP, type CmdData, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
 
 export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
-export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn' | 'close';
-export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: CmdAction; at: number };
+export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn' | 'close' | 'wsCreate' | 'wsRename' | 'wsFolder' | 'wsClose' | 'wsActivate' | 'listDir';
+/** `data`: what the window sent back with the result (`listDir`'s listing, `wsCreate`'s new workspace id). */
+export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; data?: CmdData; action: CmdAction; at: number };
 
 export interface ViewState {
   status: ConnStatus;
@@ -64,7 +65,9 @@ export function viewReducer(s: ViewState, a: ViewAction): ViewState {
     case 'cmdResult': {
       const prev = s.cmds[m.id];
       if (!prev) return s;
-      return { ...s, cmds: { ...s.cmds, [m.id]: { ...prev, state: m.ok ? 'ok' : 'error', error: m.error } } };
+      const next: CmdState = { ...prev, state: m.ok ? 'ok' : 'error', error: m.error };
+      if (m.data !== undefined) next.data = m.data;
+      return { ...s, cmds: { ...s.cmds, [m.id]: next } };
     }
     case 'fwd':
       return applyFwd(s, m.producerId, m.msg);
@@ -151,6 +154,10 @@ export interface PaneNode {
 export interface WorkspaceNode {
   id: string;
   name: string;
+  /** The workspace's folder, as the window sent it. */
+  cwd?: string;
+  /** The one the window shows. */
+  active?: boolean;
   /** Empty for a workspace of the window without agent sessions (shown only where a new agent can be started). */
   panes: PaneNode[];
   waiting: number;
@@ -231,7 +238,10 @@ export function buildTree(producers: Record<string, ProducerState>): DeviceNode[
         sessions.sort(newestFirst);
         panes.push({ id: pane.id, title: pane.title, sessions, subs: subsFor(sessions), waiting: sessions.filter(isWaiting).length });
       }
-      workspaces.push({ id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0), real: true });
+      const node: WorkspaceNode = { id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0), real: true };
+      if (w.cwd) node.cwd = w.cwd;
+      if (w.active) node.active = true;
+      workspaces.push(node);
     }
     // Sessions whose pane is not (yet) in the tree.
     const rest = top.filter((x) => !placed.has(x.id)).sort(newestFirst);

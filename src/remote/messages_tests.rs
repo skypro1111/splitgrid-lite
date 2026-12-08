@@ -37,12 +37,16 @@ fn hello_tree_and_session_shapes() {
                 PaneInfo { id: "c1".into(), title: "claude".into(), session_ids: vec!["s2".into(), "s1".into()] },
                 PaneInfo { id: "c2".into(), title: "zsh".into(), session_ids: vec![] },
             ],
+            active: false,
         },
-        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![] },
+        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![], active: true },
     ];
     assert_eq!(
         tree(&ws),
-        json!({ "t": "tree", "workspaces": [{ "id": "w1", "name": "API", "cwd": "/w", "panes": [{ "id": "c1", "title": "claude", "sessionIds": ["s2", "s1"] }] }] })
+        json!({ "t": "tree", "workspaces": [
+            { "id": "w1", "name": "API", "cwd": "/w", "panes": [{ "id": "c1", "title": "claude", "sessionIds": ["s2", "s1"] }] },
+            { "id": "w2", "name": "Empty", "panes": [], "active": true },
+        ] })
     );
 
     let info = SessionInfo {
@@ -480,4 +484,148 @@ fn close_parses_without_a_session() {
     assert_eq!((ok.action.name(), ok.action.key(), keystrokes(&ok.action)), ("close", None, (None, &b""[..])));
     let bad = parse_cmd(&json!({ "t": "cmd", "id": "k2", "sessionId": "", "action": "close" })).unwrap_err();
     assert_eq!(bad, (Some("k2".into()), "unknown_pane"));
+}
+
+// ── Workspace management ────────────────────────────────────────────────────
+
+fn cmd(v: Value, home: &std::path::Path) -> Result<Action, &'static str> {
+    parse_cmd_in(&v, home).map(|c| c.action).map_err(|(_, e)| e)
+}
+
+fn canon(p: &std::path::Path) -> String {
+    std::fs::canonicalize(p).unwrap().into_os_string().into_string().unwrap()
+}
+
+#[test]
+fn tree_marks_only_the_active_workspace() {
+    let w = |id: &str, active| WorkspaceInfo { id: id.into(), name: id.into(), cwd: None, panes: vec![], active };
+    let t = tree(&[w("a", false), w("b", true)]);
+    assert!(t["workspaces"][0].get("active").is_none(), "left out when false");
+    assert_eq!(t["workspaces"][1]["active"], true);
+    assert_ne!(t, tree(&[w("a", true), w("b", false)]), "switching changes the tree, so it is sent again");
+}
+
+#[test]
+fn workspace_names_are_trimmed_and_checked() {
+    assert_eq!(workspace_name("  API  "), Ok("API".into()));
+    assert_eq!(workspace_name(&"é".repeat(NAME_MAX)).map(|n| n.chars().count()), Ok(NAME_MAX));
+    for bad in ["", "   ", "a\nb", "tab\there", "x\u{7f}"] {
+        assert_eq!(workspace_name(bad), Err("bad_name"), "{bad:?}");
+    }
+    assert_eq!(workspace_name(&"a".repeat(NAME_MAX + 1)), Err("bad_name"));
+}
+
+#[test]
+fn folders_expand_home_and_must_be_existing_absolute_dirs() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    std::fs::create_dir(h.join("proj")).unwrap();
+    std::fs::write(h.join("file.txt"), "x").unwrap();
+    assert_eq!(folder("~", h), Ok(canon(h)));
+    assert_eq!(folder("~/proj", h), Ok(canon(&h.join("proj"))));
+    assert_eq!(folder(h.join("proj/../proj").to_str().unwrap(), h), Ok(canon(&h.join("proj"))), "canonical");
+    for bad in ["", "proj", "~proj", "~/missing", "~/file.txt"] {
+        assert_eq!(folder(bad, h), Err("bad_folder"), "{bad:?}");
+    }
+    assert_eq!(folder("~", std::path::Path::new("")), Err("bad_folder"), "no home");
+}
+
+#[test]
+fn parses_workspace_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    std::fs::create_dir(h.join("proj")).unwrap();
+    let proj = canon(&h.join("proj"));
+
+    assert_eq!(cmd(json!({ "id": "k", "sessionId": "", "action": "wsCreate" }), h), Ok(Action::WsCreate { name: None, cwd: None }));
+    assert_eq!(
+        cmd(json!({ "id": "k", "sessionId": "", "action": "wsCreate", "name": " API ", "cwd": "~/proj" }), h),
+        Ok(Action::WsCreate { name: Some("API".into()), cwd: Some(proj.clone()) })
+    );
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsCreate", "name": "", "cwd": null }), h), Ok(Action::WsCreate { name: None, cwd: None }), "empty: absent");
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsCreate", "name": "a\u{7}" }), h), Err("bad_name"));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsCreate", "cwd": "~/nope" }), h), Err("bad_folder"));
+
+    assert_eq!(
+        cmd(json!({ "id": "k", "action": "wsRename", "workspaceId": "w1", "name": "New" }), h),
+        Ok(Action::WsRename { workspace_id: "w1".into(), name: "New".into() })
+    );
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsRename", "workspaceId": "w1", "name": " " }), h), Err("bad_name"));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsRename", "workspaceId": "w1" }), h), Err("bad_name"));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsRename", "name": "New" }), h), Err("unknown_workspace"));
+
+    assert_eq!(
+        cmd(json!({ "id": "k", "action": "wsFolder", "workspaceId": "w1", "cwd": proj }), h),
+        Ok(Action::WsFolder { workspace_id: "w1".into(), cwd: proj.clone() })
+    );
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsFolder", "workspaceId": "w1", "cwd": "relative" }), h), Err("bad_folder"));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsFolder", "workspaceId": "w1" }), h), Err("bad_folder"));
+
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsClose", "workspaceId": "w1" }), h), Ok(Action::WsClose { workspace_id: "w1".into() }));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsActivate", "workspaceId": "w1" }), h), Ok(Action::WsActivate { workspace_id: "w1".into() }));
+    assert_eq!(cmd(json!({ "id": "k", "action": "wsActivate", "workspaceId": "" }), h), Err("unknown_workspace"));
+
+    assert_eq!(cmd(json!({ "id": "k", "action": "listDir" }), h), Ok(Action::ListDir { path: canon(h) }), "default: home");
+    assert_eq!(cmd(json!({ "id": "k", "action": "listDir", "path": "~/proj" }), h), Ok(Action::ListDir { path: proj }));
+    assert_eq!(cmd(json!({ "id": "k", "action": "listDir", "path": "~/gone" }), h), Err("bad_folder"));
+
+    let err = parse_cmd_in(&json!({ "id": "k9", "action": "wsClose" }), h).unwrap_err();
+    assert_eq!(err, (Some("k9".into()), "unknown_workspace"), "answered with its id");
+    assert_eq!(parse_cmd_in(&json!({ "id": "k", "action": "wsClose", "workspaceId": "w" }), h).unwrap().session_id, "");
+}
+
+#[test]
+fn list_dir_lists_visible_subdirectories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::path::PathBuf::from(canon(tmp.path()));
+    let d = root.join("d");
+    for name in ["beta", "Alpha", "alpha2", ".hidden", "target"] {
+        std::fs::create_dir_all(d.join(name)).unwrap();
+    }
+    std::fs::write(d.join("file.txt"), "x").unwrap();
+    std::fs::write(d.join("Zfile"), "x").unwrap();
+    std::os::unix::fs::symlink(d.join("target"), d.join("link-dir")).unwrap();
+    std::os::unix::fs::symlink(d.join("file.txt"), d.join("link-file")).unwrap();
+    std::os::unix::fs::symlink(d.join("missing"), d.join("dangling")).unwrap();
+    std::os::unix::fs::symlink(d.join(".hidden"), d.join(".hidden-link")).unwrap();
+
+    let l = list_dir(&d, &root).unwrap();
+    assert_eq!(l.dirs, ["Alpha", "alpha2", "beta", "link-dir", "target"]);
+    assert_eq!(l.path, d.to_str().unwrap());
+    assert_eq!(l.parent.as_deref(), root.to_str());
+    assert_eq!(l.home, root.to_str().unwrap());
+    assert!(!l.truncated);
+    let j = l.to_json();
+    assert!(j.get("truncated").is_none());
+    assert_eq!(j["parent"], root.to_str().unwrap());
+    assert_eq!(j["dirs"].as_array().unwrap().len(), 5);
+
+    assert_eq!(list_dir(&d.join("file.txt"), &root), Err("bad_folder"));
+    assert_eq!(list_dir(&d.join("missing"), &root), Err("bad_folder"));
+    assert_eq!(list_dir(std::path::Path::new("/"), &root).unwrap().parent, None, "the root has no parent");
+}
+
+#[test]
+fn list_dir_caps_and_marks_truncated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for i in 0..DIRS_MAX + 5 {
+        std::fs::create_dir(d.join(format!("d{i:05}"))).unwrap();
+    }
+    let l = list_dir(d, d).unwrap();
+    assert_eq!(l.dirs.len(), DIRS_MAX);
+    assert!(l.truncated);
+    assert_eq!(l.dirs.first().map(String::as_str), Some("d00000"));
+    assert_eq!(l.dirs.last().map(String::as_str), Some("d00999"), "the first ones in order");
+    assert_eq!(l.to_json()["truncated"], true);
+}
+
+#[test]
+fn cmd_result_carries_data() {
+    assert_eq!(cmd_result("k", Ok(())), json!({ "t": "cmdResult", "id": "k", "ok": true }));
+    assert_eq!(cmd_result_data("k", Ok(json!({ "workspaceId": "w" }))), json!({ "t": "cmdResult", "id": "k", "ok": true, "data": { "workspaceId": "w" } }));
+    assert_eq!(cmd_result_data("k", Err("bad_folder")), json!({ "t": "cmdResult", "id": "k", "ok": false, "error": "bad_folder" }));
+    assert_eq!(gate_workspace(false, true), Err("control_disabled"));
+    assert_eq!(gate_workspace(true, false), Err("unknown_workspace"));
+    assert_eq!(gate_workspace(true, true), Ok(()));
 }

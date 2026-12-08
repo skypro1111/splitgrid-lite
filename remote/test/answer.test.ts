@@ -62,3 +62,10 @@ describe('answer form', () => {
     expect(cmdErrorText(undefined)).toMatch(/refused/);
   });
 });
+
+describe('workspace error texts', () => {
+  it('words bad_folder and bad_name', () => {
+    expect(cmdErrorText('bad_folder')).toMatch(/folder/i);
+    expect(cmdErrorText('bad_name: too long')).toMatch(/1 to 100/);
+  });
+});

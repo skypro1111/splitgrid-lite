@@ -21,6 +21,8 @@ export const WorkspaceSchema = z.object({
   name,
   cwd: z.string().max(4096).optional(),
   panes: z.array(PaneSchema).max(1000),
+  // The one the window shows. Lenient: anything but `true` reads as absent, never drops the tree.
+  active: z.literal(true).optional().catch(undefined),
 });
 
 const QuestionSchema = z.object({
@@ -157,7 +159,27 @@ export const CommandsSchema = z.object({
 });
 export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
 export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
-export const CmdResultSchema = z.object({ t: z.literal('cmdResult'), id, ok: z.boolean(), error: z.string().max(4096).optional() });
+/** Most folders a `listDir` listing carries. */
+export const MAX_DIRS = 1000;
+/** Longest workspace name `wsCreate`/`wsRename` take (after trimming). */
+export const MAX_WS_NAME = 100;
+const fsPath = z.string().max(4096);
+export const DirListingSchema = z.object({
+  path: fsPath,
+  parent: fsPath.optional(),
+  home: fsPath,
+  dirs: z.array(z.string().max(1024)).max(MAX_DIRS),
+  truncated: z.literal(true).optional(),
+});
+export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id })]);
+export const CmdResultSchema = z.object({
+  t: z.literal('cmdResult'),
+  id,
+  ok: z.boolean(),
+  error: z.string().max(4096).optional(),
+  // listDir's listing, wsCreate's new workspace. Malformed data is dropped, not the result (the page would wait).
+  data: CmdDataSchema.optional().catch(undefined),
+});
 
 const producerSchemas = {
   hello: HelloSchema,
@@ -176,14 +198,17 @@ export const ViewerCmdSchema = z.object({
   id: z.string().min(1).max(128),
   producerId: id,
   sessionId: z.string().max(512), // empty for `spawn`
-  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn', 'close']),
+  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn', 'close', 'wsCreate', 'wsRename', 'wsFolder', 'wsClose', 'wsActivate', 'listDir']),
   text: z.string().max(64 * 1024).optional(),
   key: pendingKey.optional(), // permission, answer
   option: optionNo.optional(), // permission
   answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
-  workspaceId: id.optional(), // spawn
+  workspaceId: id.optional(), // spawn, wsRename, wsFolder, wsClose, wsActivate: a workspace of the window's tree
   launcher: z.string().max(64).optional(), // spawn: a `cmd` of the window's hello.launchers
   paneId: id.optional(), // close: a pane of the window's tree
+  name: z.string().max(MAX_WS_NAME).optional(), // wsCreate, wsRename
+  cwd: fsPath.optional(), // wsCreate, wsFolder: absolute or `~/…`
+  path: fsPath.optional(), // listDir: absolute or `~/…`; default the home folder
 });
 const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
 
@@ -205,6 +230,8 @@ export type Items = z.infer<typeof ItemsSchema>;
 export type Gone = z.infer<typeof GoneSchema>;
 export type Control = z.infer<typeof ControlSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
+export type DirListing = z.infer<typeof DirListingSchema>;
+export type CmdData = z.infer<typeof CmdDataSchema>;
 export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult;
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
 export type Open = z.infer<typeof OpenSchema>;
@@ -217,7 +244,13 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
   | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string }
-  | { t: 'cmd'; id: string; sessionId: ''; action: 'close'; paneId: string };
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'close'; paneId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsCreate'; name?: string; cwd?: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsRename'; workspaceId: string; name: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsFolder'; workspaceId: string; cwd: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsClose'; workspaceId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsActivate'; workspaceId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'listDir'; path?: string };
 
 export type ProducerState = {
   producerId: string;
@@ -243,7 +276,7 @@ export type ToViewer =
   | { t: 'fwd'; producerId: string; msg: FwdMsg }
   | { t: 'offline'; producerId: string }
   | { t: 'removed'; producerId: string }
-  | { t: 'cmdResult'; id: string; ok: boolean; error?: string };
+  | { t: 'cmdResult'; id: string; ok: boolean; error?: string; data?: CmdData };
 
 export type Parsed<T> = { ok: true; msg: T } | { ok: false; ignore: boolean; error: string };
 

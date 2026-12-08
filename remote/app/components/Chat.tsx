@@ -493,7 +493,20 @@ export interface ChatProps {
   onOpenSession: (sessionId: string) => void;
 }
 
-const actionWord: Record<CmdAction, string> = { prompt: 'Prompt', interrupt: 'Interrupt', permission: 'Permission answer', answer: 'Answer', spawn: 'New agent', close: 'Close pane' };
+const actionWord: Record<CmdAction, string> = {
+  prompt: 'Prompt',
+  interrupt: 'Interrupt',
+  permission: 'Permission answer',
+  answer: 'Answer',
+  spawn: 'New agent',
+  close: 'Close pane',
+  wsCreate: 'New workspace',
+  wsRename: 'Rename',
+  wsFolder: 'Set folder',
+  wsClose: 'Close workspace',
+  wsActivate: 'Make active',
+  listDir: 'List folder',
+};
 
 /** "Close pane", then a second tap within a few seconds to confirm: it ends the terminal and its agent. */
 function ClosePane({ onClose }: { onClose: () => string | null }) {

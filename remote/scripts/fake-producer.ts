@@ -7,7 +7,7 @@
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
 import WebSocket from 'ws';
-import type { Item, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
+import type { DirListing, Item, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -74,6 +74,66 @@ const AGY_COMMANDS: SlashCommand[] = [
   { name: 'compact', description: 'Summarize the conversation to save context', source: 'builtin' },
   { name: 'review', description: 'Review the working tree changes', source: 'builtin' },
 ];
+
+// A small synthetic file system for `listDir` and the workspace folders (the real one is never read). Hidden
+// folders are left out of listings; `Private` is listed but can't be read, so the picker's error shows.
+const HOME = '/Users/demo';
+const FAKE_DIRS = new Set<string>(['/', '/Users', '/tmp', '/tmp/demo-api', '/tmp/demo-empty', '/tmp/demo-dialogs']);
+const UNREADABLE = new Set([`${HOME}/Private`]);
+function addDir(path: string) {
+  for (let p = path; p !== '/'; p = p.slice(0, p.lastIndexOf('/')) || '/') FAKE_DIRS.add(p);
+}
+for (const d of [
+  'Desktop',
+  'Documents/notes',
+  'Documents/receipts-2026',
+  'Downloads',
+  'Private',
+  '.config/demo',
+  '.cache',
+  'projects/demo-api/src/routes',
+  'projects/demo-api/src/lib',
+  'projects/demo-api/test',
+  'projects/demo-api/.git',
+  'projects/demo-site/public',
+  'projects/demo-site/src/components',
+  'projects/notes-app',
+  'projects/Zeta tools',
+  'projects/a-project-with-a-rather-long-folder-name-to-check-ellipsis-in-rows',
+  ...Array.from({ length: 40 }, (_, i) => `projects/archive/old-${String(i + 1).padStart(2, '0')}`),
+]) {
+  addDir(`${HOME}/${d}`);
+}
+
+/** `~` and `~/x` to absolute, `.`/`..` resolved, no trailing slash; null for a relative path. */
+function fakeAbs(path: string): string | null {
+  const p = path.trim();
+  const abs = p === '~' ? HOME : p.startsWith('~/') ? HOME + p.slice(1) : p;
+  if (!abs.startsWith('/')) return null;
+  const out: string[] = [];
+  for (const seg of abs.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return `/${out.join('/')}`;
+}
+const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
+
+function fakeListDir(path: string | undefined): DirListing | null {
+  const abs = path === undefined ? HOME : fakeAbs(path);
+  if (!abs || !FAKE_DIRS.has(abs) || UNREADABLE.has(abs)) return null;
+  const pre = abs === '/' ? '/' : `${abs}/`;
+  const dirs = [...FAKE_DIRS]
+    .filter((d) => d !== abs && d.startsWith(pre) && !d.slice(pre.length).includes('/'))
+    .map((d) => d.slice(pre.length))
+    .filter((n) => !n.startsWith('.'))
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  const out: DirListing = { path: abs, home: HOME, dirs: dirs.slice(0, 1000) };
+  if (abs !== '/') out.parent = abs.slice(0, abs.lastIndexOf('/')) || '/';
+  if (dirs.length > 1000) out.truncated = true;
+  return out;
+}
 
 class FakeWindow {
   ws: WebSocket | null = null;
@@ -261,6 +321,9 @@ class FakeWindow {
     if (cmd.t !== 'cmd') return;
     if (cmd.action === 'spawn') return this.spawn(cmd);
     if (cmd.action === 'close') return this.closePane(cmd.paneId, cmd.id);
+    if (cmd.action === 'wsCreate' || cmd.action === 'wsRename' || cmd.action === 'wsFolder' || cmd.action === 'wsClose' || cmd.action === 'wsActivate' || cmd.action === 'listDir') {
+      return void this.workspaceCmd(cmd);
+    }
     const s = this.sessions.get(cmd.sessionId);
     if (!this.control || !s || s.parentId) {
       const error = !this.control ? 'control is off' : !s ? 'unknown session' : 'a subagent session is read only';
@@ -292,8 +355,89 @@ class FakeWindow {
     void this.reply(s.id, cmd.text);
   }
 
-  /** Lite's `spawn`: a new terminal pane in the workspace running the launcher; its session shows up with the
-   *  agent's first hook, a couple of seconds later. */
+  /** Workspace management and `listDir`, as Lite does them (PROTOCOL.md "Workspace management"), on the window's
+   *  in-memory workspaces and the synthetic folders above. A short delay makes the web's progress visible. */
+  async workspaceCmd(cmd: Extract<RelayCmd, { action: 'wsCreate' | 'wsRename' | 'wsFolder' | 'wsClose' | 'wsActivate' | 'listDir' }>) {
+    const reply = (error: string | null, data?: unknown) => {
+      console.log(`[${this.envName}] ${cmd.action}${'workspaceId' in cmd ? ` ${cmd.workspaceId}` : ''}: ${error ?? 'ok'}`);
+      this.send({ t: 'cmdResult', id: cmd.id, ok: !error, ...(error ? { error } : {}), ...(data !== undefined ? { data } : {}) });
+    };
+    await sleep(cmd.action === 'listDir' ? 250 : 400);
+    if (!this.control) return reply('control_disabled');
+    const name = (n: string | undefined) => (n === undefined ? undefined : n.trim().length >= 1 && n.trim().length <= 100 ? n.trim() : null);
+    const folder = (c: string) => {
+      const abs = fakeAbs(c);
+      return abs && FAKE_DIRS.has(abs) ? abs : null;
+    };
+    if (cmd.action === 'listDir') {
+      const l = fakeListDir(cmd.path);
+      return l ? reply(null, l) : reply('bad_folder');
+    }
+    if (cmd.action === 'wsCreate') {
+      const n = name(cmd.name);
+      if (n === null) return reply('bad_name');
+      const cwd = cmd.cwd === undefined ? undefined : folder(cmd.cwd);
+      if (cwd === null) return reply('bad_folder');
+      const id = `ws-new-${++this.created}`;
+      const w: Workspace = { id, name: n ?? (cwd ? baseName(cwd) : this.freeName()), panes: [] };
+      if (cwd) w.cwd = cwd;
+      this.setTree([...this.workspaces, w]);
+      return reply(null, { workspaceId: id });
+    }
+    const w = this.workspaces.find((x) => x.id === cmd.workspaceId);
+    if (!w) return reply('unknown_workspace');
+    switch (cmd.action) {
+      case 'wsRename': {
+        const n = name(cmd.name);
+        if (!n) return reply('bad_name');
+        this.setTree(this.workspaces.map((x) => (x.id === w.id ? { ...x, name: n } : x)));
+        return reply(null);
+      }
+      case 'wsFolder': {
+        const cwd = folder(cmd.cwd);
+        if (!cwd) return reply('bad_folder');
+        // As Lite's own "Choose folder": a workspace still named "Workspace N" takes the folder's name.
+        const rename = /^Workspace \d+$/.test(w.name);
+        this.setTree(this.workspaces.map((x) => (x.id === w.id ? { ...x, cwd, ...(rename ? { name: baseName(cwd) } : {}) } : x)));
+        return reply(null);
+      }
+      case 'wsActivate':
+        this.setTree(this.withActive(this.workspaces, w.id));
+        return reply(null);
+      case 'wsClose': {
+        // Its terminals end: the sessions of its panes are gone, as with `close`.
+        for (const pane of w.panes) this.dropPaneSessions(pane.sessionIds);
+        const i = this.workspaces.indexOf(w);
+        let rest = this.workspaces.filter((x) => x.id !== w.id);
+        // The window keeps at least one workspace; closing the shown one shows its neighbour.
+        if (!rest.length) rest = [{ id: `ws-new-${++this.created}`, name: this.freeName(rest), panes: [] }];
+        if (w.active) rest = this.withActive(rest, rest[Math.min(i, rest.length - 1)].id);
+        this.setTree(rest);
+        return reply(null);
+      }
+    }
+  }
+
+  created = 0;
+  freeName(list = this.workspaces) {
+    for (let n = 1; ; n++) if (!list.some((w) => w.name === `Workspace ${n}`)) return `Workspace ${n}`;
+  }
+  /** `active` on one workspace only, the key left out on the others (never `active: false`). */
+  withActive(list: Workspace[], id: string): Workspace[] {
+    return list.map(({ active: _, ...w }) => (w.id === id ? { ...w, active: true as const } : w));
+  }
+
+  dropPaneSessions(sessionIds: string[]) {
+    for (const sid of sessionIds) {
+      this.resumed.add(sid);
+      this.goneSubs(sid);
+      this.sessions.delete(sid);
+      this.items.delete(sid);
+      this.commands.delete(sid);
+      this.send({ t: 'gone', sessionId: sid });
+    }
+  }
+
   /** As Lite does: the pane leaves the tree and its sessions are gone. */
   closePane(paneId: string, cmdId: string) {
     const pane = this.workspaces.flatMap((w) => w.panes).find((p) => p.id === paneId);
@@ -302,18 +446,13 @@ class FakeWindow {
       return;
     }
     this.send({ t: 'cmdResult', id: cmdId, ok: true });
-    for (const sid of pane.sessionIds) {
-      this.resumed.add(sid);
-      this.goneSubs(sid);
-      this.sessions.delete(sid);
-      this.items.delete(sid);
-      this.commands.delete(sid);
-      this.send({ t: 'gone', sessionId: sid });
-    }
+    this.dropPaneSessions(pane.sessionIds);
     this.setTree(this.workspaces.map((w) => ({ ...w, panes: w.panes.filter((p) => p.id !== paneId) })));
     console.log(`[${this.envName}] closed ${paneId}`);
   }
 
+  /** Lite's `spawn`: a new terminal pane in the workspace running the launcher; its session shows up with the
+   *  agent's first hook, a couple of seconds later. */
   spawn(cmd: Extract<RelayCmd, { action: 'spawn' }>) {
     const l = LAUNCHERS.find((x) => x.cmd === cmd.launcher && !REFUSED_LAUNCHERS.has(x.cmd));
     const w = this.workspaces.find((x) => x.id === cmd.workspaceId);
@@ -397,6 +536,8 @@ function seed() {
       id: ws1,
       name: 'demo-api',
       cwd: '/tmp/demo-api',
+      // The one the window shows.
+      active: true,
       panes: [
         { id: 'pane-a', title: 'claude', sessionIds: [S_CLAUDE, S_OLD] },
         { id: 'pane-b', title: 'codex', sessionIds: [S_CODEX] },
@@ -443,7 +584,7 @@ function seed() {
 
   main.upsert({ id: S_CLAUDE, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Fix the flaky retry test', state: 'ready', startedAt: now - 60e3, updatedAt: now - 60e3, pending: null });
 
-  side.workspaces = [{ id: ws2, name: 'demo-site', panes: [{ id: 'pane-c', title: 'agy', sessionIds: [S_AGY] }] }];
+  side.workspaces = [{ id: ws2, name: 'demo-site', cwd: `${HOME}/projects/demo-site`, active: true, panes: [{ id: 'pane-c', title: 'agy', sessionIds: [S_AGY] }] }];
   const q: Pending = {
     kind: 'question',
     questions: [
@@ -720,17 +861,19 @@ async function churn() {
     side.setControl(!side.control);
     console.log(`[Side project] control ${side.control ? 'on' : 'off'}`);
     if (i % 3 === 2) {
-      // A short-lived session appears and goes away again.
+      // A short-lived session appears in demo-api and goes away again (not if that workspace was closed).
       const id = `demo-tmp-${i}`;
-      main.setTree([{ ...main.workspaces[0], panes: [...main.workspaces[0].panes, { id: 'pane-t', title: 'scratch', sessionIds: [id] }] }, ...main.workspaces.slice(1)]);
+      if (!main.workspaces.some((w) => w.id === ws1)) continue;
+      main.setTree(main.workspaces.map((w) => (w.id === ws1 ? { ...w, panes: [...w.panes, { id: 'pane-t', title: 'scratch', sessionIds: [id] }] } : w)));
       main.upsert({ id, paneId: 'pane-t', workspaceId: ws1, agent: 'claude', title: 'Scratch question', state: 'working', startedAt: Date.now(), updatedAt: Date.now(), pending: null });
       main.add(id, { kind: 'user', text: 'What does `2 ** 10` evaluate to?' });
       await sleep(3000);
       main.add(id, { kind: 'assistant', text: '`1024`.' });
       main.patch(id, { state: 'done' });
       await sleep(8000);
+      if (!main.sessions.has(id)) continue;
       main.gone(id);
-      main.setTree([{ ...main.workspaces[0], panes: main.workspaces[0].panes.filter((p) => p.id !== 'pane-t') }, ...main.workspaces.slice(1)]);
+      main.setTree(main.workspaces.map((w) => ({ ...w, panes: w.panes.filter((p) => p.id !== 'pane-t') })));
     }
   }
 }

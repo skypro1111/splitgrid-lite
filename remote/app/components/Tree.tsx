@@ -6,6 +6,7 @@ import type { Launcher, Session } from '@/lib/protocol';
 import { runningTasks, taskSummary } from '@/lib/tasks';
 import { splitSubs, type DeviceNode, type EnvNode, type PaneNode, type WorkspaceNode } from '@/lib/viewstore';
 import { agentLabel, relTime, StateDot, TaskIcon } from './bits';
+import { FolderPicker, NewWorkspaceForm, RenameField, useWsCmd, WorkspaceMenu, WsCmdLine } from './Workspaces';
 
 export interface Selection {
   producerId: string;
@@ -188,42 +189,133 @@ function SpawnLine({ v, onDismiss }: { v: SpawnView; onDismiss: () => void }) {
   );
 }
 
-function WorkspaceGroup({ w, producerId, launchers, sel, onSelect, now, spawns, onSpawn, onDismissSpawn }: RowProps & SpawnProps & { w: WorkspaceNode; launchers: Launcher[] }) {
-  const [menu, setMenu] = useState(false);
+/** Workspace management needs a live window with control on (PROTOCOL.md "Workspace management"). */
+type WsProps = { manage: boolean };
+
+function WorkspaceGroup({ w, producerId, launchers, sel, onSelect, now, spawns, onSpawn, onDismissSpawn, manage }: RowProps & SpawnProps & WsProps & { w: WorkspaceNode; launchers: Launcher[] }) {
+  const [menu, setMenu] = useState<'launch' | 'ws' | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const ws = useWsCmd(producerId);
   const key = spawnKey(producerId, w.id);
   const spawn = spawns[key];
   const canSpawn = w.real && launchers.length > 0;
-  // A workspace without agent sessions is listed only to start one there.
-  if (!w.panes.length && !canSpawn && !spawn) return null;
+  const canManage = w.real && manage;
+  const renameBusy = ws.st?.action === 'wsRename' && ws.st.state === 'pending';
+  // A rename ends when the window took it (the tree shows the new name); an error keeps the field for another try.
+  const renameOk = ws.st?.action === 'wsRename' && ws.st.state === 'ok';
+  useEffect(() => {
+    if (renameOk) setRenaming(false);
+  }, [renameOk]);
+  // Control turned off or the window went offline: drop what was open.
+  useEffect(() => {
+    if (canManage) return;
+    setRenaming(false);
+    setPicking(false);
+    setMenu((m) => (m === 'ws' ? null : m));
+  }, [canManage]);
+  // A workspace without agent sessions is listed only where it can be managed or an agent started in it.
+  if (!w.panes.length && !canSpawn && !canManage && !spawn) return null;
+  const label = w.name || 'Workspace';
+  const pick = (f: () => void) => () => {
+    setMenu(null);
+    f();
+  };
   return (
-    <div className="t-ws">
+    <div className={`t-ws${w.active ? ' is-active' : ''}`}>
       <div className="t-ws-head">
-        <span>{w.name || 'Workspace'}</span>
-        <Waiting n={w.waiting} />
-        {canSpawn && (
-          <button
-            type="button"
-            className="t-ws-add"
-            onClick={() => setMenu(!menu)}
-            aria-expanded={menu}
-            aria-haspopup="menu"
-            aria-label={`New agent in ${w.name || 'workspace'}`}
-            title="New agent"
-          >
-            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-              <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-          </button>
+        {renaming && canManage ? (
+          <RenameField
+            initial={w.name}
+            busy={renameBusy}
+            onCancel={() => {
+              setRenaming(false);
+              ws.reset();
+            }}
+            onSave={(name) => ws.run({ action: 'wsRename', workspaceId: w.id, name })}
+          />
+        ) : (
+          <>
+            <span className="t-ws-name" title={w.active ? `${label} (active in the window)` : label}>
+              {w.active && <span className="t-ws-active" aria-label="active in the window" />}
+              {label}
+            </span>
+            <Waiting n={w.waiting} />
+            {canManage && (
+              <button
+                type="button"
+                className="t-ws-add t-ws-more"
+                onClick={() => setMenu(menu === 'ws' ? null : 'ws')}
+                aria-expanded={menu === 'ws'}
+                aria-haspopup="menu"
+                aria-label={`Workspace actions for ${label}`}
+                title="Workspace actions"
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                  <circle cx="3.5" cy="8" r="1.3" fill="currentColor" />
+                  <circle cx="8" cy="8" r="1.3" fill="currentColor" />
+                  <circle cx="12.5" cy="8" r="1.3" fill="currentColor" />
+                </svg>
+              </button>
+            )}
+            {canSpawn && (
+              <button
+                type="button"
+                className="t-ws-add"
+                onClick={() => setMenu(menu === 'launch' ? null : 'launch')}
+                aria-expanded={menu === 'launch'}
+                aria-haspopup="menu"
+                aria-label={`New agent in ${label}`}
+                title="New agent"
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                  <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+              </button>
+            )}
+          </>
         )}
       </div>
-      {canSpawn && menu && (
+      {w.cwd && !renaming && (
+        <div className="t-ws-cwd mono" title={w.cwd}>
+          <bdi>{w.cwd}</bdi>
+        </div>
+      )}
+      {canManage && menu === 'ws' && (
+        <WorkspaceMenu
+          wsName={label}
+          active={!!w.active}
+          onDismiss={() => setMenu(null)}
+          onRename={pick(() => {
+            ws.reset();
+            setRenaming(true);
+          })}
+          onFolder={pick(() => setPicking(true))}
+          onActivate={pick(() => ws.run({ action: 'wsActivate', workspaceId: w.id }))}
+          onCloseWs={pick(() => ws.run({ action: 'wsClose', workspaceId: w.id }))}
+        />
+      )}
+      {canSpawn && menu === 'launch' && (
         <LaunchMenu
           launchers={launchers}
-          wsName={w.name || 'workspace'}
-          onClose={() => setMenu(false)}
+          wsName={label}
+          onClose={() => setMenu(null)}
           onPick={(cmd) => {
-            setMenu(false);
+            setMenu(null);
             onSpawn(producerId, w.id, cmd);
+          }}
+        />
+      )}
+      <WsCmdLine st={ws.st} onDismiss={ws.reset} />
+      {canManage && picking && (
+        <FolderPicker
+          producerId={producerId}
+          start={w.cwd}
+          title={`Folder for ${label}`}
+          onClose={() => setPicking(false)}
+          onPick={(cwd) => {
+            setPicking(false);
+            ws.run({ action: 'wsFolder', workspaceId: w.id, cwd });
           }}
         />
       )}
@@ -237,9 +329,14 @@ function WorkspaceGroup({ w, producerId, launchers, sel, onSelect, now, spawns, 
 
 function EnvGroup({ env, sel, onSelect, now, ...spawn }: SpawnProps & { env: EnvNode; sel: Selection | null; onSelect: (s: Selection) => void; now: number }) {
   const p = env.producer;
+  const manage = p.online && p.control;
   // Starting an agent needs a live window with control on and something to start.
-  const launchers = p.online && p.control ? (p.launchers ?? []) : [];
+  const launchers = manage ? (p.launchers ?? []) : [];
   const anySessions = env.workspaces.some((w) => w.panes.length > 0);
+  const [creating, setCreating] = useState(false);
+  useEffect(() => {
+    if (!manage) setCreating(false);
+  }, [manage]);
   return (
     <div className={`t-env${p.online ? '' : ' offline'}`}>
       <div className="t-env-head" title={p.online ? undefined : 'This window is offline; showing its last known state'}>
@@ -251,10 +348,16 @@ function EnvGroup({ env, sel, onSelect, now, ...spawn }: SpawnProps & { env: Env
           </span>
         )}
         <Waiting n={env.waiting} />
+        {manage && (
+          <button type="button" className="t-env-add" onClick={() => setCreating(!creating)} aria-expanded={creating} title="New workspace in this window">
+            + Workspace
+          </button>
+        )}
       </div>
+      {manage && creating && <NewWorkspaceForm producerId={p.producerId} onClose={() => setCreating(false)} />}
       {!anySessions && <div className="t-empty">No agent sessions</div>}
       {env.workspaces.map((w) => (
-        <WorkspaceGroup key={w.id} w={w} producerId={p.producerId} launchers={launchers} sel={sel} onSelect={onSelect} now={now} {...spawn} />
+        <WorkspaceGroup key={w.id} w={w} producerId={p.producerId} launchers={launchers} manage={manage} sel={sel} onSelect={onSelect} now={now} {...spawn} />
       ))}
     </div>
   );

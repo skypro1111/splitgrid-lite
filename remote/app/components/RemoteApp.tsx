@@ -8,6 +8,7 @@ import { StateBadge } from './bits';
 import { Chat } from './Chat';
 import { spawnKey, Tree, type Selection, type SpawnView } from './Tree';
 import { useRelay } from './useRelay';
+import { WsCmdContext, type WsCmdApi, type WsCmdBody } from './Workspaces';
 
 function readHash(): Selection | null {
   const m = location.hash.match(/^#s=([^&]+)&([^&]+)$/);
@@ -61,6 +62,23 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
     [send, dispatch, state.producers],
   );
   const dismissSpawn = useCallback((k: string) => setSpawns(({ [k]: _, ...rest }) => rest), []);
+
+  // Workspace management and folder listing (never tied to a session: the relay forwards them with an empty
+  // sessionId). `epoch` counts socket opens, so a command lost with a dropped socket ends as an error.
+  const [epoch, setEpoch] = useState(0);
+  useEffect(() => {
+    if (state.status === 'open') setEpoch((n) => n + 1);
+  }, [state.status]);
+  const sendWs = useCallback(
+    (producerId: string, body: WsCmdBody) => {
+      const id = newCmdId();
+      if (!send({ t: 'cmd', id, producerId, sessionId: '', ...body })) return null;
+      dispatch({ type: 'cmdSent', id, action: body.action, at: Date.now() });
+      return id;
+    },
+    [send, dispatch],
+  );
+  const wsApi = useMemo<WsCmdApi>(() => ({ send: sendWs, cmds: state.cmds, status: state.status, epoch }), [sendWs, state.cmds, state.status, epoch]);
 
   const spawnStatus = (sp: Spawn): SpawnView => {
     if (sp.cmdId === null) return { launcher: sp.launcher, status: 'error', error: 'not connected to the relay' };
@@ -184,7 +202,9 @@ export function RemoteApp({ userLabel, devMode }: { userLabel: string; devMode: 
           </button>
         </div>
         <div className="side-body">
-          <Tree devices={devices} sel={sel} onSelect={select} now={now} spawns={spawnViews} onSpawn={startSpawn} onDismissSpawn={dismissSpawn} />
+          <WsCmdContext.Provider value={wsApi}>
+            <Tree devices={devices} sel={sel} onSelect={select} now={now} spawns={spawnViews} onSpawn={startSpawn} onDismissSpawn={dismissSpawn} />
+          </WsCmdContext.Provider>
         </div>
         <div className="side-foot">
           <span className="user" title={userLabel}>

@@ -457,12 +457,13 @@ impl AppView {
         }
     }
 
-    /// The window's workspaces with their agent panes (newest session first).
+    /// Every workspace of the window with its agent panes (newest session first), the shown one `active`.
     fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
         self.state
             .workspaces
             .iter()
             .map(|ws| WorkspaceInfo {
+                active: self.state.active_workspace_id.as_deref() == Some(ws.id.as_str()),
                 id: ws.id.clone(),
                 name: ws.name.clone(),
                 cwd: ws.working_directory.clone().filter(|c| !c.is_empty()),
@@ -654,6 +655,12 @@ impl AppView {
             self.remote_sync(cx);
             return;
         }
+        if cmd.session_id.is_empty() {
+            let result = self.remote_workspace_cmd(control, &cmd.action, window, cx);
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result_data(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
         let published = run.sent.contains_key(&cmd.session_id);
         let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
         let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
@@ -676,7 +683,14 @@ impl AppView {
                     });
                 }
             }
-            Action::Spawn { .. } | Action::Close { .. } => unreachable!("handled above"),
+            Action::Spawn { .. }
+            | Action::Close { .. }
+            | Action::WsCreate { .. }
+            | Action::WsRename { .. }
+            | Action::WsFolder { .. }
+            | Action::WsClose { .. }
+            | Action::WsActivate { .. }
+            | Action::ListDir { .. } => unreachable!("handled above"),
             Action::Permission { .. } | Action::Answer { .. } => {
                 let steps = self.remote_pending_steps(&cmd, cx);
                 result = steps.as_ref().map(|_| ()).map_err(|e| *e);
@@ -689,6 +703,62 @@ impl AppView {
             }
         }
         let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+    }
+
+    /// The workspace commands (remote/PROTOCOL.md "Workspace management"), as Lite's own UI does them, without its
+    /// dialogs. Ok carries `data` (null: none). Names and folders were checked when the command was parsed.
+    fn remote_workspace_cmd(&mut self, control: bool, action: &Action, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, &'static str> {
+        let env = self.env_id.clone();
+        let exists = |this: &Self, id: &str| this.state.workspaces.iter().any(|w| w.id == id);
+        match action {
+            Action::WsCreate { name, cwd } => {
+                messages::gate_workspace(control, true)?;
+                let id = self.push_workspace(name.clone(), cwd.clone());
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsCreate {id}");
+                Ok(serde_json::json!({ "workspaceId": id }))
+            }
+            Action::WsRename { workspace_id, name } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                if let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == *workspace_id) {
+                    ws.name = name.clone();
+                }
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsRename {workspace_id}");
+                Ok(Value::Null)
+            }
+            Action::WsFolder { workspace_id, cwd } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                self.set_workspace_folder(workspace_id, Path::new(cwd));
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsFolder {workspace_id}");
+                Ok(Value::Null)
+            }
+            Action::WsClose { workspace_id } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                log::info!("[remote] env={env}: wsClose {workspace_id}");
+                self.close_workspace(workspace_id, window, cx);
+                Ok(Value::Null)
+            }
+            Action::WsActivate { workspace_id } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                log::info!("[remote] env={env}: wsActivate {workspace_id}");
+                self.switch_workspace(workspace_id.clone(), window, cx);
+                Ok(Value::Null)
+            }
+            Action::ListDir { path } => {
+                messages::gate_workspace(control, true)?;
+                let home = std::env::home_dir().unwrap_or_default();
+                let home = std::fs::canonicalize(&home).unwrap_or(home);
+                let listing = messages::list_dir(Path::new(path), &home);
+                match &listing {
+                    Ok(l) => log::info!("[remote] env={env}: listDir ({} dirs{})", l.dirs.len(), if l.truncated { ", truncated" } else { "" }),
+                    Err(e) => log::info!("[remote] env={env}: listDir failed ({e})"),
+                }
+                listing.map(|l| l.to_json())
+            }
+            _ => Err("unknown_action"),
+        }
     }
 
     /// The keys a `permission`/`answer` types, after checking it against the session's pending as published.

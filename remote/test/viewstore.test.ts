@@ -198,3 +198,39 @@ describe('launchers and slash commands', () => {
     ]);
   });
 });
+
+describe('workspace management state', () => {
+  it('keeps the data of a cmdResult on the command, readable by its id', () => {
+    let s = viewReducer(initialView, { type: 'cmdSent', id: 'c1', action: 'listDir', at: 5 });
+    s = viewReducer(s, { type: 'cmdSent', id: 'c2', action: 'wsCreate', at: 6 });
+    s = viewReducer(s, { type: 'cmdSent', id: 'c3', action: 'wsRename', at: 7 });
+    expect(s.cmds.c1).toEqual({ state: 'pending', action: 'listDir', at: 5 });
+    const listing = { path: '/h/u', parent: '/h', home: '/h/u', dirs: ['a'] };
+    s = run(
+      [
+        { t: 'cmdResult', id: 'c1', ok: true, data: listing },
+        { t: 'cmdResult', id: 'c2', ok: true, data: { workspaceId: 'w9' } },
+        { t: 'cmdResult', id: 'c3', ok: false, error: 'bad_name' },
+      ],
+      s,
+    );
+    expect(s.cmds.c1).toEqual({ state: 'ok', action: 'listDir', at: 5, data: listing });
+    expect(s.cmds.c2.data).toEqual({ workspaceId: 'w9' });
+    expect(s.cmds.c3).toEqual({ state: 'error', error: 'bad_name', action: 'wsRename', at: 7 });
+    expect('data' in s.cmds.c3).toBe(false);
+  });
+
+  it('carries the folder and the active mark into the tree, and lists workspaces without panes', () => {
+    const p = producer({
+      workspaces: [
+        { id: 'w1', name: 'W', cwd: '/src/w', active: true, panes: [{ id: 'p1', title: 'P', sessionIds: ['s2', 's1'] }] },
+        { id: 'w2', name: 'Empty', panes: [] },
+      ],
+    });
+    const [d] = buildTree({ [p.producerId]: p });
+    expect(d.envs[0].workspaces.map((w) => ({ id: w.id, cwd: w.cwd, active: w.active, panes: w.panes.length }))).toEqual([
+      { id: 'w1', cwd: '/src/w', active: true, panes: 1 },
+      { id: 'w2', cwd: undefined, active: undefined, panes: 0 },
+    ]);
+  });
+});

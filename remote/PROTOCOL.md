@@ -55,7 +55,8 @@ type Hello = { t: "hello"; v: 1; producerId: string; deviceId: string; deviceNam
 type Launcher = { cmd: string; agent?: "claude" | "antigravity" | "codex" | string };  // e.g. { cmd: "ccc", agent: "claude" }
 
 type Tree = { t: "tree"; workspaces: Workspace[] };          // full snapshot; on connect and on any change
-type Workspace = { id: string; name: string; cwd?: string; panes: Pane[] };
+type Workspace = { id: string; name: string; cwd?: string; panes: Pane[];
+                   active?: true };                            // the one the window shows (every workspace is listed)
 type Pane = { id: string; title: string; sessionIds: string[] /* newest first; only agent sessions */ };
 
 type SessionUp = { t: "session"; session: Session };           // upsert
@@ -107,7 +108,9 @@ type SlashCommand = { name: string;                            // without the sl
                       args?: string };                         // argument hint, e.g. "[instructions]"
 type Gone = { t: "gone"; sessionId: string };                  // session no longer shown (pane closed, etc.)
 type Control = { t: "control"; control: boolean };             // the window's "allow control" switch changed
-type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string };
+type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
+                   data?: DirListing | { workspaceId: string } };  // listDir's listing; wsCreate's new workspace
+type DirListing = { path: string; parent?: string; home: string; dirs: string[] /* names, sorted, ≤1000 */; truncated?: true };
 ```
 
 Rules for Lite:
@@ -161,7 +164,13 @@ type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: st
          | { t: "cmd"; id: string; sessionId: string; action: "permission"; key: string; option: number }
          | { t: "cmd"; id: string; sessionId: string; action: "answer"; key: string; answers: Answer[] }
          | { t: "cmd"; id: string; sessionId: ""; action: "spawn"; workspaceId: string; launcher: string }
-         | { t: "cmd"; id: string; sessionId: ""; action: "close"; paneId: string };
+         | { t: "cmd"; id: string; sessionId: ""; action: "close"; paneId: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "wsCreate"; name?: string; cwd?: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "wsRename"; workspaceId: string; name: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "wsFolder"; workspaceId: string; cwd: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "wsClose"; workspaceId: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "wsActivate"; workspaceId: string }
+         | { t: "cmd"; id: string; sessionId: ""; action: "listDir"; path?: string };
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
@@ -197,6 +206,22 @@ started with (`agentResume.launcher`, e.g. `ccc`) plus `claude`, `agy` and `code
 end. Only a pane of the window's `tree` (one with agent sessions) can be closed (else `unknown_pane`, also from
 the relay), and only with control on. Its sessions are then `gone` and the pane leaves the tree. The web asks for
 a second tap to confirm.
+
+Workspace management (no session; control must be on; every workspace of the window is in `tree`, with or
+without agent panes, and `active` marks the one the window shows):
+- `wsCreate`: a new workspace at the end of the window's list, without switching to it. `cwd` (optional) must
+  be an existing directory (absolute or `~/…`), else `bad_folder`; `name` (optional, 1–100 chars after trimming,
+  else `bad_name`) defaults to the folder's name, else "Workspace N". `data.workspaceId` is the new id.
+- `wsRename`: `name` as above. `wsFolder`: `cwd` as above becomes the working directory (new panes start
+  there); a workspace still named "Workspace N" takes the folder's name, as Lite's own "Choose folder" does.
+- `wsClose`: as Lite's own close: its terminals end and it goes to "Open Recent". The window keeps at least one
+  workspace (Lite opens an empty one if this was the last).
+- `wsActivate`: the window switches to it.
+- `listDir` (for picking a folder): the subdirectories of `path` (absolute or `~/…`; default the home folder),
+  hidden ones (`.name`) left out, names only, sorted case-insensitively, at most 1000 (`truncated`). Symlinks to
+  directories count as directories. `bad_folder` when `path` is not a readable directory.
+Unknown workspace ids are `unknown_workspace`. The relay checks control, rate and (for workspace ids) that the
+workspace is in the window's tree, and passes `data` through to the viewer.
 
 `commands` (Claude Code and Antigravity sessions): sent after the session's first `session` frame and again only
 when the list changes; at most 300, sorted by name. Claude Code: a fixed list of built-ins that work without a
@@ -235,7 +260,7 @@ type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Ite
 type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items | Commands | Gone | Control };
 type Offline = { t: "offline"; producerId: string };          // also sent just before a replaced socket's hello
 type Removed = { t: "removed"; producerId: string };          // dropped after 24 h offline: remove it from the UI
-type CmdAck = { t: "cmdResult"; id: string; ok: boolean; error?: string };
+type CmdAck = { t: "cmdResult"; id: string; ok: boolean; error?: string; data?: unknown /* as Lite sent it; dropped if malformed */ };
 ```
 
 Viewer → relay:
@@ -243,9 +268,11 @@ Viewer → relay:
 ```ts
 type Open = { t: "open"; producerId: string; sessionId: string };     // ask for the backlog of a session
 type ViewerCmd = { t: "cmd"; id: string; producerId: string; sessionId: string;
-                   action: "prompt" | "interrupt" | "permission" | "answer" | "spawn" | "close";
+                   action: "prompt" | "interrupt" | "permission" | "answer" | "spawn" | "close"
+                         | "wsCreate" | "wsRename" | "wsFolder" | "wsClose" | "wsActivate" | "listDir";
                    text?: string; key?: string; option?: number; answers?: Answer[];
-                   workspaceId?: string; launcher?: string; paneId?: string };   // spawn: sessionId is ""
+                   workspaceId?: string; launcher?: string; paneId?: string;
+                   name?: string; cwd?: string; path?: string };   // spawn: sessionId is ""
 ```
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item

@@ -34,6 +34,8 @@ export interface RelayOptions {
   /** A forwarded command without a `cmdResult` fails after this long. */
   cmdTimeoutMs?: number;
   rateLimit?: { count: number; windowMs: number };
+  /** `listDir` comes in bursts while a folder is browsed: its own, larger budget, apart from `rateLimit`. */
+  listDirRateLimit?: { count: number; windowMs: number };
   /** Byte budget of one outgoing backlog frame. */
   backlogFrameBytes?: number;
 }
@@ -99,6 +101,7 @@ export class ProducerLink {
 export class ViewerLink {
   closed = false;
   readonly cmdTimes: number[] = [];
+  readonly listDirTimes: number[] = [];
   constructor(
     private readonly relay: Relay,
     readonly room: Room,
@@ -124,6 +127,7 @@ export class Relay {
   private readonly offlineTtlMs: number;
   private readonly cmdTimeoutMs: number;
   private readonly rate: { count: number; windowMs: number };
+  private readonly listDirRate: { count: number; windowMs: number };
   private readonly backlogFrameBytes: number;
 
   constructor(opts: RelayOptions = {}) {
@@ -133,6 +137,7 @@ export class Relay {
     this.offlineTtlMs = opts.offlineTtlMs ?? 24 * 60 * 60 * 1000;
     this.cmdTimeoutMs = opts.cmdTimeoutMs ?? 30_000;
     this.rate = opts.rateLimit ?? { count: 10, windowMs: 10_000 };
+    this.listDirRate = opts.listDirRateLimit ?? { count: 30, windowMs: 10_000 };
     this.backlogFrameBytes = opts.backlogFrameBytes ?? MAX_FRAME_BYTES - 64 * 1024;
   }
 
@@ -249,6 +254,7 @@ export class Relay {
         room.pending.delete(msg.id);
         const out: ToViewer = { t: 'cmdResult', id: p.viewerCmdId, ok: msg.ok };
         if (msg.error !== undefined) out.error = msg.error;
+        if (msg.data !== undefined) out.data = msg.data;
         return this.sendTo(p.viewer, out);
       }
     }
@@ -347,9 +353,11 @@ export class Relay {
   private viewerCmd(v: ViewerLink, msg: ViewerCmd) {
     const fail = (error: string) => this.sendTo(v, { t: 'cmdResult', id: msg.id, ok: false, error });
     const now = this.now();
-    while (v.cmdTimes.length && now - v.cmdTimes[0] >= this.rate.windowMs) v.cmdTimes.shift();
-    if (v.cmdTimes.length >= this.rate.count) return fail('rate limited: too many commands, wait a few seconds');
-    v.cmdTimes.push(now);
+    // `listDir` has a budget of its own, so browsing folders doesn't use up the one for prompts and the reverse.
+    const [times, rate] = msg.action === 'listDir' ? [v.listDirTimes, this.listDirRate] : [v.cmdTimes, this.rate];
+    while (times.length && now - times[0] >= rate.windowMs) times.shift();
+    if (times.length >= rate.count) return fail('rate limited: too many commands, wait a few seconds');
+    times.push(now);
 
     const room = v.room;
     const rec = room.producers.get(msg.producerId);
@@ -370,6 +378,44 @@ export class Relay {
       const paneId = msg.paneId ?? '';
       if (!rec.workspaces.some((w) => w.panes.some((p) => p.id === paneId))) return fail('unknown_pane');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
+    }
+    // Workspace management and folder listing: not tied to a session either. Only the fields of the action go on;
+    // whether a folder exists or a name fits after trimming is Lite's call (`bad_folder`, `bad_name`).
+    const wsId = () => {
+      const workspaceId = msg.workspaceId ?? '';
+      return rec.workspaces.some((w) => w.id === workspaceId) ? workspaceId : null;
+    };
+    switch (msg.action) {
+      case 'wsCreate': {
+        const out: RelayCmd = { t: 'cmd', id: relayId, sessionId: '', action: 'wsCreate' };
+        if (msg.name !== undefined) out.name = msg.name;
+        if (msg.cwd !== undefined) out.cwd = msg.cwd;
+        return this.forward(v, rec, msg.id, out);
+      }
+      case 'wsRename': {
+        const workspaceId = wsId();
+        if (workspaceId === null) return fail('unknown_workspace');
+        if (!msg.name?.trim()) return fail('bad_name');
+        return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'wsRename', workspaceId, name: msg.name });
+      }
+      case 'wsFolder': {
+        const workspaceId = wsId();
+        if (workspaceId === null) return fail('unknown_workspace');
+        if (!msg.cwd?.trim()) return fail('bad_folder');
+        return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'wsFolder', workspaceId, cwd: msg.cwd });
+      }
+      case 'wsClose':
+      case 'wsActivate': {
+        const workspaceId = wsId();
+        if (workspaceId === null) return fail('unknown_workspace');
+        const out: RelayCmd = msg.action === 'wsClose' ? { t: 'cmd', id: relayId, sessionId: '', action: 'wsClose', workspaceId } : { t: 'cmd', id: relayId, sessionId: '', action: 'wsActivate', workspaceId };
+        return this.forward(v, rec, msg.id, out);
+      }
+      case 'listDir': {
+        const out: RelayCmd = { t: 'cmd', id: relayId, sessionId: '', action: 'listDir' };
+        if (msg.path !== undefined) out.path = msg.path;
+        return this.forward(v, rec, msg.id, out);
+      }
     }
     const sess = rec.sessions.get(msg.sessionId);
     if (!sess) return fail('unknown session');

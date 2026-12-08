@@ -57,13 +57,15 @@ pub struct WorkspaceInfo {
     pub name: String,
     pub cwd: Option<String>,
     pub panes: Vec<PaneInfo>,
+    /// The one the window shows.
+    pub active: bool,
 }
 
-/// The full tree: only panes with agent sessions, only workspaces with such panes.
+/// The full tree: every workspace of the window (`active: true` on the one it shows), only panes with agent
+/// sessions.
 pub fn tree(workspaces: &[WorkspaceInfo]) -> Value {
     let ws: Vec<Value> = workspaces
         .iter()
-        .filter(|w| w.panes.iter().any(|p| !p.session_ids.is_empty()))
         .map(|w| {
             let panes: Vec<Value> = w
                 .panes
@@ -74,6 +76,9 @@ pub fn tree(workspaces: &[WorkspaceInfo]) -> Value {
             let mut o = json!({ "id": w.id, "name": w.name, "panes": panes });
             if let Some(cwd) = &w.cwd {
                 o["cwd"] = cwd.as_str().into();
+            }
+            if w.active {
+                o["active"] = true.into();
             }
             o
         })
@@ -421,9 +426,120 @@ pub fn control(on: bool) -> Value {
 }
 
 pub fn cmd_result(id: &str, result: Result<(), &str>) -> Value {
+    cmd_result_data(id, result.map(|()| Value::Null))
+}
+
+/// A `cmdResult` carrying `data` (null: left out).
+pub fn cmd_result_data(id: &str, result: Result<Value, &str>) -> Value {
     match result {
-        Ok(()) => json!({ "t": "cmdResult", "id": id, "ok": true }),
+        Ok(data) => {
+            let mut v = json!({ "t": "cmdResult", "id": id, "ok": true });
+            if !data.is_null() {
+                v["data"] = data;
+            }
+            v
+        }
         Err(e) => json!({ "t": "cmdResult", "id": id, "ok": false, "error": e }),
+    }
+}
+
+// ── Workspace management ────────────────────────────────────────────────────
+
+/// The longest workspace name, in chars.
+pub const NAME_MAX: usize = 100;
+/// The most subdirectories a `listDir` returns.
+pub const DIRS_MAX: usize = 1000;
+
+/// A workspace name as sent: trimmed, 1–[`NAME_MAX`] chars, no control characters; else `bad_name`.
+pub fn workspace_name(raw: &str) -> Result<String, &'static str> {
+    let t = raw.trim();
+    let n = t.chars().count();
+    if n == 0 || n > NAME_MAX || t.chars().any(char::is_control) {
+        return Err("bad_name");
+    }
+    Ok(t.to_owned())
+}
+
+/// A folder as sent (absolute, or `~` / `~/…` under `home`), canonicalized; `bad_folder` unless it is an existing
+/// directory with a UTF-8 path.
+pub fn folder(raw: &str, home: &std::path::Path) -> Result<String, &'static str> {
+    const BAD: &str = "bad_folder";
+    let path = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    if !path.is_absolute() {
+        return Err(BAD);
+    }
+    let real = std::fs::canonicalize(&path).map_err(|_| BAD)?;
+    if !real.is_dir() {
+        return Err(BAD);
+    }
+    real.into_os_string().into_string().map_err(|_| BAD)
+}
+
+/// What `listDir` answers (remote/PROTOCOL.md `DirListing`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub home: String,
+    /// Names, sorted case-insensitively, at most [`DIRS_MAX`].
+    pub dirs: Vec<String>,
+    pub truncated: bool,
+}
+
+impl DirListing {
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({ "path": self.path, "home": self.home, "dirs": self.dirs });
+        if let Some(p) = &self.parent {
+            v["parent"] = p.as_str().into();
+        }
+        if self.truncated {
+            v["truncated"] = true.into();
+        }
+        v
+    }
+}
+
+/// The subdirectories of `path` (as [`folder`] resolved it): hidden ones (`.name`) and non-UTF-8 names left out,
+/// symlinks to directories counted as directories. `bad_folder` when it can't be read.
+pub fn list_dir(path: &std::path::Path, home: &std::path::Path) -> Result<DirListing, &'static str> {
+    const BAD: &str = "bad_folder";
+    let entries = std::fs::read_dir(path).map_err(|_| BAD)?;
+    let mut dirs: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok().filter(|n| !n.starts_with('.'))?;
+            let ty = e.file_type().ok()?;
+            let dir = ty.is_dir() || (ty.is_symlink() && std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()));
+            dir.then_some(name)
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    let truncated = dirs.len() > DIRS_MAX;
+    dirs.truncate(DIRS_MAX);
+    let text = |p: &std::path::Path| p.to_str().map(str::to_owned);
+    Ok(DirListing {
+        path: text(path).ok_or(BAD)?,
+        parent: path.parent().and_then(text),
+        home: text(home).unwrap_or_default(),
+        dirs,
+        truncated,
+    })
+}
+
+/// Whether a workspace command may run: the window allows control and has the workspace.
+pub fn gate_workspace(control: bool, workspace_exists: bool) -> Result<(), &'static str> {
+    if !control {
+        Err("control_disabled")
+    } else if !workspace_exists {
+        Err("unknown_workspace")
+    } else {
+        Ok(())
     }
 }
 
@@ -441,6 +557,15 @@ pub enum Action {
     Spawn { workspace_id: String, launcher: String },
     /// Close one of the window's agent panes (its terminal and what runs in it end; no session).
     Close { pane_id: String },
+    /// A new workspace at the end of the window's list, without switching to it (`cwd` canonical).
+    WsCreate { name: Option<String>, cwd: Option<String> },
+    WsRename { workspace_id: String, name: String },
+    /// Set a workspace's working directory (canonical).
+    WsFolder { workspace_id: String, cwd: String },
+    WsClose { workspace_id: String },
+    WsActivate { workspace_id: String },
+    /// The subdirectories of a folder (canonical), for picking one.
+    ListDir { path: String },
 }
 
 /// One question's answer: 1-based option numbers, or (single choice only) text for "Type something else".
@@ -460,6 +585,12 @@ impl Action {
             Action::Answer { .. } => "answer",
             Action::Spawn { .. } => "spawn",
             Action::Close { .. } => "close",
+            Action::WsCreate { .. } => "wsCreate",
+            Action::WsRename { .. } => "wsRename",
+            Action::WsFolder { .. } => "wsFolder",
+            Action::WsClose { .. } => "wsClose",
+            Action::WsActivate { .. } => "wsActivate",
+            Action::ListDir { .. } => "listDir",
         }
     }
 
@@ -479,10 +610,19 @@ pub struct Cmd {
     pub action: Action,
 }
 
-/// A `cmd` frame; Err carries the id to answer (when there is one) and why.
+/// A `cmd` frame; Err carries the id to answer (when there is one) and why. Folders are resolved under the user's
+/// home ([`parse_cmd_in`]).
 pub fn parse_cmd(v: &Value) -> Result<Cmd, (Option<String>, &'static str)> {
+    parse_cmd_in(v, &std::env::home_dir().unwrap_or_default())
+}
+
+/// [`parse_cmd`] with `~` meaning `home`.
+pub fn parse_cmd_in(v: &Value, home: &std::path::Path) -> Result<Cmd, (Option<String>, &'static str)> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let id = s("id").filter(|i| !i.is_empty()).ok_or((None, "missing_id"))?;
+    if let Some(action) = parse_workspace_cmd(v, home).map_err(|e| (Some(id.clone()), e))? {
+        return Ok(Cmd { id, session_id: String::new(), action });
+    }
     // No session: the workspace and the launcher are checked against the window's.
     if s("action").as_deref() == Some("spawn") {
         let workspace_id = s("workspaceId").filter(|w| !w.is_empty()).ok_or((Some(id.clone()), "unknown_workspace"))?;
@@ -512,6 +652,33 @@ pub fn parse_cmd(v: &Value) -> Result<Cmd, (Option<String>, &'static str)> {
         _ => return Err((Some(id), "unknown_action")),
     };
     Ok(Cmd { id, session_id, action })
+}
+
+/// The workspace commands (no session); None: not one of them. An optional field that is absent, null or empty is
+/// left out; any other value must be valid.
+fn parse_workspace_cmd(v: &Value, home: &std::path::Path) -> Result<Option<Action>, &'static str> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str);
+    let opt = |k: &str| s(k).filter(|x| !x.is_empty());
+    let ws = || s("workspaceId").filter(|w| !w.is_empty()).map(str::to_owned).ok_or("unknown_workspace");
+    let name = |raw: Option<&str>| workspace_name(raw.unwrap_or(""));
+    let dir = |raw: Option<&str>| folder(raw.unwrap_or(""), home);
+    Ok(Some(match s("action") {
+        Some("wsCreate") => {
+            Action::WsCreate { name: opt("name").map(|n| name(Some(n))).transpose()?, cwd: opt("cwd").map(|c| dir(Some(c))).transpose()? }
+        }
+        Some("wsRename") => {
+            let workspace_id = ws()?;
+            Action::WsRename { workspace_id, name: name(s("name"))? }
+        }
+        Some("wsFolder") => {
+            let workspace_id = ws()?;
+            Action::WsFolder { workspace_id, cwd: dir(s("cwd"))? }
+        }
+        Some("wsClose") => Action::WsClose { workspace_id: ws()? },
+        Some("wsActivate") => Action::WsActivate { workspace_id: ws()? },
+        Some("listDir") => Action::ListDir { path: dir(Some(opt("path").unwrap_or("~")))? },
+        _ => return Ok(None),
+    }))
 }
 
 /// `answers` as sent: a non-empty array of `{ picks: number[], other?: string }` (picks 1–9).
@@ -573,7 +740,7 @@ pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
         // Typed step by step instead ([`permission_steps`], [`answer_steps`]); a spawn types into a new pane.
-        Action::Permission { .. } | Action::Answer { .. } | Action::Spawn { .. } | Action::Close { .. } => (None, b""),
+        _ => (None, b""),
     }
 }
 
