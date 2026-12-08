@@ -35,6 +35,7 @@ pub const CLAUDE_BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("context", "Show the current context usage", None),
     ("code-review", "Review the current diff for correctness bugs", Some("[level] [target]")),
     ("init", "Initialize a new CLAUDE.md file with codebase documentation", None),
+    ("resume", "Resume an earlier conversation", Some("[session]")),
     ("security-review", "Complete a security review of the pending changes on the current branch", None),
 ];
 
@@ -116,8 +117,13 @@ pub fn to_json(list: &[SlashCommand]) -> Value {
         .into()
 }
 
-pub fn frame(session_id: &str, list: &[SlashCommand]) -> Value {
-    serde_json::json!({ "t": "commands", "sessionId": session_id, "commands": to_json(list) })
+/// `resumable`: a Claude Code session's earlier sessions (super::resume); None leaves the field out.
+pub fn frame(session_id: &str, list: &[SlashCommand], resumable: Option<&[super::resume::Resumable]>) -> Value {
+    let mut f = serde_json::json!({ "t": "commands", "sessionId": session_id, "commands": to_json(list) });
+    if let Some(r) = resumable {
+        f["resumable"] = super::resume::to_json(r);
+    }
+    f
 }
 
 /// The lists in priority order (project, user, plugin, builtin): the first of a name wins, [`MAX`] are kept in

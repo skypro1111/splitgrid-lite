@@ -88,12 +88,18 @@ fn claude_commands_from_home_project_and_plugins() {
     let plain = list.iter().position(|c| c.name == "plain").unwrap();
     let deploy = list.iter().position(|c| c.name == "deploy").unwrap();
     assert_eq!(
-        frame("s1", &[list[deploy].clone(), list[plain].clone()]),
+        frame("s1", &[list[deploy].clone(), list[plain].clone()], None),
         json!({ "t": "commands", "sessionId": "s1", "commands": [
             { "name": "deploy", "description": "Deploy the app", "source": "user", "args": "[env]" },
             { "name": "plain", "source": "user" },
         ] })
     );
+    let resumable = [crate::remote::resume::Resumable { id: "s0".into(), title: "Earlier".into(), updated_at: 5 }];
+    assert_eq!(
+        frame("s1", &[], Some(&resumable)),
+        json!({ "t": "commands", "sessionId": "s1", "commands": [], "resumable": [{ "id": "s0", "title": "Earlier", "updatedAt": 5 }] })
+    );
+    assert_eq!(find(&list, "resume").args.as_deref(), Some("[session]"));
     assert_eq!(for_session("codex", home.path(), None), None);
 }
 

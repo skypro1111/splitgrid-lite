@@ -17,6 +17,7 @@ pub mod auth;
 pub mod client;
 pub mod launch;
 pub mod messages;
+pub mod resume;
 pub mod slash;
 pub mod tail;
 pub mod tasks;

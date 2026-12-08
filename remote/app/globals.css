@@ -1164,6 +1164,43 @@ a {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* `/resume`'s list of earlier sessions, in the same box. */
+.resume-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.resume-empty {
+  padding: 8px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.resume-item {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 12px;
+}
+.resume-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.resume-meta {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
 .btn-stop[data-active] {
   border-color: var(--error);
   color: var(--error);
@@ -1486,6 +1523,13 @@ a {
   }
   .slash-item {
     padding: 9px 8px;
+  }
+  .resume-item {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .resume-title {
+    width: 100%;
   }
   .slash-desc {
     white-space: normal;

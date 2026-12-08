@@ -914,4 +914,64 @@ describe('slash commands', () => {
     p2.send({ t: 'session', session: session('s2') });
     expect(snapOf(relay).commands).toBeUndefined();
   });
+
+  const resumable = [
+    { id: 'old-1', title: 'Fix the login redirect', updatedAt: 1_700_000_000_000, prompts: 4 },
+    { id: 'old-2', title: '', updatedAt: 1_699_000_000_000 },
+  ];
+
+  it('keeps the resumable list with the commands, in fwd and in the snapshot', () => {
+    const { relay, p, v } = ready();
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable });
+    p.send({ t: 'commands', sessionId: 's2', commands: cmds });
+    expect(v.conn.take()).toEqual([
+      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds, resumable } },
+      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 's2', commands: cmds } },
+    ]);
+    expect(snapOf(relay).resumable).toEqual({ p1: resumable });
+    // The whole list each time: a frame without one clears it.
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: [resumable[1]] });
+    expect(snapOf(relay).resumable).toEqual({ p1: [resumable[1]] });
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
+    expect(snapOf(relay).resumable).toBeUndefined();
+    expect(snapOf(relay).commands?.p1).toEqual(cmds);
+  });
+
+  it('drops a malformed resumable list but keeps the commands', () => {
+    const { relay, p, v } = ready();
+    const bad = [
+      Array.from({ length: 51 }, (_, i) => ({ id: `r${i}`, title: 't', updatedAt: 1 })),
+      [{ id: '', title: 't', updatedAt: 1 }],
+      [{ id: 'x'.repeat(513), title: 't', updatedAt: 1 }],
+      [{ id: 'r', title: 't'.repeat(1025), updatedAt: 1 }],
+      [{ id: 'r', title: 't' }],
+      [{ id: 'r', title: 't', updatedAt: '1' }],
+      [{ id: 'r', title: 't', updatedAt: 1, prompts: -1 }],
+      [{ id: 'r', title: 't', updatedAt: 1, prompts: 1.5 }],
+      { id: 'r' },
+      'nope',
+    ];
+    for (const r of bad) {
+      p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: r });
+      const [fwd] = v.conn.take();
+      expect(fwd).toEqual({ t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds } });
+      expect(snapOf(relay).commands?.p1).toEqual(cmds);
+      expect(snapOf(relay).resumable).toBeUndefined();
+    }
+    expect(p.conn.closed).toBeNull();
+    const max = Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`.padEnd(512, 'x'), title: 't'.repeat(1024), updatedAt: i, prompts: 0 }));
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: max });
+    expect(snapOf(relay).resumable?.p1).toHaveLength(50);
+  });
+
+  it('drops the resumable list with the session and a new hello', () => {
+    const { relay, p } = ready();
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable });
+    p.send({ t: 'commands', sessionId: 's2', commands: cmds, resumable });
+    p.send({ t: 'gone', sessionId: 'p1' });
+    expect(Object.keys(snapOf(relay).resumable ?? {})).toEqual(['s2']);
+    const p2 = connectProducer(relay);
+    p2.send({ t: 'session', session: session('s2') });
+    expect(snapOf(relay).resumable).toBeUndefined();
+  });
 });

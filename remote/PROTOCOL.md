@@ -98,7 +98,9 @@ type Item = {
   isError?: boolean;                                           // tool_result
 };
 
-type Commands = { t: "commands"; sessionId: string; commands: SlashCommand[] };  // the session's slash commands
+type Commands = { t: "commands"; sessionId: string; commands: SlashCommand[];   // the session's slash commands
+                  resumable?: Resumable[] };                  // Claude Code: earlier sessions `/resume <id>` can open
+type Resumable = { id: string; title: string; updatedAt: number /* unix ms */; prompts?: number };
 type SlashCommand = { name: string;                            // without the slash: "compact", "review", "plugin:skill"
                       description?: string;                    // one line, ≤200 chars
                       source: "builtin" | "user" | "project" | "plugin" | string;
@@ -196,6 +198,16 @@ front matter), and enabled plugins' skills and commands as `plugin:name`. The re
 session (dropped with the session) and gives it to viewers in the snapshot and as `fwd`. A slash command is sent
 from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and submits like any prompt.
 
+`resumable` (Claude Code only): the other main-session transcripts of the session's project folder
+(`~/.claude/projects/<slug>/*.jsonl`, the folder of its transcript; not subagents, not the session itself, not
+empty ones), newest first by modification time, at most 50. `title` is the session's custom title (`/rename`),
+else its summary, else its first prompt line, redacted and cut to 200 chars. Refreshed with the commands list.
+The relay keeps it beside the commands (a `commands` frame without it clears it) and drops a malformed list
+(over 50 entries, an id over 512 or a title over 1024 chars) without dropping the commands.
+The built-ins include `resume` (args `[session]`); the web offers this list when it is picked and sends
+`/resume <id>`, which Claude Code opens directly, without its picker dialog (checked on v2.1.339). The pane then
+follows the resumed session from its hooks.
+
 Lite reads the permission options from the pane's screen (the numbered rows under "Do you want to proceed?");
 without them the web offers Yes (1) and No (Esc).
 
@@ -207,7 +219,8 @@ Relay → viewer:
 type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame after connect
 type ProducerState = { producerId: string; deviceId: string; deviceName: string; envId: string; envName: string;
                        online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[];
-                       launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */ };
+                       launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */;
+                       resumable?: Record<string, Resumable[]> /* by session id, from `commands` frames that had one */ };
 type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Item[];  // on "open"
                  append?: true };   // a big backlog is split: the first frame replaces, later ones append
 // plus every producer message, wrapped:

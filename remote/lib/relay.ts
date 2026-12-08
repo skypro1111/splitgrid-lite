@@ -12,6 +12,7 @@ import {
   type Item,
   type ProducerState,
   type RelayCmd,
+  type Resumable,
   type Session,
   type SlashCommand,
   type ToViewer,
@@ -55,6 +56,8 @@ interface ProducerRec {
   items: Map<string, Item[]>;
   /** The latest slash commands per session. */
   commands: Map<string, SlashCommand[]>;
+  /** The latest `resumable` list per session, for sessions whose `commands` frame carried one. */
+  resumable: Map<string, Resumable[]>;
 }
 
 interface PendingCmd {
@@ -222,6 +225,9 @@ export class Relay {
         // Like items: only for a session the producer has announced.
         if (!rec.sessions.has(msg.sessionId)) return;
         rec.commands.set(msg.sessionId, msg.commands);
+        // The whole list each time: a frame without one clears the last.
+        if (msg.resumable) rec.resumable.set(msg.sessionId, msg.resumable);
+        else rec.resumable.delete(msg.sessionId);
         return this.fwd(room, pid, msg);
       case 'gone': {
         // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
@@ -278,6 +284,7 @@ export class Relay {
       sessions: new Map(),
       items: new Map(),
       commands: new Map(),
+      resumable: new Map(),
     };
     room.producers.set(msg.producerId, rec);
     link.rec = rec;
@@ -471,6 +478,7 @@ function dropSession(rec: ProducerRec, sessionId: string) {
   rec.sessions.delete(sessionId);
   rec.items.delete(sessionId);
   rec.commands.delete(sessionId);
+  rec.resumable.delete(sessionId);
 }
 
 function producerState(rec: ProducerRec): ProducerState {
@@ -488,5 +496,6 @@ function producerState(rec: ProducerRec): ProducerState {
   };
   if (h.launchers) out.launchers = h.launchers;
   if (rec.commands.size) out.commands = Object.fromEntries(rec.commands);
+  if (rec.resumable.size) out.resumable = Object.fromEntries(rec.resumable);
   return out;
 }

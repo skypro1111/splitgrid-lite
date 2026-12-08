@@ -91,6 +91,7 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
       };
       if (msg.launchers) p.launchers = msg.launchers;
       if (!fresh && prev.commands) p.commands = prev.commands;
+      if (!fresh && prev.resumable) p.resumable = prev.resumable;
       const pre = `${pid}\n`;
       return { ...s, producers: { ...s.producers, [pid]: p }, ...(fresh ? { loaded: dropKeys(s.loaded, (k) => k.startsWith(pre)) } : {}) };
     }
@@ -105,11 +106,14 @@ function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }
       const ids = new Set([msg.sessionId]);
       for (const x of s.producers[pid]?.sessions ?? []) if (x.parentId === msg.sessionId) ids.add(x.id);
       const keys = new Set([...ids].map((id) => itemKey(pid, id)));
-      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => !ids.has(x.id)), commands: dropIds(p.commands, ids) }));
+      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => !ids.has(x.id)), commands: dropIds(p.commands, ids), resumable: dropIds(p.resumable, ids) }));
       return { ...next, items: dropKeys(next.items, (x) => keys.has(x)), loaded: dropKeys(next.loaded, (x) => keys.has(x)) };
     }
     case 'commands':
-      return withProducer(s, pid, (p) => ({ ...p, commands: { ...p.commands, [msg.sessionId]: msg.commands } }));
+      return withProducer(s, pid, (p) => {
+        const resumable = msg.resumable ? { ...p.resumable, [msg.sessionId]: msg.resumable } : dropIds(p.resumable, new Set([msg.sessionId]));
+        return { ...p, commands: { ...p.commands, [msg.sessionId]: msg.commands }, resumable };
+      });
     case 'items': {
       const k = itemKey(pid, msg.sessionId);
       // A reset replaces whatever we had; a delta only applies on top of a loaded backlog.

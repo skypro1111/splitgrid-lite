@@ -140,7 +140,21 @@ export const SlashCommandSchema = z.object({
   args: z.string().max(256).optional(), // argument hint, e.g. "[instructions]"
 });
 export const MAX_COMMANDS = 300;
-export const CommandsSchema = z.object({ t: z.literal('commands'), sessionId: id, commands: z.array(SlashCommandSchema).max(MAX_COMMANDS) });
+// An earlier main session of the same project that `/resume <id>` can open (Claude Code only).
+export const ResumableSchema = z.object({
+  id,
+  title: name,
+  updatedAt: ms,
+  prompts: z.number().int().min(0).optional(),
+});
+export const MAX_RESUMABLE = 50;
+export const CommandsSchema = z.object({
+  t: z.literal('commands'),
+  sessionId: id,
+  commands: z.array(SlashCommandSchema).max(MAX_COMMANDS),
+  // A malformed list is dropped (the web shows no earlier sessions), not the commands.
+  resumable: z.array(ResumableSchema).max(MAX_RESUMABLE).optional().catch(undefined),
+});
 export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
 export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
 export const CmdResultSchema = z.object({ t: z.literal('cmdResult'), id, ok: z.boolean(), error: z.string().max(4096).optional() });
@@ -181,6 +195,7 @@ export type Session = z.infer<typeof SessionSchema>;
 export type Item = z.infer<typeof ItemSchema>;
 export type Launcher = z.infer<typeof LauncherSchema>;
 export type SlashCommand = z.infer<typeof SlashCommandSchema>;
+export type Resumable = z.infer<typeof ResumableSchema>;
 export type Commands = z.infer<typeof CommandsSchema>;
 export type Hello = z.infer<typeof HelloSchema>;
 export type Tree = z.infer<typeof TreeSchema>;
@@ -216,6 +231,8 @@ export type ProducerState = {
   launchers?: Launcher[];
   /** Slash commands by session id. */
   commands?: Record<string, SlashCommand[]>;
+  /** Earlier sessions `/resume` can open, by session id; only for sessions whose `commands` frame carried a list. */
+  resumable?: Record<string, Resumable[]>;
 };
 
 export type ToViewer =

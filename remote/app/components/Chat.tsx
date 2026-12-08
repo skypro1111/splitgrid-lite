@@ -2,8 +2,8 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerable, buildAnswers, canTypeOther, chooseOther, cmdErrorText, emptyForm, isAnswered, toggle, utf8Bytes, type QuestionForm as QForm } from '@/lib/answer';
-import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Session, type SlashCommand } from '@/lib/protocol';
-import { filterCommands, pickCommand, slashQuery, sourceLabel } from '@/lib/slash';
+import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Resumable, type Session, type SlashCommand } from '@/lib/protocol';
+import { filterCommands, filterResumable, pickCommand, relativeTime, RESUME_COMMAND, resumePrompt, resumeQuery, slashQuery, sourceLabel, withResume } from '@/lib/slash';
 import { elapsed, taskCounts, taskStateLabel, taskSummary } from '@/lib/tasks';
 import type { CmdAction, CmdState } from '@/lib/viewstore';
 import { agentLabel, clock, StateBadge, TaskIcon } from './bits';
@@ -411,6 +411,69 @@ function SlashMenu({ id, items, active, onPick, onHover }: { id: string; items: 
   );
 }
 
+/** `/resume`'s second level: the project's earlier sessions, newest first. Picking one sends `/resume <id>`. */
+function ResumeMenu({
+  id,
+  items,
+  total,
+  query,
+  active,
+  onPick,
+  onHover,
+}: {
+  id: string;
+  items: Resumable[];
+  /** Entries before filtering; null: the window sent no list. */
+  total: number | null;
+  query: string;
+  active: number;
+  onPick: (r: Resumable) => void;
+  onHover: (i: number) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const now = useTick(60_000);
+  useEffect(() => {
+    list.current?.querySelector(`[data-i="${active}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, items]);
+  const empty = !total ? 'No earlier sessions in this project' : items.length === 0 ? `No earlier session matches “${query}”` : null;
+  return (
+    <div className="slash-menu" id={id} role="listbox" aria-label="Earlier sessions" ref={list}>
+      <div className="resume-head">
+        <span className="slash-name mono">/resume</span>
+        <span>Earlier sessions in this project</span>
+      </div>
+      {empty && <div className="resume-empty">{empty}</div>}
+      {items.map((r, i) => (
+        <button
+          key={r.id}
+          id={`${id}-${i}`}
+          data-i={i}
+          type="button"
+          role="option"
+          aria-selected={i === active}
+          className="slash-item resume-item"
+          tabIndex={-1}
+          onMouseDown={(e) => e.preventDefault()}
+          onMouseMove={() => i !== active && onHover(i)}
+          onClick={() => onPick(r)}
+        >
+          <span className="resume-title" title={r.title || r.id}>
+            {r.title || <span className="mono">{r.id}</span>}
+          </span>
+          <span className="resume-meta">
+            <span title={new Date(r.updatedAt).toLocaleString()}>{relativeTime(r.updatedAt, now)}</span>
+            {r.prompts !== undefined && (
+              <span>
+                {r.prompts} {r.prompts === 1 ? 'prompt' : 'prompts'}
+              </span>
+            )}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export interface ChatProps {
   producer: ProducerState;
   session: Session;
@@ -477,14 +540,26 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
 
   // The slash menu: open while a command name is typed after a leading "/" (or after the "/" button), until Esc or
   // a pick; `dismissed` is the draft it was closed on, so the next edit opens it again.
-  const commands = session.parentId === undefined ? (producer.commands?.[session.id] ?? []) : [];
+  // `/resume ` opens a second level in its place: the project's earlier sessions (`resumable`), shown whenever the
+  // window sent that list, even if its commands lack `resume` (older Lite builds).
+  const main = session.parentId === undefined;
+  const resumable = main ? producer.resumable?.[session.id] : undefined;
+  const ownCommands = main ? producer.commands?.[session.id] : undefined;
+  const commands = useMemo(() => withResume(ownCommands ?? [], resumable), [ownCommands, resumable]);
+  const hasResume = commands.some((c) => c.name === RESUME_COMMAND.name);
   const [forced, setForced] = useState(false);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [active, setActive] = useState(0);
+  const rq = hasResume ? resumeQuery(draft) : null;
+  const resumeOpen = canControl && rq !== null && dismissed !== draft;
+  const resumeMatches = useMemo(() => (rq === null ? [] : filterResumable(resumable ?? [], rq)), [resumable, rq]);
   const query = slashQuery(draft) ?? (forced ? '' : null);
   const matches = useMemo(() => (query === null ? [] : filterCommands(commands, query)), [commands, query]);
-  const menuOpen = canControl && matches.length > 0 && dismissed !== draft;
-  useEffect(() => setActive(0), [query]);
+  const menuOpen = canControl && !resumeOpen && matches.length > 0 && dismissed !== draft;
+  // What the arrow keys move through and Enter picks, in whichever list is open.
+  const listLen = resumeOpen ? resumeMatches.length : menuOpen ? matches.length : 0;
+  const activeIdx = Math.min(active, Math.max(listLen - 1, 0));
+  useEffect(() => setActive(0), [query, rq]);
   useEffect(() => {
     setForced(false);
     setDismissed(null);
@@ -494,15 +569,27 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
     setForced(false);
   };
   const pick = (c: SlashCommand) => {
-    const next = pickCommand(draft, c);
+    // `/resume` goes on to its list of sessions instead of closing the menu.
+    const resume = c.name === RESUME_COMMAND.name;
+    let next = pickCommand(draft, c);
+    if (resume && !/\s/.test(next)) next += ' ';
     setDraft(next);
-    setDismissed(next);
+    setDismissed(resume ? null : next);
     setForced(false);
     const el = input.current;
     if (el) {
       el.focus();
       requestAnimationFrame(() => el.setSelectionRange(next.length, next.length));
     }
+  };
+  const pickResume = (r: Resumable) => {
+    if (!canControl) return;
+    if (onPrompt(resumePrompt(r))) {
+      setDraft('');
+      setDismissed(null);
+      stick.current = true;
+    }
+    input.current?.focus();
   };
   const openMenu = () => {
     if (!draft) setDraft('/');
@@ -512,16 +599,24 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (menuOpen && !e.nativeEvent.isComposing) {
-      const n = matches.length;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if ((menuOpen || resumeOpen) && !e.nativeEvent.isComposing) {
+      const n = listLen;
+      if (n > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
         setActive((a) => (Math.min(a, n - 1) + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
         return;
       }
-      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+      // Tab only completes a command; in the session list (where a pick sends at once) only Enter picks.
+      if (n > 0 && ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey && !resumeOpen))) {
         e.preventDefault();
-        pick(matches[Math.min(active, n - 1)]);
+        if (resumeOpen) pickResume(resumeMatches[activeIdx]);
+        else pick(matches[activeIdx]);
+        return;
+      }
+      // Nothing to pick: a bare `/resume` would open Claude Code's picker dialog in the pane, which the web can't
+      // drive, so Enter does nothing; with a filter typed (e.g. an id by hand) it sends the draft as typed.
+      if (resumeOpen && rq === '' && e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
         return;
       }
       if (e.key === 'Escape') {
@@ -640,17 +735,20 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
               {actionWord[composerErr.action]} failed: {composerErr.error ?? 'refused'}
             </div>
           )}
-          {menuOpen && <SlashMenu id={menuId} items={matches} active={Math.min(active, matches.length - 1)} onPick={pick} onHover={setActive} />}
+          {menuOpen && <SlashMenu id={menuId} items={matches} active={activeIdx} onPick={pick} onHover={setActive} />}
+          {resumeOpen && (
+            <ResumeMenu id={menuId} items={resumeMatches} total={resumable ? resumable.length : null} query={rq ?? ''} active={activeIdx} onPick={pickResume} onHover={setActive} />
+          )}
           <div className="composer-row">
             {commands.length > 0 && (
               <button
                 type="button"
                 className="btn btn-slash mono"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => (menuOpen ? setDismissed(draft) : openMenu())}
+                onClick={() => (menuOpen || resumeOpen ? setDismissed(draft) : openMenu())}
                 disabled={!canControl}
                 aria-label="Slash commands"
-                aria-expanded={menuOpen}
+                aria-expanded={menuOpen || resumeOpen}
                 title="Slash commands"
               >
                 /
@@ -667,10 +765,10 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
               aria-label="Prompt"
               enterKeyHint="send"
               role={commands.length ? 'combobox' : undefined}
-              aria-expanded={commands.length ? menuOpen : undefined}
-              aria-controls={menuOpen ? menuId : undefined}
+              aria-expanded={commands.length ? menuOpen || resumeOpen : undefined}
+              aria-controls={menuOpen || resumeOpen ? menuId : undefined}
               aria-autocomplete={commands.length ? 'list' : undefined}
-              aria-activedescendant={menuOpen ? `${menuId}-${Math.min(active, matches.length - 1)}` : undefined}
+              aria-activedescendant={listLen > 0 ? `${menuId}-${activeIdx}` : undefined}
             />
             <button type="button" className="btn btn-stop" onClick={() => onInterrupt()} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
               Stop

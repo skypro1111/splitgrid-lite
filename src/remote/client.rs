@@ -24,6 +24,7 @@ use tungstenite::{Message, WebSocket};
 
 use super::auth::{self, TokenError};
 use super::messages;
+use super::resume::{self, Resumable};
 use super::slash::{self, SlashCommand};
 use super::tail::{self, Tail};
 use super::tasks::Kind;
@@ -79,16 +80,31 @@ pub struct Producer {
     subagents: HashMap<String, Subagents>,
     /// Per announced session (not subagents) of an agent that has them: its slash commands, as last sent.
     commands: HashMap<String, Commands>,
+    /// What the transcripts of the sessions' folders gave for their `resumable` lists.
+    resume_cache: resume::Cache,
     /// Transcripts and slash commands are read only under this folder's agent homes (the user's home; a temp
     /// dir in tests).
     home: PathBuf,
 }
 
-/// A session's slash commands (super::slash), when they were read, and for which cwd.
+/// A session's slash commands (super::slash) and, for Claude Code, the sessions it can resume (super::resume):
+/// when they were read, for which cwd, and from which transcript folder.
 struct Commands {
     list: Vec<SlashCommand>,
+    resumable: Option<Vec<Resumable>>,
     read_at: Instant,
     cwd: Option<String>,
+    folder: Option<PathBuf>,
+}
+
+impl Commands {
+    fn frame(&self, id: &str) -> Value {
+        slash::frame(id, &self.list, self.resumable.as_deref())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.resumable.as_ref().is_none_or(Vec::is_empty)
+    }
 }
 
 /// A Claude session's subagents (remote/PROTOCOL.md, "Subagent sessions"). Each `subagent` task in the
@@ -165,7 +181,8 @@ impl Producer {
     pub fn new(id: u64, env: String, url: String, dir: PathBuf, keys: Arc<SecretBox>, rx: Receiver<ToProducer>, events: UnboundedSender<Event>) -> Self {
         let home = std::env::home_dir().unwrap_or_default();
         let (sessions, tails, subagents, commands) = (BTreeMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, home }
+        let resume_cache = resume::Cache::default();
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home }
     }
 
     fn status(&self, s: ConnStatus) {
@@ -302,26 +319,55 @@ impl Producer {
         }
     }
 
-    /// The `commands` frame for an announced session when its list changed: read the first time, when its cwd
-    /// changed, and (`hook`) on a hook once [`COMMANDS_EVERY`] has passed. Subagents and agents without slash
-    /// commands (Codex) get none; an empty first list sends nothing.
+    /// The `commands` frame for an announced session when its list (or, for Claude Code, its `resumable` list)
+    /// changed: read the first time, when its cwd or its transcript's folder changed, and (`hook`) on a hook once
+    /// [`COMMANDS_EVERY`] has passed. Subagents and agents without slash commands (Codex) get none; an empty first
+    /// list sends nothing.
     fn refresh_commands(&mut self, id: &str, hook: bool) -> Option<Value> {
         let s = self.sessions.get(id)?;
         if s.get("parentId").is_some() {
             return None;
         }
-        let agent = s.get("agent").and_then(Value::as_str)?;
+        let agent = s.get("agent").and_then(Value::as_str)?.to_owned();
         let cwd = s.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let claude = agent == "claude";
+        // The transcript read for its hooks (already past the path gate).
+        let tail_folder = if claude { self.tails.get(id).and_then(|t| t.path().parent()).map(Path::to_path_buf) } else { None };
         let due = match self.commands.get(id) {
             None => true,
-            Some(c) => c.cwd != cwd || (hook && c.read_at.elapsed() >= COMMANDS_EVERY),
+            Some(c) => c.cwd != cwd || (tail_folder.is_some() && c.folder != tail_folder) || (hook && c.read_at.elapsed() >= COMMANDS_EVERY),
         };
         if !due {
             return None;
         }
-        let list = slash::for_session(agent, &self.home, cwd.as_deref().map(Path::new))?;
-        let old = self.commands.insert(id.to_owned(), Commands { list: list.clone(), read_at: Instant::now(), cwd });
-        (old.map(|o| o.list).unwrap_or_default() != list).then(|| slash::frame(id, &list))
+        let list = slash::for_session(&agent, &self.home, cwd.as_deref().map(Path::new))?;
+        let (folder, resumable) = if claude {
+            let folder = tail_folder.or_else(|| self.claude_folder(id, cwd.as_deref()));
+            let resumable = folder.as_deref().map(|d| resume::scan(d, id, &mut self.resume_cache)).unwrap_or_default();
+            (folder, Some(resumable))
+        } else {
+            (None, None)
+        };
+        let new = Commands { list, resumable, read_at: Instant::now(), cwd, folder };
+        let frame = new.frame(id);
+        let changed = match self.commands.get(id) {
+            Some(old) => old.list != new.list || old.resumable != new.resumable,
+            None => !new.is_empty(),
+        };
+        self.commands.insert(id.to_owned(), new);
+        changed.then_some(frame)
+    }
+
+    /// A Claude session's transcript folder before a hook named its transcript: the folder holding
+    /// `<id>.jsonl`, else the project folder of its cwd (`~/.claude/projects/<cwd with each other char as '-'>`)
+    /// when there is one.
+    fn claude_folder(&self, id: &str, cwd: Option<&str>) -> Option<PathBuf> {
+        if let Some(path) = messages::find_transcript("claude", id, &self.home) {
+            return path.parent().map(Path::to_path_buf);
+        }
+        let slug: String = cwd.filter(|c| c.starts_with('/'))?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let dir = self.home.join(".claude/projects").join(slug);
+        dir.is_dir().then_some(dir)
     }
 
     fn with_title(&self, id: &str, s: &mut Value) {
@@ -507,9 +553,9 @@ impl Producer {
         let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
         let (children, parents): (Vec<&Value>, Vec<&Value>) = self.sessions.values().partition(|s| s.get("parentId").is_some());
         out.extend(parents.into_iter().chain(children).cloned().map(messages::session_frame));
-        let mut commands: Vec<(&String, &Commands)> = self.commands.iter().filter(|(id, c)| !c.list.is_empty() && self.sessions.contains_key(*id)).collect();
+        let mut commands: Vec<(&String, &Commands)> = self.commands.iter().filter(|(id, c)| !c.is_empty() && self.sessions.contains_key(*id)).collect();
         commands.sort_by_key(|(id, _)| *id);
-        out.extend(commands.into_iter().map(|(id, c)| slash::frame(id, &c.list)));
+        out.extend(commands.into_iter().map(|(id, c)| c.frame(id)));
         for (id, tail) in &self.tails {
             if self.sessions.contains_key(id) {
                 out.extend(messages::items_frames(id, true, tail.backlog()));
@@ -960,6 +1006,66 @@ mod tests {
 
         assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1"]);
         assert!(!p.commands.contains_key("s1"));
+    }
+
+    /// A Claude session's `commands` frame carries the other sessions of its transcript's folder, newest first,
+    /// sent again when that list changes (at the same cadence as the commands); found by its cwd's project folder
+    /// before a hook named its transcript. Other agents get no `resumable`.
+    #[test]
+    fn resumable_sessions_ride_with_the_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, _) = subagent_home(dir.path());
+        let folder = path.parent().unwrap().to_path_buf();
+        let prompt = |t: &str| json!({ "type": "user", "uuid": "u1", "message": { "content": t } });
+        write_lines(&path, &[prompt("This one")]);
+        write_lines(&folder.join("old.jsonl"), &[prompt("An earlier one")]);
+        write_lines(&folder.join("blank.jsonl"), &[]);
+        let session = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "state": "working", "pending": null });
+
+        let hook = || ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false };
+        p.apply(hook());
+        let frames = p.apply(ToProducer::Session("s1".into(), session.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1", "items:s1"]);
+        let resumable = frames[1]["resumable"].as_array().unwrap();
+        assert_eq!(resumable.len(), 1);
+        assert_eq!((&resumable[0]["id"], &resumable[0]["title"]), (&json!("old"), &json!("An earlier one")));
+        assert!(resumable[0]["updatedAt"].as_u64().unwrap() > 0);
+        assert!(frames[1]["commands"].as_array().unwrap().iter().any(|c| c["name"] == "resume" && c["args"] == "[session]"));
+
+        // Another session in the folder: not before the minute is up, then sent, newest first; then nothing.
+        write_lines(&folder.join("newer.jsonl"), &[prompt("A newer one")]);
+        let f = std::fs::File::options().append(true).open(folder.join("newer.jsonl")).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        assert!(kinds(&p.apply(hook())).iter().all(|k| k != "commands:s1"));
+        let backdate = |p: &mut Producer| p.commands.get_mut("s1").unwrap().read_at = Instant::now().checked_sub(COMMANDS_EVERY).unwrap();
+        backdate(&mut p);
+        let frames = p.apply(hook());
+        assert_eq!(kinds(&frames), ["commands:s1"]);
+        let ids: Vec<&str> = frames[0]["resumable"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["newer", "old"]);
+        backdate(&mut p);
+        assert!(p.apply(hook()).is_empty());
+        // A reconnect sends it again.
+        let snapshot = p.snapshot();
+        let commands = snapshot.iter().find(|f| f["t"] == "commands").unwrap();
+        assert_eq!(commands["resumable"].as_array().unwrap().len(), 2);
+
+        // Announced before any hook: its cwd's project folder.
+        let cwd = "/work/my.app";
+        let by_cwd = dir.path().join(".claude/projects/-work-my-app");
+        std::fs::create_dir_all(&by_cwd).unwrap();
+        write_lines(&by_cwd.join("prev.jsonl"), &[prompt("Before")]);
+        let frames = p.apply(ToProducer::Session("s2".into(), json!({ "id": "s2", "agent": "claude", "cwd": cwd, "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s2", "commands:s2"]);
+        assert_eq!(frames[1]["resumable"][0]["id"], "prev");
+
+        // Antigravity: commands, no `resumable`.
+        let skill = dir.path().join(".gemini/config/skills/fmt/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: fmt\n---\n").unwrap();
+        let frames = p.apply(ToProducer::Session("s3".into(), json!({ "id": "s3", "agent": "antigravity", "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s3", "commands:s3"]);
+        assert!(frames[1].get("resumable").is_none());
     }
 
     /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.

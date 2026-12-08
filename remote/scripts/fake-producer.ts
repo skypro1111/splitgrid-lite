@@ -7,7 +7,7 @@
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
 import WebSocket from 'ws';
-import type { Item, Launcher, Pending, RelayCmd, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
+import type { Item, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -42,10 +42,34 @@ const CLAUDE_COMMANDS: SlashCommand[] = [
   { name: 'explain', description: 'Explain a file or symbol in plain words', source: 'user', args: '<path or symbol>' },
   { name: 'init', description: 'Write a CLAUDE.md with notes about this codebase', source: 'builtin' },
   { name: 'pr-summary', description: 'Summarize the current branch as a pull request description', source: 'user' },
+  { name: 'resume', description: 'Resume a conversation', source: 'builtin', args: '[session]' },
   { name: 'review', description: 'Review a pull request', source: 'builtin', args: '[pr number]' },
   { name: 'security-review', description: 'Review the pending changes on this branch for security problems', source: 'builtin' },
   { name: 'test-plan', description: 'Write a test plan for the change in progress, with edge cases and the commands to run each check', source: 'user', args: '[scope]' },
 ];
+// As an older Lite sends them: no `resume` in the list, though a resumable list comes with it.
+const CLAUDE_COMMANDS_OLD = CLAUDE_COMMANDS.filter((c) => c.name !== 'resume');
+
+// A Claude session's earlier sessions in the same project folder, newest first (all synthetic).
+function fakeResumable(seed: string): Resumable[] {
+  const at = Date.now();
+  const rows: [string, number, number | undefined][] = [
+    ['Add pagination to the /users endpoint', 12 * 60e3, 7],
+    ['Rename the config loader', 3 * 3600e3, 4],
+    ['Investigate slow startup on a cold cache', 26 * 3600e3, 12],
+    ['Write a migration for the orders table', 3 * 86400e3, 1],
+    ['Set up the CI cache for node_modules', 9 * 86400e3, 5],
+    ['Draft the README quick start section, with a longer title that has to be cut off at the edge of the menu', 40 * 86400e3, undefined],
+  ];
+  const tag = seed.replace(/[^a-z0-9]/gi, '').slice(-4).padStart(4, '0');
+  return rows.map(([title, age, prompts], i) => ({
+    id: `5e55${tag}-0000-4000-8000-${String(i + 1).padStart(12, '0')}`,
+    title,
+    updatedAt: at - age,
+    ...(prompts !== undefined ? { prompts } : {}),
+  }));
+}
+
 const AGY_COMMANDS: SlashCommand[] = [
   { name: 'compact', description: 'Summarize the conversation to save context', source: 'builtin' },
   { name: 'review', description: 'Review the working tree changes', source: 'builtin' },
@@ -58,6 +82,9 @@ class FakeWindow {
   workspaces: Workspace[] = [];
   seq = new Map<string, number>();
   commands = new Map<string, SlashCommand[]>();
+  resumable = new Map<string, Resumable[]>();
+  /** Sessions switched by `/resume`: their scripted runs stop, so the resumed transcript stays. */
+  resumed = new Set<string>();
   spawned = 0;
   constructor(
     readonly envId: string,
@@ -95,7 +122,7 @@ class FakeWindow {
     this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS });
     this.send({ t: 'tree', workspaces: this.workspaces });
     for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
-    for (const [sid, commands] of this.commands) this.send({ t: 'commands', sessionId: sid, commands });
+    for (const sid of this.commands.keys()) this.sendCommands(sid);
     for (const [sid, items] of this.items) this.send({ t: 'items', sessionId: sid, reset: true, items: items.slice(-300) });
   }
 
@@ -111,12 +138,53 @@ class FakeWindow {
     this.send({ t: 'session', session: s });
     // As in Lite: commands after the session's first `session` frame (subagent sessions take none).
     if (fresh && !s.parentId) {
-      const commands = s.agent === 'claude' ? CLAUDE_COMMANDS : s.agent === 'antigravity' ? AGY_COMMANDS : null;
+      // Claude sessions: the "ask" one lists commands as an older Lite does (no `resume`), the "permission" one
+      // has no earlier sessions, so the picker's hint shows.
+      const claude = s.agent === 'claude';
+      const commands = claude ? (s.id === S_ASK ? CLAUDE_COMMANDS_OLD : CLAUDE_COMMANDS) : s.agent === 'antigravity' ? AGY_COMMANDS : null;
       if (commands) {
         this.commands.set(s.id, commands);
-        this.send({ t: 'commands', sessionId: s.id, commands });
+        if (claude && s.id !== S_PERM) this.resumable.set(s.id, fakeResumable(s.id));
+        this.sendCommands(s.id);
       }
     }
+  }
+
+  sendCommands(sid: string) {
+    const commands = this.commands.get(sid);
+    const resumable = this.resumable.get(sid);
+    if (commands) this.send({ t: 'commands', sessionId: sid, commands, ...(resumable ? { resumable } : {}) });
+  }
+
+  /** Claude Code's `/resume <id>`: the pane switches to that transcript; the session it left joins the list. */
+  async resume(sid: string, text: string, rid: string) {
+    const s = this.sessions.get(sid);
+    const list = this.resumable.get(sid) ?? [];
+    const r = list.find((x) => x.id === rid);
+    if (!s) return;
+    if (!r) {
+      this.add(sid, { kind: 'user', text });
+      this.add(sid, { kind: 'notice', text: `No conversation found with session ID: ${rid}` });
+      this.patch(sid, { state: 'ready', detail: undefined });
+      return;
+    }
+    this.resumed.add(sid);
+    this.goneSubs(sid);
+    this.patch(sid, { state: 'working', detail: 'Resuming…', pending: null, tasks: [] });
+    await sleep(800);
+    const left: Resumable = { id: `5e55left-${Date.now().toString(16)}`, title: s.title ?? 'Untitled session', updatedAt: Date.now(), prompts: this.items.get(sid)?.filter((x) => x.kind === 'user').length };
+    this.resumable.set(sid, [left, ...list.filter((x) => x.id !== rid)]);
+    this.sendCommands(sid);
+    this.items.set(sid, []);
+    this.seq.set(sid, 0);
+    this.send({ t: 'items', sessionId: sid, reset: true, items: [] });
+    const n = Math.min(r.prompts ?? 1, 3);
+    for (let i = 1; i <= n; i++) {
+      this.add(sid, { kind: 'user', text: i === 1 ? r.title : `Follow-up ${i} on "${r.title}" (synthetic)` });
+      this.add(sid, { kind: 'assistant', text: `Earlier reply ${i} of the resumed session (fake producer).` });
+    }
+    this.add(sid, { kind: 'notice', text: `Resumed session ${rid}` });
+    this.patch(sid, { title: r.title, state: 'ready', detail: 'Resumed', startedAt: r.updatedAt });
   }
 
   patch(id: string, p: Partial<Session>) {
@@ -181,6 +249,7 @@ class FakeWindow {
     this.sessions.delete(sessionId);
     this.items.delete(sessionId);
     this.commands.delete(sessionId);
+    this.resumable.delete(sessionId);
     this.send({ t: 'gone', sessionId });
   }
 
@@ -218,6 +287,8 @@ class FakeWindow {
       this.onAnswered.get(s.id)?.(cmd);
       return;
     }
+    const resume = /^\/resume\s+(\S+)\s*$/.exec(cmd.text);
+    if (resume && this.resumable.has(s.id)) return void this.resume(s.id, cmd.text, resume[1]);
     void this.reply(s.id, cmd.text);
   }
 
@@ -373,10 +444,27 @@ function seed() {
 }
 
 // The main session: a scripted run that loops, with tool calls, markdown and a permission prompt.
+const RESUMED = new Error('resumed');
 async function playClaude() {
+  try {
+    await playClaudeScript();
+  } catch (e) {
+    if (e !== RESUMED) throw e;
+    console.log(`[${main.envName}] ${S_CLAUDE} resumed another session; its script stops`);
+  }
+}
+
+async function playClaudeScript() {
   const w = main;
   const sid = S_CLAUDE;
-  const step = (ms: number) => sleep(ms);
+  // Each pause ends the script once the session was switched by `/resume`.
+  const gate = () => {
+    if (w.resumed.has(sid)) throw RESUMED;
+  };
+  const step = async (ms: number) => {
+    await sleep(ms);
+    gate();
+  };
   for (;;) {
     w.goneSubs(sid);
     w.items.set(sid, []);
@@ -445,6 +533,7 @@ async function playClaude() {
     w.add(sid, { kind: 'notice', text: 'Agent "Check the CI logs for the same failure" failed: no CI access (synthetic)' });
     w.patch(sid, { state: 'waiting', detail: 'Needs permission: Edit', pending: { kind: 'permission', key: `edit-${Date.now()}`, tool: 'Edit', summary: 'Edit: src/retry.ts (+4 −3)' } });
     await waitCmd(w, sid, 30_000);
+    gate();
     w.patch(sid, { state: 'working', detail: 'Editing', pending: null });
     const r4 = w.add(sid, { kind: 'tool_call', callId: 't4', tool: { name: 'Edit', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts', old_string: 'await sleep(', new_string: 'await wait(' } } });
     await step(700);

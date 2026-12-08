@@ -166,6 +166,25 @@ describe('launchers and slash commands', () => {
     expect(s.producers[pid].commands).toBeUndefined();
   });
 
+  it('keeps the resumable list with the commands, until a frame without one, the session or the window goes', () => {
+    const resumable = [{ id: 'old-1', title: 'Earlier work', updatedAt: 5, prompts: 2 }];
+    let s = run([
+      { t: 'snapshot', producers: [producer({ sessions: [sess('s1'), sess('s2')], resumable: { s2: resumable } })] },
+      { t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's1', commands: cmds, resumable } },
+    ]);
+    expect(s.producers[pid].resumable).toEqual({ s1: resumable, s2: resumable });
+    s = run([{ t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's2', commands: cmds } }], s);
+    expect(s.producers[pid].resumable).toEqual({ s1: resumable });
+    expect(s.producers[pid].commands?.s2).toEqual(cmds);
+    s = run([{ t: 'fwd', producerId: pid, msg: hello }], s);
+    expect(s.producers[pid].resumable).toEqual({ s1: resumable });
+    s = run([{ t: 'fwd', producerId: pid, msg: { t: 'gone', sessionId: 's1' } }], s);
+    expect(s.producers[pid].resumable ?? {}).toEqual({});
+    s = run([{ t: 'fwd', producerId: pid, msg: { t: 'commands', sessionId: 's2', commands: cmds, resumable } }], s);
+    s = run([{ t: 'offline', producerId: pid }, { t: 'fwd', producerId: pid, msg: hello }], s);
+    expect(s.producers[pid].resumable).toBeUndefined();
+  });
+
   it('lists workspaces without sessions too, and marks the Other group', () => {
     const p = producer({
       workspaces: [...producer().workspaces, { id: 'w2', name: 'Empty', panes: [] }],
