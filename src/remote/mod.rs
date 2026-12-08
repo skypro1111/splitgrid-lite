@@ -40,6 +40,9 @@ use auth::AuthUser;
 use client::ToProducer;
 use messages::{Action, Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
 
+/// A container's content key: started from the web for an agent, so it closes when that agent exits.
+const CLOSE_WITH_AGENT: &str = "remoteCloseWithAgent";
+
 /// Sessions kept per pane (newest first); older ones are dropped from the tree.
 const SESSIONS_PER_PANE: usize = 5;
 
@@ -226,6 +229,8 @@ pub struct WindowRemote {
     /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
     /// was idle since Lite started): shown as ready until a hook says more.
     seeded: std::collections::HashSet<String>,
+    /// Panes marked [`CLOSE_WITH_AGENT`] whose agent was seen running (so a shell again means it exited).
+    agent_seen: std::collections::HashSet<String>,
     /// The pending key a `permission`/`answer` was last typed for, per session: a repeat is refused until the
     /// session's pending changes (else a second `1` could land on the next dialog, unseen).
     typed: HashMap<String, String>,
@@ -311,6 +316,7 @@ impl AppView {
 
         self.remote_reconcile(cx);
         self.remote_seed();
+        self.remote_close_finished(cx);
         let Some(run) = &self.remote.running else { return };
         let tx = run.tx.clone();
 
@@ -374,6 +380,35 @@ impl AppView {
     /// The defaults this window would use (Settings shows them while the list is not set).
     pub(crate) fn remote_default_launchers(&self) -> Vec<launch::Launcher> {
         launch::launchers(None, &self.saved_launchers())
+    }
+
+    /// Panes started from the web for an agent ([`CLOSE_WITH_AGENT`]) close once that agent exits: the agent was
+    /// seen in the foreground, and now the shell is again. A pane whose agent never ran (yet) is left alone.
+    fn remote_close_finished(&mut self, cx: &mut Context<Self>) {
+        let marked: Vec<String> = self
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.containers)
+            .filter(|c| c.content.extra.get(CLOSE_WITH_AGENT).and_then(Value::as_bool) == Some(true))
+            .map(|c| c.id.clone())
+            .collect();
+        self.remote.agent_seen.retain(|p| marked.contains(p));
+        let mut done = Vec::new();
+        for pane in marked {
+            match self.process_name(&pane) {
+                Some(p) if crate::agent::attention::AGENT_COMMANDS.contains(&p) => {
+                    self.remote.agent_seen.insert(pane);
+                }
+                Some(p) if sg_ptyd::tree::is_shell(p) && self.remote.agent_seen.contains(&pane) => done.push(pane),
+                _ => {}
+            }
+        }
+        for pane in done {
+            log::info!("[remote] env={}: the agent in {pane} exited; closing its pane", self.env_id);
+            self.remote.agent_seen.remove(&pane);
+            self.close_pane(&pane, cx);
+        }
     }
 
     /// Panes whose agent runs but sent no hook since Lite started: their saved session (the one "Resume" offers),
@@ -699,7 +734,9 @@ impl AppView {
         let id = crate::model::workspace::new_id("c");
         let ws = &mut self.state.workspaces[ws_ix];
         let cwd = ws.working_directory.clone().filter(|c| !c.trim().is_empty());
-        let content = crate::model::workspace::ContainerContent::local_terminal(cwd.clone());
+        let mut content = crate::model::workspace::ContainerContent::local_terminal(cwd.clone());
+        // Started for its agent: the pane closes when the agent exits (see `remote_close_finished`).
+        content.extra.insert(CLOSE_WITH_AGENT.into(), true.into());
         // Across the target's longer side, as a pane brought back from its chip is (when it is on screen).
         let bounds = self.pane_bounds.borrow();
         let direction = |target: &str| match bounds.get(target) {

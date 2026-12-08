@@ -187,7 +187,9 @@ dialogs):
 in the workspace's working directory, and runs `launcher` there as the shell's first command. `launcher` must
 equal the `cmd` of one of the window's `hello.launchers` (else `unknown_launcher`; arguments are never taken from
 the web), the workspace must exist (`unknown_workspace`), and control must be on. Lite answers once the pane is
-created (`ok: true`); the agent's session shows up like any other, with its first hook. Launchers are the
+created (`ok: true`); the agent's session shows up like any other, with its first hook. Such a pane closes by
+itself once its agent exits (the agent was seen in the foreground and the shell is back), so `/exit` from the web
+leaves no empty terminal behind. Launchers are the
 window's Settings → Remote "Launch commands" list; by default the wrappers its panes' saved sessions were
 started with (`agentResume.launcher`, e.g. `ccc`) plus `claude`, `agy` and `codex`.
 
