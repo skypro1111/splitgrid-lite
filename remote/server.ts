@@ -29,6 +29,10 @@ const app = next({ dev, hostname: config.host, port: config.port });
 await app.prepare();
 const handle = app.getRequestHandler();
 const nextUpgrade = app.getUpgradeHandler();
+// On its first request Next adds its own 'upgrade' listener to the request's server, which then also handles
+// /ws/producer and /ws/viewer and closes them while our auth is still awaiting. Upgrades that are Next's go to
+// `nextUpgrade` below, so keep Next from adding that listener.
+(app as unknown as { didWebSocketSetup: boolean }).didWebSocketSetup = true;
 
 const server = createServer((req, res) => {
   if (req.url === '/healthz') {
