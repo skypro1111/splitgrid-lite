@@ -89,6 +89,10 @@ With a free Apple ID, sign in to Xcode, select the `SplitGrid` target, and pick 
 Capabilities. Change the bundle id if `dev.splitgrid.remote` is taken. Free provisioning profiles expire after 7
 days; build again to renew. A device can't reach `localhost` on your Mac, so use a real relay over https.
 
+From the command line: `SG_TEAM=<team id> SG_DEVICE=<udid> scripts/install-device.sh` builds, signs, installs and
+launches it (run it again to renew). The first launch needs the developer trusted on the phone: Settings → General →
+VPN & Device Management.
+
 ## Notes and limits
 
 - Notifications are local and only fire while the app runs or is suspended briefly in the background. There is no
