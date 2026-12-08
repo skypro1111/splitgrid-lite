@@ -1,0 +1,211 @@
+// The web UI's state: a pure reducer over relay → viewer messages (PROTOCOL.md "Viewer ↔ relay").
+import { mergeItems } from './items';
+import { BACKLOG_CAP, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
+
+export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
+export type CmdState = { state: 'pending' | 'ok' | 'error'; error?: string; action: 'prompt' | 'interrupt'; at: number };
+
+export interface ViewState {
+  status: ConnStatus;
+  producers: Record<string, ProducerState>;
+  /** Items per `<producerId>\n<sessionId>`. */
+  items: Record<string, Item[]>;
+  /** Keys whose backlog arrived since the last (re)connect; only these take `items` deltas. */
+  loaded: Record<string, true>;
+  cmds: Record<string, CmdState>;
+}
+
+export const initialView: ViewState = { status: 'connecting', producers: {}, items: {}, loaded: {}, cmds: {} };
+
+export const itemKey = (producerId: string, sessionId: string) => `${producerId}\n${sessionId}`;
+
+export type ViewAction =
+  | { type: 'msg'; msg: ToViewer }
+  | { type: 'status'; status: ConnStatus }
+  | { type: 'cmdSent'; id: string; action: 'prompt' | 'interrupt'; at: number };
+
+function withProducer(s: ViewState, pid: string, f: (p: ProducerState) => ProducerState): ViewState {
+  const p = s.producers[pid];
+  if (!p) return s;
+  return { ...s, producers: { ...s.producers, [pid]: f(p) } };
+}
+
+function dropKeys<T>(rec: Record<string, T>, pred: (k: string) => boolean): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [k, v] of Object.entries(rec)) if (!pred(k)) out[k] = v;
+  return out;
+}
+
+export function viewReducer(s: ViewState, a: ViewAction): ViewState {
+  if (a.type === 'status') return { ...s, status: a.status, ...(a.status === 'open' ? {} : { loaded: {} }) };
+  if (a.type === 'cmdSent') return { ...s, cmds: { ...s.cmds, [a.id]: { state: 'pending', action: a.action, at: a.at } } };
+  const m = a.msg;
+  switch (m.t) {
+    case 'snapshot': {
+      const producers: Record<string, ProducerState> = {};
+      for (const p of m.producers) producers[p.producerId] = p;
+      // Cached items stay on screen until the fresh backlog replaces them.
+      return { ...s, producers, loaded: {} };
+    }
+    case 'backlog': {
+      const k = itemKey(m.producerId, m.sessionId);
+      const prev = m.append ? (s.items[k] ?? []) : [];
+      return { ...s, items: { ...s.items, [k]: mergeItems(prev, m.items, BACKLOG_CAP) }, loaded: { ...s.loaded, [k]: true } };
+    }
+    case 'offline':
+      return withProducer(s, m.producerId, (p) => ({ ...p, online: false }));
+    case 'removed': {
+      const producers = { ...s.producers };
+      delete producers[m.producerId];
+      const pre = `${m.producerId}\n`;
+      return { ...s, producers, items: dropKeys(s.items, (k) => k.startsWith(pre)), loaded: dropKeys(s.loaded, (k) => k.startsWith(pre)) };
+    }
+    case 'cmdResult': {
+      const prev = s.cmds[m.id];
+      if (!prev) return s;
+      return { ...s, cmds: { ...s.cmds, [m.id]: { ...prev, state: m.ok ? 'ok' : 'error', error: m.error } } };
+    }
+    case 'fwd':
+      return applyFwd(s, m.producerId, m.msg);
+  }
+  return s;
+}
+
+function applyFwd(s: ViewState, pid: string, msg: Extract<ToViewer, { t: 'fwd' }>['msg']): ViewState {
+  switch (msg.t) {
+    case 'hello': {
+      const prev = s.producers[pid];
+      const fresh = !prev || !prev.online;
+      // A hello from a (re)connected window starts it afresh, as in the relay; its tree and sessions follow.
+      const p: ProducerState = {
+        producerId: pid,
+        deviceId: msg.deviceId,
+        deviceName: msg.deviceName,
+        envId: msg.envId,
+        envName: msg.envName,
+        online: true,
+        control: msg.control,
+        workspaces: fresh ? [] : prev.workspaces,
+        sessions: fresh ? [] : prev.sessions,
+      };
+      const pre = `${pid}\n`;
+      return { ...s, producers: { ...s.producers, [pid]: p }, ...(fresh ? { loaded: dropKeys(s.loaded, (k) => k.startsWith(pre)) } : {}) };
+    }
+    case 'tree':
+      return withProducer(s, pid, (p) => ({ ...p, workspaces: msg.workspaces }));
+    case 'control':
+      return withProducer(s, pid, (p) => ({ ...p, control: msg.control }));
+    case 'session':
+      return withProducer(s, pid, (p) => ({ ...p, sessions: upsertSession(p.sessions, msg.session) }));
+    case 'gone': {
+      const k = itemKey(pid, msg.sessionId);
+      const next = withProducer(s, pid, (p) => ({ ...p, sessions: p.sessions.filter((x) => x.id !== msg.sessionId) }));
+      return { ...next, items: dropKeys(next.items, (x) => x === k), loaded: dropKeys(next.loaded, (x) => x === k) };
+    }
+    case 'items': {
+      const k = itemKey(pid, msg.sessionId);
+      // A reset replaces whatever we had; a delta only applies on top of a loaded backlog.
+      if (msg.reset) return { ...s, items: { ...s.items, [k]: mergeItems([], msg.items, BACKLOG_CAP) }, loaded: { ...s.loaded, [k]: true } };
+      if (!s.loaded[k]) return s;
+      return { ...s, items: { ...s.items, [k]: mergeItems(s.items[k] ?? [], msg.items, BACKLOG_CAP) } };
+    }
+  }
+  return s;
+}
+
+function upsertSession(list: Session[], sess: Session): Session[] {
+  const i = list.findIndex((x) => x.id === sess.id);
+  if (i < 0) return [sess, ...list];
+  const out = list.slice();
+  out[i] = sess;
+  return out;
+}
+
+// ── tree grouping (device → env → workspace → pane → sessions) ───────────────
+
+export interface PaneNode {
+  id: string;
+  title: string;
+  sessions: Session[]; // newest first
+  waiting: number;
+}
+export interface WorkspaceNode {
+  id: string;
+  name: string;
+  panes: PaneNode[];
+  waiting: number;
+}
+export interface EnvNode {
+  producer: ProducerState;
+  workspaces: WorkspaceNode[];
+  waiting: number;
+  sessionCount: number;
+}
+export interface DeviceNode {
+  deviceId: string;
+  deviceName: string;
+  envs: EnvNode[];
+  waiting: number;
+  online: boolean;
+}
+
+const newestFirst = (a: Session, b: Session) => b.startedAt - a.startedAt || b.updatedAt - a.updatedAt;
+const isWaiting = (x: Session) => x.state === 'waiting';
+
+export function buildTree(producers: Record<string, ProducerState>): DeviceNode[] {
+  const devices = new Map<string, DeviceNode>();
+  const prods = Object.values(producers).sort((a, b) => a.deviceName.localeCompare(b.deviceName) || a.envName.localeCompare(b.envName));
+  for (const p of prods) {
+    const byId = new Map(p.sessions.map((x) => [x.id, x]));
+    const placed = new Set<string>();
+    const workspaces: WorkspaceNode[] = [];
+    for (const w of p.workspaces) {
+      const panes: PaneNode[] = [];
+      for (const pane of w.panes) {
+        const sessions: Session[] = [];
+        for (const sid of pane.sessionIds) {
+          const sess = byId.get(sid);
+          if (sess && !placed.has(sid)) {
+            sessions.push(sess);
+            placed.add(sid);
+          }
+        }
+        for (const sess of p.sessions) {
+          if (sess.paneId === pane.id && !placed.has(sess.id)) {
+            sessions.push(sess);
+            placed.add(sess.id);
+          }
+        }
+        if (!sessions.length) continue;
+        sessions.sort(newestFirst);
+        panes.push({ id: pane.id, title: pane.title, sessions, waiting: sessions.filter(isWaiting).length });
+      }
+      if (panes.length) workspaces.push({ id: w.id, name: w.name, panes, waiting: panes.reduce((n, x) => n + x.waiting, 0) });
+    }
+    // Sessions whose pane is not (yet) in the tree.
+    const rest = p.sessions.filter((x) => !placed.has(x.id)).sort(newestFirst);
+    if (rest.length) {
+      const panes = new Map<string, PaneNode>();
+      for (const sess of rest) {
+        let pn = panes.get(sess.paneId);
+        if (!pn) panes.set(sess.paneId, (pn = { id: sess.paneId, title: 'Pane', sessions: [], waiting: 0 }));
+        pn.sessions.push(sess);
+        if (isWaiting(sess)) pn.waiting++;
+      }
+      const list = [...panes.values()];
+      workspaces.push({ id: '\u0000other', name: 'Other', panes: list, waiting: list.reduce((n, x) => n + x.waiting, 0) });
+    }
+    const env: EnvNode = {
+      producer: p,
+      workspaces,
+      waiting: workspaces.reduce((n, x) => n + x.waiting, 0),
+      sessionCount: p.sessions.length,
+    };
+    let d = devices.get(p.deviceId);
+    if (!d) devices.set(p.deviceId, (d = { deviceId: p.deviceId, deviceName: p.deviceName, envs: [], waiting: 0, online: false }));
+    d.envs.push(env);
+    d.waiting += env.waiting;
+    d.online ||= p.online;
+  }
+  return [...devices.values()];
+}

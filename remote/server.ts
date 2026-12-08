@@ -1,0 +1,131 @@
+// SplitGrid Remote: one Node process serving the Next.js UI and both WebSockets (/ws/producer, /ws/viewer).
+import { createServer, type IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import nextEnv from '@next/env';
+import next from 'next';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { AuthError, authenticateProducer, authenticateViewer, createWorkosVerifier, type AuthDeps } from './lib/auth';
+import { loadServerConfig } from './lib/config';
+import { MAX_FRAME_BYTES } from './lib/protocol';
+import { CLOSE, Relay } from './lib/relay';
+
+const dev = process.env.NODE_ENV !== 'production';
+nextEnv.loadEnvConfig(process.cwd(), dev);
+
+let config;
+try {
+  config = loadServerConfig();
+} catch (e) {
+  console.error(`[remote] ${(e as Error).message}`);
+  process.exit(1);
+}
+if (config.fakeAuth) console.warn('[remote] DEV_FAKE_AUTH=1: authentication is BYPASSED (development only)');
+
+const log = (msg: string) => console.log(`[remote] ${msg}`);
+const relay = new Relay({ log });
+const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };
+
+const app = next({ dev, hostname: config.host, port: config.port });
+await app.prepare();
+const handle = app.getRequestHandler();
+const nextUpgrade = app.getUpgradeHandler();
+
+const server = createServer((req, res) => {
+  if (req.url === '/healthz') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, ...relay.stats() }));
+    return;
+  }
+  void handle(req, res);
+});
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
+
+const alive = new WeakSet<WebSocket>();
+function track(ws: WebSocket) {
+  alive.add(ws);
+  ws.on('pong', () => alive.add(ws));
+}
+
+function rejectHttp(socket: Duplex, status: number, text: string) {
+  socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+const STATUS: Record<AuthError['kind'], [number, string]> = {
+  missing: [401, 'Unauthorized'],
+  expired: [401, 'Unauthorized'],
+  invalid: [401, 'Unauthorized'],
+  unavailable: [503, 'Service Unavailable'],
+  forbidden: [403, 'Forbidden'],
+  origin: [403, 'Forbidden'],
+};
+
+async function onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+  const path = (req.url ?? '').split('?')[0];
+  if (path !== '/ws/producer' && path !== '/ws/viewer') {
+    // HMR and anything else Next handles itself.
+    return nextUpgrade(req, socket, head);
+  }
+  socket.on('error', () => socket.destroy());
+  let userId: string;
+  try {
+    ({ userId } = path === '/ws/producer' ? await authenticateProducer(req, deps) : await authenticateViewer(req, deps));
+  } catch (e) {
+    const kind = e instanceof AuthError ? e.kind : 'unavailable';
+    if (!(e instanceof AuthError)) console.error('[remote] auth error', e);
+    log(`${path} rejected: ${kind}`);
+    const [status, text] = STATUS[kind];
+    return rejectHttp(socket, status, text);
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    track(ws);
+    const conn = {
+      send: (data: string) => {
+        if (ws.readyState === ws.OPEN) ws.send(data);
+      },
+      close: (code: number, reason: string) => ws.close(code, reason),
+    };
+    const link = path === '/ws/producer' ? relay.connectProducer(userId, conn) : relay.connectViewer(userId, conn);
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return ws.close(CLOSE.protocol, 'text frames only');
+      link.onMessage(data.toString('utf8'));
+    });
+    ws.on('close', () => link.onClose());
+    ws.on('error', () => link.onClose());
+  });
+}
+
+server.on('upgrade', (req, socket, head) => {
+  onUpgrade(req, socket, head).catch((e) => {
+    console.error('[remote] upgrade failed', e);
+    socket.destroy();
+  });
+});
+
+// Heartbeat: drop sockets that stopped answering pings (a sleeping laptop, a dead network), so producers go offline.
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!alive.has(ws)) {
+      ws.terminate();
+      continue;
+    }
+    alive.delete(ws);
+    ws.ping();
+  }
+}, 30_000);
+const sweeper = setInterval(() => relay.sweep(), 5_000);
+
+server.listen(config.port, config.host, () => {
+  log(`listening on http://${config.host}:${config.port}${config.publicUrl ? ` (public ${config.publicUrl})` : ''} [${dev ? 'dev' : 'prod'}]`);
+});
+
+function shutdown() {
+  clearInterval(heartbeat);
+  clearInterval(sweeper);
+  for (const ws of wss.clients) ws.close(1001, 'server shutting down');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

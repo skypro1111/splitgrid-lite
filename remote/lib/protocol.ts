@@ -1,0 +1,173 @@
+// Wire types and validators for SplitGrid Remote protocol v1 (see PROTOCOL.md).
+// Shared by the relay (server.ts, lib/relay.ts) and the web UI (types only).
+import { z } from 'zod';
+
+/** Largest WebSocket frame either socket accepts. */
+export const MAX_FRAME_BYTES = 1024 * 1024;
+/** Items the relay keeps per session. */
+export const BACKLOG_CAP = 500;
+
+const id = z.string().min(1).max(512);
+const name = z.string().max(1024);
+const ms = z.number().finite();
+
+export const PaneSchema = z.object({
+  id,
+  title: name,
+  sessionIds: z.array(id).max(1000),
+});
+export const WorkspaceSchema = z.object({
+  id,
+  name,
+  cwd: z.string().max(4096).optional(),
+  panes: z.array(PaneSchema).max(1000),
+});
+
+const QuestionSchema = z.object({
+  question: z.string().max(16384),
+  header: z.string().max(1024).optional(),
+  multi: z.boolean().optional(),
+  options: z.array(z.object({ label: z.string().max(4096), description: z.string().max(16384).optional() })).max(100),
+});
+export const PendingSchema = z.union([
+  z.object({ kind: z.literal('question'), questions: z.array(QuestionSchema).max(20) }),
+  z.object({ kind: z.literal('permission'), tool: z.string().max(1024), summary: z.string().max(16384) }),
+]);
+
+export const SessionSchema = z.object({
+  id,
+  paneId: id,
+  workspaceId: id,
+  agent: z.string().max(64),
+  cwd: z.string().max(4096).optional(),
+  title: z.string().max(4096).optional(),
+  state: z.string().max(32), // "working" | "waiting" | "done" | "ready" | "ended"; unknown states shown as is
+  detail: z.string().max(4096).optional(),
+  startedAt: ms,
+  updatedAt: ms,
+  pending: PendingSchema.nullable(),
+});
+
+export const ItemSchema = z.object({
+  id,
+  seq: z.number().finite(),
+  ts: ms.optional(),
+  kind: z.string().max(32), // "user" | "assistant" | "tool_call" | "tool_result" | "notice"
+  text: z.string().max(256 * 1024).optional(),
+  tool: z.object({ name: z.string().max(256), summary: z.string().max(16384), input: z.unknown().optional() }).optional(),
+  callId: z.string().max(512).optional(),
+  isError: z.boolean().optional(),
+});
+
+export const HelloSchema = z.object({
+  t: z.literal('hello'),
+  v: z.literal(1),
+  producerId: id,
+  deviceId: id,
+  deviceName: name,
+  envId: id,
+  envName: name,
+  control: z.boolean(),
+});
+export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
+export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
+export const ItemsSchema = z.object({
+  t: z.literal('items'),
+  sessionId: id,
+  reset: z.boolean().optional(),
+  items: z.array(ItemSchema).max(5000),
+});
+export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
+export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
+export const CmdResultSchema = z.object({ t: z.literal('cmdResult'), id, ok: z.boolean(), error: z.string().max(4096).optional() });
+
+const producerSchemas = {
+  hello: HelloSchema,
+  tree: TreeSchema,
+  session: SessionUpSchema,
+  items: ItemsSchema,
+  gone: GoneSchema,
+  control: ControlSchema,
+  cmdResult: CmdResultSchema,
+} as const;
+
+export const OpenSchema = z.object({ t: z.literal('open'), producerId: id, sessionId: id });
+export const ViewerCmdSchema = z.object({
+  t: z.literal('cmd'),
+  id: z.string().min(1).max(128),
+  producerId: id,
+  sessionId: id,
+  action: z.enum(['prompt', 'interrupt']),
+  text: z.string().max(64 * 1024).optional(),
+});
+const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
+
+export type Pane = z.infer<typeof PaneSchema>;
+export type Workspace = z.infer<typeof WorkspaceSchema>;
+export type Pending = z.infer<typeof PendingSchema>;
+export type Session = z.infer<typeof SessionSchema>;
+export type Item = z.infer<typeof ItemSchema>;
+export type Hello = z.infer<typeof HelloSchema>;
+export type Tree = z.infer<typeof TreeSchema>;
+export type SessionUp = z.infer<typeof SessionUpSchema>;
+export type Items = z.infer<typeof ItemsSchema>;
+export type Gone = z.infer<typeof GoneSchema>;
+export type Control = z.infer<typeof ControlSchema>;
+export type CmdResult = z.infer<typeof CmdResultSchema>;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Gone | Control | CmdResult;
+export type FwdMsg = Hello | Tree | SessionUp | Items | Gone | Control;
+export type Open = z.infer<typeof OpenSchema>;
+export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
+export type ViewerMsg = Open | ViewerCmd;
+
+export type RelayCmd =
+  | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' };
+
+export type ProducerState = {
+  producerId: string;
+  deviceId: string;
+  deviceName: string;
+  envId: string;
+  envName: string;
+  online: boolean;
+  control: boolean;
+  workspaces: Workspace[];
+  sessions: Session[];
+};
+
+export type ToViewer =
+  | { t: 'snapshot'; producers: ProducerState[] }
+  | { t: 'backlog'; producerId: string; sessionId: string; items: Item[]; append?: boolean }
+  | { t: 'fwd'; producerId: string; msg: FwdMsg }
+  | { t: 'offline'; producerId: string }
+  | { t: 'removed'; producerId: string }
+  | { t: 'cmdResult'; id: string; ok: boolean; error?: string };
+
+export type Parsed<T> = { ok: true; msg: T } | { ok: false; ignore: boolean; error: string };
+
+function parseWith<T>(raw: string, schemas: Record<string, z.ZodType>): Parsed<T> {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { ok: false, ignore: false, error: 'invalid JSON' };
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return { ok: false, ignore: false, error: 'not an object' };
+  const t = (data as { t?: unknown }).t;
+  if (typeof t !== 'string') return { ok: false, ignore: false, error: 'missing t' };
+  const schema = Object.hasOwn(schemas, t) ? schemas[t] : undefined;
+  // Unknown `t` values are ignored (forward compatible).
+  if (!schema) return { ok: false, ignore: true, error: `unknown t: ${t.slice(0, 32)}` };
+  const r = schema.safeParse(data);
+  if (!r.success) return { ok: false, ignore: false, error: `invalid ${t}: ${r.error.issues[0]?.message ?? 'shape'}` };
+  return { ok: true, msg: r.data as T };
+}
+
+export function parseProducerMsg(raw: string): Parsed<ProducerMsg> {
+  return parseWith<ProducerMsg>(raw, producerSchemas);
+}
+
+export function parseViewerMsg(raw: string): Parsed<ViewerMsg> {
+  return parseWith<ViewerMsg>(raw, viewerSchemas);
+}

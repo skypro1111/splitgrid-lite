@@ -1,0 +1,499 @@
+import { describe, expect, it } from 'vitest';
+import type { Item, Session, ToViewer } from '../lib/protocol';
+import { CLOSE, Relay, type Conn } from '../lib/relay';
+
+class FakeConn implements Conn {
+  sent: unknown[] = [];
+  closed: { code: number; reason: string } | null = null;
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+  close(code: number, reason: string) {
+    this.closed = { code, reason };
+  }
+  take<T = ToViewer>(): T[] {
+    const out = this.sent as T[];
+    this.sent = [];
+    return out;
+  }
+  last<T = ToViewer>(): T {
+    return this.sent.at(-1) as T;
+  }
+}
+
+function setup(opts: ConstructorParameters<typeof Relay>[0] = {}) {
+  let t = 1_000_000;
+  let n = 0;
+  const relay = new Relay({ now: () => t, newId: () => `r${++n}`, ...opts });
+  return {
+    relay,
+    advance: (ms: number) => {
+      t += ms;
+    },
+    now: () => t,
+  };
+}
+
+const hello = (deviceId = 'dev1', envId = 'env1', control = true) => ({
+  t: 'hello',
+  v: 1,
+  producerId: `${deviceId}:${envId}`,
+  deviceId,
+  deviceName: 'Test Mac',
+  envId,
+  envName: 'Main',
+  control,
+});
+
+const session = (id: string, over: Partial<Session> = {}): Session => ({
+  id,
+  paneId: 'pane1',
+  workspaceId: 'ws1',
+  agent: 'claude',
+  state: 'working',
+  startedAt: 1,
+  updatedAt: 2,
+  pending: null,
+  ...over,
+});
+
+const item = (seq: number, over: Partial<Item> = {}): Item => ({ id: `i${seq}`, seq, kind: 'assistant', text: `msg ${seq}`, ...over });
+
+function connectProducer(relay: Relay, user = 'user_a', deviceId = 'dev1', envId = 'env1', control = true) {
+  const conn = new FakeConn();
+  const link = relay.connectProducer(user, conn);
+  const send = (m: unknown) => link.onMessage(JSON.stringify(m));
+  send(hello(deviceId, envId, control));
+  return { conn, link, send, pid: `${deviceId}:${envId}` };
+}
+
+function connectViewer(relay: Relay, user = 'user_a') {
+  const conn = new FakeConn();
+  const link = relay.connectViewer(user, conn);
+  const send = (m: unknown) => link.onMessage(JSON.stringify(m));
+  return { conn, link, send };
+}
+
+describe('snapshot and forwarding', () => {
+  it('sends an empty snapshot first, then forwards producer messages', () => {
+    const { relay } = setup();
+    const v = connectViewer(relay);
+    expect(v.conn.take()).toEqual([{ t: 'snapshot', producers: [] }]);
+    const p = connectProducer(relay);
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [{ id: 'pane1', title: 'T', sessionIds: ['s1'] }] }] });
+    p.send({ t: 'session', session: session('s1') });
+    const msgs = v.conn.take();
+    expect(msgs.map((m) => (m.t === 'fwd' ? m.msg.t : m.t))).toEqual(['hello', 'tree', 'session']);
+    expect(msgs.every((m) => m.t === 'fwd' && m.producerId === 'dev1:env1')).toBe(true);
+  });
+
+  it('a late viewer gets the full state in the snapshot, without items', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [] }] });
+    p.send({ t: 'session', session: session('old', { updatedAt: 1 }) });
+    p.send({ t: 'session', session: session('new', { updatedAt: 5 }) });
+    p.send({ t: 'items', sessionId: 'new', reset: true, items: [item(1)] });
+    const v = connectViewer(relay);
+    const [snap] = v.conn.take();
+    expect(snap.t).toBe('snapshot');
+    if (snap.t !== 'snapshot') return;
+    expect(snap.producers).toHaveLength(1);
+    const ps = snap.producers[0];
+    expect(ps).toMatchObject({ producerId: 'dev1:env1', deviceName: 'Test Mac', envName: 'Main', online: true, control: true });
+    expect(ps.workspaces).toHaveLength(1);
+    expect(ps.sessions.map((s) => s.id)).toEqual(['new', 'old']);
+    expect(JSON.stringify(snap)).not.toContain('msg 1');
+  });
+
+  it('open returns the backlog', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(2)] });
+    p.send({ t: 'items', sessionId: 's1', items: [item(3)] });
+    const v = connectViewer(relay);
+    v.conn.take();
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(1), item(2), item(3)] }]);
+    // Unknown session of a known producer: empty backlog. Unknown producer: nothing.
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'nope' });
+    v.send({ t: 'open', producerId: 'x:y', sessionId: 's1' });
+    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 'nope', items: [] }]);
+  });
+
+  it('splits a large backlog into frames under the budget', () => {
+    const { relay } = setup({ backlogFrameBytes: 2000 });
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    const items = Array.from({ length: 20 }, (_, i) => item(i, { text: 'x'.repeat(300) }));
+    p.send({ t: 'items', sessionId: 's1', reset: true, items });
+    const v = connectViewer(relay);
+    v.conn.take();
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    const frames = v.conn.take().filter((m) => m.t === 'backlog');
+    expect(frames.length).toBeGreaterThan(1);
+    expect(frames.every((f, i) => (i === 0 ? f.append === undefined : f.append === true))).toBe(true);
+    expect(frames.flatMap((f) => f.items).map((i) => i.seq)).toEqual(items.map((i) => i.seq));
+  });
+
+  it('ignores items for sessions the producer has not announced', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.send({ t: 'items', sessionId: 'ghost', items: [item(1)] });
+    expect(v.conn.take()).toEqual([]);
+  });
+});
+
+describe('backlog', () => {
+  it('keeps at most 500 items, dropping the lowest seq', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: Array.from({ length: 300 }, (_, i) => item(i)) });
+    p.send({ t: 'items', sessionId: 's1', items: Array.from({ length: 300 }, (_, i) => item(300 + i)) });
+    const v = connectViewer(relay);
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    const b = v.conn.last();
+    if (b.t !== 'backlog') throw new Error('no backlog');
+    expect(b.items).toHaveLength(500);
+    expect(b.items[0].seq).toBe(100);
+    expect(b.items.at(-1)!.seq).toBe(599);
+  });
+
+  it('upserts items by id, orders by seq, and reset replaces', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(3)] });
+    p.send({ t: 'items', sessionId: 's1', items: [item(2), item(3, { text: 'edited' })] });
+    const v = connectViewer(relay);
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    let b = v.conn.last();
+    if (b.t !== 'backlog') throw new Error();
+    expect(b.items.map((i) => [i.seq, i.text])).toEqual([
+      [1, 'msg 1'],
+      [2, 'msg 2'],
+      [3, 'edited'],
+    ]);
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(9)] });
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    b = v.conn.last();
+    if (b.t !== 'backlog') throw new Error();
+    expect(b.items.map((i) => i.seq)).toEqual([9]);
+  });
+
+  it('gone drops the session and its items', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1)] });
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.send({ t: 'gone', sessionId: 's1' });
+    expect(v.conn.take()).toEqual([{ t: 'fwd', producerId: 'dev1:env1', msg: { t: 'gone', sessionId: 's1' } }]);
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    expect(v.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [] });
+    const v2 = connectViewer(relay);
+    const snap = v2.conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0].sessions).toEqual([]);
+  });
+});
+
+describe('producer lifecycle', () => {
+  it('rejects anything before hello and a mismatched producerId', () => {
+    const { relay } = setup();
+    const conn = new FakeConn();
+    const link = relay.connectProducer('user_a', conn);
+    link.onMessage(JSON.stringify({ t: 'tree', workspaces: [] }));
+    expect(conn.closed?.code).toBe(CLOSE.protocol);
+
+    const conn2 = new FakeConn();
+    const link2 = relay.connectProducer('user_a', conn2);
+    link2.onMessage(JSON.stringify({ ...hello(), producerId: 'other' }));
+    expect(conn2.closed?.code).toBe(CLOSE.protocol);
+
+    const conn3 = new FakeConn();
+    relay.connectProducer('user_a', conn3).onMessage('not json');
+    expect(conn3.closed?.code).toBe(CLOSE.protocol);
+  });
+
+  it('ignores unknown message types and invalid known ones after hello', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.send({ t: 'future-thing', x: 1 });
+    p.send({ t: 'session', session: { id: 's1' } });
+    expect(p.conn.closed).toBeNull();
+    expect(v.conn.take()).toEqual([]);
+  });
+
+  it('marks a producer offline on close, keeps its state, and drops it after 24 h', () => {
+    const { relay, advance } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1)] });
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.link.onClose();
+    expect(v.conn.take()).toEqual([{ t: 'offline', producerId: 'dev1:env1' }]);
+
+    const late = connectViewer(relay);
+    const snap = late.conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0]).toMatchObject({ online: false });
+    expect(snap.producers[0].sessions).toHaveLength(1);
+    late.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    expect(late.conn.last()).toMatchObject({ t: 'backlog', items: [item(1)] });
+
+    advance(24 * 3600 * 1000 - 1);
+    relay.sweep();
+    expect(v.conn.take()).toEqual([]);
+    advance(1);
+    relay.sweep();
+    expect(v.conn.take()).toEqual([{ t: 'removed', producerId: 'dev1:env1' }]);
+    const v3 = connectViewer(relay);
+    expect(v3.conn.last()).toEqual({ t: 'snapshot', producers: [] });
+  });
+
+  it('a reconnecting producer starts afresh', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    p.link.onClose();
+    const p2 = connectProducer(relay);
+    p2.send({ t: 'session', session: session('s2') });
+    const v = connectViewer(relay);
+    const snap = v.conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0].online).toBe(true);
+    expect(snap.producers[0].sessions.map((s) => s.id)).toEqual(['s2']);
+  });
+
+  it('a second socket for the same window replaces the first; the old close does not mark it offline', () => {
+    const { relay } = setup();
+    const p1 = connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    const p2 = connectProducer(relay);
+    expect(p1.conn.closed?.code).toBe(CLOSE.replaced);
+    const msgs = v.conn.take();
+    expect(msgs.map((m) => (m.t === 'fwd' ? `fwd:${m.msg.t}` : m.t))).toEqual(['offline', 'fwd:hello']);
+    p1.link.onClose(); // the transport's close event arrives later
+    expect(v.conn.take()).toEqual([]);
+    p2.send({ t: 'session', session: session('s1') });
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers[0].online).toBe(true);
+    // The replaced socket's messages are ignored.
+    p1.send({ t: 'gone', sessionId: 's1' });
+    expect(v.conn.take().filter((m) => m.t === 'fwd' && m.msg.t === 'gone')).toEqual([]);
+  });
+});
+
+describe('commands', () => {
+  function ready(control = true) {
+    const env = setup();
+    const p = connectProducer(env.relay, 'user_a', 'dev1', 'env1', control);
+    p.send({ t: 'session', session: session('s1') });
+    const v = connectViewer(env.relay);
+    v.conn.take();
+    p.conn.take();
+    return { ...env, p, v };
+  }
+  const prompt = (id: string, over: Record<string, unknown> = {}) => ({
+    t: 'cmd',
+    id,
+    producerId: 'dev1:env1',
+    sessionId: 's1',
+    action: 'prompt',
+    text: 'hello',
+    ...over,
+  });
+
+  it('forwards a prompt with a relay id and routes the result back with the viewer id', () => {
+    const { p, v } = ready();
+    v.send(prompt('c1'));
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: 's1', action: 'prompt', text: 'hello' }]);
+    v.send({ t: 'cmd', id: 'c2', producerId: 'dev1:env1', sessionId: 's1', action: 'interrupt' });
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r2', sessionId: 's1', action: 'interrupt' }]);
+    p.send({ t: 'cmdResult', id: 'r2', ok: false, error: 'pane gone' });
+    p.send({ t: 'cmdResult', id: 'r1', ok: true });
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c2', ok: false, error: 'pane gone' },
+      { t: 'cmdResult', id: 'c1', ok: true },
+    ]);
+    // A second answer for the same id is dropped.
+    p.send({ t: 'cmdResult', id: 'r1', ok: true });
+    expect(v.conn.take()).toEqual([]);
+  });
+
+  it('refuses when control is off, and follows control changes', () => {
+    const { p, v } = ready(false);
+    v.send(prompt('c1'));
+    expect(p.conn.take()).toEqual([]);
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: false, error: expect.stringContaining('control') }]);
+    p.send({ t: 'control', control: true });
+    v.conn.take();
+    v.send(prompt('c2'));
+    expect(p.conn.take()).toHaveLength(1);
+    p.send({ t: 'control', control: false });
+    v.conn.take();
+    v.send(prompt('c3'));
+    expect(p.conn.take()).toEqual([]);
+    expect(v.conn.last()).toMatchObject({ t: 'cmdResult', id: 'c3', ok: false });
+  });
+
+  it('refuses for an offline producer, an unknown producer or session, and an empty prompt', () => {
+    const { p, v } = ready();
+    v.send(prompt('a', { producerId: 'x:y' }));
+    v.send(prompt('b', { sessionId: 'nope' }));
+    v.send(prompt('c', { text: '   ' }));
+    p.link.onClose();
+    v.send(prompt('d'));
+    const res = v.conn.take().filter((m) => m.t === 'cmdResult');
+    expect(res.map((m) => m.t === 'cmdResult' && [m.id, m.ok])).toEqual([
+      ['a', false],
+      ['b', false],
+      ['c', false],
+      ['d', false],
+    ]);
+    expect(p.conn.take()).toEqual([]);
+  });
+
+  it('fails pending commands when the producer goes offline or does not answer in time', () => {
+    const { relay, p, v, advance } = ready();
+    v.send(prompt('c1'));
+    advance(29_999);
+    relay.sweep();
+    expect(v.conn.take()).toEqual([]);
+    advance(1);
+    relay.sweep();
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: false, error: expect.any(String) }]);
+    v.send(prompt('c2'));
+    p.link.onClose();
+    expect(v.conn.take()).toEqual([
+      { t: 'cmdResult', id: 'c2', ok: false, error: expect.any(String) },
+      { t: 'offline', producerId: 'dev1:env1' },
+    ]);
+  });
+
+  it('rate limits to 10 commands per 10 s per viewer', () => {
+    const { p, v, advance } = ready();
+    for (let i = 0; i < 10; i++) v.send(prompt(`c${i}`));
+    expect(p.conn.take()).toHaveLength(10);
+    v.send(prompt('c10'));
+    expect(p.conn.take()).toHaveLength(0);
+    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c10', ok: false, error: expect.stringContaining('rate') });
+    advance(10_000);
+    v.send(prompt('c11'));
+    expect(p.conn.take()).toHaveLength(1);
+  });
+
+  it('the rate limit is per viewer', () => {
+    const { relay, p, v } = ready();
+    const v2 = connectViewer(relay);
+    for (let i = 0; i < 11; i++) v.send(prompt(`a${i}`));
+    v2.send(prompt('b0'));
+    expect(p.conn.take()).toHaveLength(11);
+  });
+
+  it('routes results to the viewer that sent the command, even with equal ids', () => {
+    const { relay, p, v } = ready();
+    const v2 = connectViewer(relay);
+    v2.conn.take();
+    v.send(prompt('same'));
+    v2.send(prompt('same', { text: 'other' }));
+    const cmds = p.conn.take<{ id: string; text: string }>();
+    expect(cmds.map((c) => c.text)).toEqual(['hello', 'other']);
+    p.send({ t: 'cmdResult', id: cmds[1].id, ok: true });
+    expect(v.conn.take()).toEqual([]);
+    expect(v2.conn.take()).toEqual([{ t: 'cmdResult', id: 'same', ok: true }]);
+    p.send({ t: 'cmdResult', id: cmds[0].id, ok: false, error: 'no' });
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'same', ok: false, error: 'no' }]);
+    expect(v2.conn.take()).toEqual([]);
+  });
+
+  it('sends a command only to the producer named, and accepts its result only from that producer', () => {
+    const { relay, p, v } = ready();
+    const q = connectProducer(relay, 'user_a', 'dev2', 'env9');
+    q.send({ t: 'session', session: session('s1') }); // same session id in another window
+    q.conn.take();
+    v.conn.take();
+    v.send(prompt('c1', { producerId: 'dev2:env9' }));
+    expect(p.conn.take()).toEqual([]);
+    const [cmd] = q.conn.take<{ id: string }>();
+    expect(cmd).toMatchObject({ t: 'cmd', sessionId: 's1' });
+    p.send({ t: 'cmdResult', id: cmd.id, ok: true }); // wrong producer: ignored
+    expect(v.conn.take()).toEqual([]);
+    q.send({ t: 'cmdResult', id: cmd.id, ok: true });
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c1', ok: true }]);
+  });
+});
+
+describe('sweep and invalid input', () => {
+  it('a sweep between a producer socket opening and its hello keeps the room', () => {
+    const { relay } = setup();
+    const conn = new FakeConn();
+    const link = relay.connectProducer('user_a', conn);
+    relay.sweep();
+    link.onMessage(JSON.stringify(hello()));
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error();
+    expect(snap.producers.map((p) => p.producerId)).toEqual(['dev1:env1']);
+  });
+
+  it('an invalid command is answered with ok:false', () => {
+    const { relay } = setup();
+    connectProducer(relay);
+    const v = connectViewer(relay);
+    v.conn.take();
+    v.send({ t: 'cmd', id: 'big', producerId: 'dev1:env1', sessionId: 's1', action: 'prompt', text: 'x'.repeat(70 * 1024) });
+    v.send({ t: 'cmd', id: 'bad', producerId: 'dev1:env1', sessionId: 's1', action: 'approve' });
+    expect(v.conn.take()).toMatchObject([
+      { t: 'cmdResult', id: 'big', ok: false },
+      { t: 'cmdResult', id: 'bad', ok: false },
+    ]);
+  });
+});
+
+describe('room isolation', () => {
+  it('keeps two users apart', () => {
+    const { relay } = setup();
+    const a = connectProducer(relay, 'user_a');
+    const b = connectProducer(relay, 'user_b'); // same producer id, different user
+    a.send({ t: 'session', session: session('sa') });
+    b.send({ t: 'session', session: session('sb') });
+    const va = connectViewer(relay, 'user_a');
+    const vb = connectViewer(relay, 'user_b');
+    const sa = va.conn.take()[0];
+    const sb = vb.conn.take()[0];
+    if (sa.t !== 'snapshot' || sb.t !== 'snapshot') throw new Error();
+    expect(sa.producers[0].sessions.map((s) => s.id)).toEqual(['sa']);
+    expect(sb.producers[0].sessions.map((s) => s.id)).toEqual(['sb']);
+
+    a.send({ t: 'items', sessionId: 'sa', items: [item(1)] });
+    expect(vb.conn.take()).toEqual([]);
+    expect(va.conn.take()).toHaveLength(1);
+
+    // Viewer B cannot reach A's session or producer.
+    a.conn.take();
+    b.conn.take();
+    vb.send({ t: 'cmd', id: 'x', producerId: 'dev1:env1', sessionId: 'sa', action: 'interrupt' });
+    expect(a.conn.take()).toEqual([]);
+    expect(b.conn.take()).toEqual([]);
+    expect(vb.conn.last()).toMatchObject({ t: 'cmdResult', id: 'x', ok: false });
+    vb.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'sa' });
+    expect(vb.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 'sa', items: [] });
+
+    vb.conn.take();
+    va.conn.take();
+    a.link.onClose();
+    expect(vb.conn.take()).toEqual([]);
+    expect(va.conn.take()).toEqual([{ t: 'offline', producerId: 'dev1:env1' }]);
+  });
+});

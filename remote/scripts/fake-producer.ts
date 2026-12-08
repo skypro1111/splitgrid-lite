@@ -1,0 +1,279 @@
+// Dev-only fake Lite: connects two synthetic windows to a local relay and plays made-up agent sessions, so the UI
+// can be checked without SplitGrid Lite. Needs the server running with NODE_ENV=development and DEV_FAKE_AUTH=1
+// (`DEV_FAKE_AUTH=1 npm run dev`), which accepts the `dev:<user>` bearer token used here.
+//
+//   npm run fake-producer                       # ws://localhost:3000, user dev-user
+//   RELAY_URL=ws://localhost:3100 npm run fake-producer
+//
+// Everything here is synthetic: no real transcripts, paths or user data.
+import WebSocket from 'ws';
+import type { Item, Pending, RelayCmd, Session, Workspace } from '../lib/protocol';
+
+if (process.env.NODE_ENV !== 'development') {
+  console.error('fake-producer runs only with NODE_ENV=development');
+  process.exit(1);
+}
+
+const RELAY = (process.env.RELAY_URL ?? 'ws://localhost:3000').replace(/\/$/, '');
+const USER = process.env.FAKE_USER ?? 'dev-user';
+const DEVICE_ID = 'demo-device-0001';
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+class FakeWindow {
+  ws: WebSocket | null = null;
+  sessions = new Map<string, Session>();
+  items = new Map<string, Item[]>();
+  workspaces: Workspace[] = [];
+  seq = new Map<string, number>();
+  constructor(
+    readonly envId: string,
+    readonly envName: string,
+    public control: boolean,
+  ) {}
+  get producerId() {
+    return `${DEVICE_ID}:${this.envId}`;
+  }
+
+  connect(): Promise<void> {
+    return new Promise((resolve) => {
+      const ws = new WebSocket(`${RELAY}/ws/producer`, { headers: { authorization: `Bearer dev:${USER}` } });
+      ws.on('open', () => {
+        this.ws = ws;
+        this.sendAll();
+        console.log(`[${this.envName}] connected`);
+        resolve();
+      });
+      ws.on('message', (data) => this.onCmd(JSON.parse(data.toString()) as RelayCmd));
+      ws.on('close', (code) => {
+        console.log(`[${this.envName}] closed ${code}; reconnecting in 2 s`);
+        this.ws = null;
+        setTimeout(() => void this.connect(), 2000);
+      });
+      ws.on('error', (e) => console.log(`[${this.envName}] ${e.message}`));
+    });
+  }
+
+  send(m: unknown) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m));
+  }
+
+  sendAll() {
+    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control });
+    this.send({ t: 'tree', workspaces: this.workspaces });
+    for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
+    for (const [sid, items] of this.items) this.send({ t: 'items', sessionId: sid, reset: true, items: items.slice(-300) });
+  }
+
+  setTree(workspaces: Workspace[]) {
+    this.workspaces = workspaces;
+    this.send({ t: 'tree', workspaces });
+  }
+
+  upsert(s: Session) {
+    this.sessions.set(s.id, s);
+    if (!this.items.has(s.id)) this.items.set(s.id, []);
+    this.send({ t: 'session', session: s });
+  }
+
+  patch(id: string, p: Partial<Session>) {
+    const s = this.sessions.get(id);
+    if (s) this.upsert({ ...s, ...p, updatedAt: Date.now() });
+  }
+
+  add(sessionId: string, it: Omit<Item, 'id' | 'seq'>) {
+    const seq = (this.seq.get(sessionId) ?? 0) + 1;
+    this.seq.set(sessionId, seq);
+    const item: Item = { id: `${sessionId}:${seq}`, seq, ts: Date.now(), ...it };
+    this.items.get(sessionId)?.push(item);
+    this.send({ t: 'items', sessionId, items: [item] });
+    return item;
+  }
+
+  gone(sessionId: string) {
+    this.sessions.delete(sessionId);
+    this.items.delete(sessionId);
+    this.send({ t: 'gone', sessionId });
+  }
+
+  setControl(c: boolean) {
+    this.control = c;
+    this.send({ t: 'control', control: c });
+  }
+
+  onCmd(cmd: RelayCmd) {
+    if (cmd.t !== 'cmd') return;
+    const s = this.sessions.get(cmd.sessionId);
+    if (!this.control || !s) {
+      this.send({ t: 'cmdResult', id: cmd.id, ok: false, error: !this.control ? 'control is off' : 'unknown session' });
+      return;
+    }
+    this.send({ t: 'cmdResult', id: cmd.id, ok: true });
+    if (cmd.action === 'interrupt') {
+      this.add(s.id, { kind: 'notice', text: 'Interrupted by user' });
+      this.patch(s.id, { state: 'ready', detail: 'Interrupted', pending: null });
+      return;
+    }
+    void this.reply(s.id, cmd.text);
+  }
+
+  async reply(sid: string, text: string) {
+    this.add(sid, { kind: 'user', text });
+    this.patch(sid, { state: 'working', detail: 'Thinking…', pending: null });
+    await sleep(900);
+    const call = this.add(sid, { kind: 'tool_call', callId: `echo-${Date.now()}`, tool: { name: 'Grep', summary: `"${text.slice(0, 24)}" in src/`, input: { pattern: text.slice(0, 24), path: 'src/' } } });
+    await sleep(700);
+    this.add(sid, { kind: 'tool_result', callId: call.callId, text: 'src/demo/widget.ts:12: // matched line (synthetic)\nsrc/demo/util.ts:40: // another synthetic match' });
+    await sleep(800);
+    this.add(sid, { kind: 'assistant', text: `Got it. You asked:\n\n> ${text.split('\n')[0].slice(0, 200)}\n\nThis is a **fake reply** from the dev producer. Two matches came back; nothing was changed.` });
+    this.patch(sid, { state: 'done', detail: 'Done' });
+  }
+}
+
+// ── synthetic content ─────────────────────────────────────────────────────
+
+const now = Date.now();
+const main = new FakeWindow('env-main', 'Main window', true);
+const side = new FakeWindow('env-side', 'Side project', false);
+
+const ws1 = 'ws-api';
+const ws2 = 'ws-site';
+const S_CLAUDE = 'demo-claude-0001';
+const S_OLD = 'demo-claude-0000';
+const S_CODEX = 'demo-codex-0001';
+const S_AGY = 'demo-agy-0001';
+
+function seed() {
+  main.workspaces = [
+    {
+      id: ws1,
+      name: 'demo-api',
+      cwd: '/tmp/demo-api',
+      panes: [
+        { id: 'pane-a', title: 'claude', sessionIds: [S_CLAUDE, S_OLD] },
+        { id: 'pane-b', title: 'codex', sessionIds: [S_CODEX] },
+      ],
+    },
+  ];
+  main.upsert({ id: S_OLD, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Rename the config loader', state: 'ended', startedAt: now - 3 * 3600e3, updatedAt: now - 2 * 3600e3, pending: null });
+  main.add(S_OLD, { kind: 'user', text: 'Rename `loadCfg` to `loadConfig` everywhere.' });
+  main.add(S_OLD, { kind: 'assistant', text: 'Renamed in 4 files. Tests pass.' });
+  main.add(S_OLD, { kind: 'notice', text: 'Session ended' });
+
+  main.upsert({ id: S_CODEX, paneId: 'pane-b', workspaceId: ws1, agent: 'codex', cwd: '/tmp/demo-api', title: 'Add a health endpoint', state: 'done', detail: 'Done', startedAt: now - 40 * 60e3, updatedAt: now - 30 * 60e3, pending: null });
+  main.add(S_CODEX, { kind: 'user', text: 'Add a `/healthz` endpoint that returns `{ ok: true }`.' });
+  const c = main.add(S_CODEX, { kind: 'tool_call', callId: 'cx1', tool: { name: 'apply_patch', summary: 'src/server.ts (+6)', input: { file: 'src/server.ts' } } });
+  main.add(S_CODEX, { kind: 'tool_result', callId: c.callId, text: 'Patched src/server.ts' });
+  main.add(S_CODEX, { kind: 'assistant', text: 'Added `GET /healthz`:\n\n```ts\napp.get("/healthz", () => ({ ok: true }));\n```' });
+
+  main.upsert({ id: S_CLAUDE, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Fix the flaky retry test', state: 'ready', startedAt: now - 60e3, updatedAt: now - 60e3, pending: null });
+
+  side.workspaces = [{ id: ws2, name: 'demo-site', panes: [{ id: 'pane-c', title: 'agy', sessionIds: [S_AGY] }] }];
+  const q: Pending = {
+    kind: 'question',
+    questions: [
+      {
+        header: 'Styling',
+        question: 'Which CSS approach should the landing page use?',
+        options: [
+          { label: 'Plain CSS modules', description: 'no extra dependency' },
+          { label: 'Tailwind', description: 'utility classes' },
+        ],
+      },
+    ],
+  };
+  side.upsert({ id: S_AGY, paneId: 'pane-c', workspaceId: ws2, agent: 'antigravity', title: 'Landing page draft', state: 'waiting', detail: 'Asking a question', startedAt: now - 15 * 60e3, updatedAt: now - 5 * 60e3, pending: q });
+  side.add(S_AGY, { kind: 'user', text: 'Draft a landing page for the demo product.' });
+  side.add(S_AGY, { kind: 'assistant', text: 'Before I start: one choice about styling.' });
+}
+
+// The main session: a scripted run that loops, with tool calls, markdown and a permission prompt.
+async function playClaude() {
+  const w = main;
+  const sid = S_CLAUDE;
+  const step = (ms: number) => sleep(ms);
+  for (;;) {
+    w.items.set(sid, []);
+    w.seq.set(sid, 0);
+    w.send({ t: 'items', sessionId: sid, reset: true, items: [] });
+    w.patch(sid, { state: 'working', detail: 'Reading files', pending: null });
+    w.add(sid, { kind: 'user', text: 'The `retry` test in `test/client.test.ts` fails about one run in five. Find out why and fix it.' });
+    await step(1200);
+    w.add(sid, { kind: 'assistant', text: "I'll look at the test and the retry helper first." });
+    const r1 = w.add(sid, { kind: 'tool_call', callId: 't1', tool: { name: 'Read', summary: 'test/client.test.ts', input: { file_path: 'test/client.test.ts' } } });
+    await step(900);
+    w.add(sid, { kind: 'tool_result', callId: r1.callId, text: "it('retries 3 times', async () => {\n  const start = Date.now();\n  await client.get('/flaky');\n  expect(Date.now() - start).toBeLessThan(300);\n});" });
+    const r2 = w.add(sid, { kind: 'tool_call', callId: 't2', tool: { name: 'Read', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts' } } });
+    await step(800);
+    w.add(sid, { kind: 'tool_result', callId: r2.callId, text: 'export async function retry(fn, n = 3) {\n  for (let i = 0; i < n; i++) {\n    try { return await fn(); } catch { await sleep(100 * 2 ** i); }\n  }\n}' });
+    await step(1000);
+    w.patch(sid, { detail: 'Running tests' });
+    const r3 = w.add(sid, { kind: 'tool_call', callId: 't3', tool: { name: 'Bash', summary: 'npm test -- client.test.ts', input: { command: 'npm test -- client.test.ts', description: 'Run the client tests' } } });
+    await step(2200);
+    w.add(sid, { kind: 'tool_result', callId: r3.callId, isError: true, text: 'FAIL test/client.test.ts\n  ✕ retries 3 times (412 ms)\n    Expected: < 300\n    Received:   412' });
+    await step(800);
+    w.add(sid, {
+      kind: 'assistant',
+      text: [
+        'Found it. The backoff is **exponential** (100, 200, 400 ms), but the test asserts a fixed time budget:',
+        '',
+        '| attempt | wait |',
+        '|--------:|-----:|',
+        '| 1 | 100 ms |',
+        '| 2 | 200 ms |',
+        '| 3 | 400 ms |',
+        '',
+        'When the fake server fails twice, the waits add up to 300 ms and the assertion races. I will inject a clock so the test does not depend on real time:',
+        '',
+        '```ts',
+        'export async function retry<T>(fn: () => Promise<T>, n = 3, wait = sleep): Promise<T> {',
+        '  let last: unknown;',
+        '  for (let i = 0; i < n; i++) {',
+        '    try { return await fn(); } catch (e) { last = e; await wait(100 * 2 ** i); }',
+        '  }',
+        '  throw last;',
+        '}',
+        '```',
+      ].join('\n'),
+    });
+    await step(1500);
+    w.patch(sid, { state: 'waiting', detail: 'Needs permission: Edit', pending: { kind: 'permission', tool: 'Edit', summary: 'Edit: src/retry.ts (+4 −3)' } });
+    await step(9000);
+    w.patch(sid, { state: 'working', detail: 'Editing', pending: null });
+    const r4 = w.add(sid, { kind: 'tool_call', callId: 't4', tool: { name: 'Edit', summary: 'src/retry.ts', input: { file_path: 'src/retry.ts', old_string: 'await sleep(', new_string: 'await wait(' } } });
+    await step(700);
+    w.add(sid, { kind: 'tool_result', callId: r4.callId, text: 'The file src/retry.ts has been updated.' });
+    const r5 = w.add(sid, { kind: 'tool_call', callId: 't5', tool: { name: 'Bash', summary: 'npm test', input: { command: 'npm test' } } });
+    await step(2500);
+    w.add(sid, { kind: 'tool_result', callId: r5.callId, text: ' ✓ test/client.test.ts (6 tests) 41 ms\n ✓ test/retry.test.ts (4 tests) 12 ms\n\n Test Files  2 passed (2)\n      Tests  10 passed (10)' });
+    w.add(sid, { kind: 'assistant', text: 'Fixed. `retry` now takes an injectable `wait`, and the test passes a no-op, so it no longer depends on timing. All 10 tests pass (ran it 20 times in a loop, no failures).' });
+    w.patch(sid, { state: 'done', detail: 'Done' });
+    await step(25000);
+  }
+}
+
+// Background churn so the tree's waiting counts and the control gate can be seen changing.
+async function churn() {
+  for (let i = 0; ; i++) {
+    await sleep(20000);
+    side.setControl(!side.control);
+    console.log(`[Side project] control ${side.control ? 'on' : 'off'}`);
+    if (i % 3 === 2) {
+      // A short-lived session appears and goes away again.
+      const id = `demo-tmp-${i}`;
+      main.setTree([{ ...main.workspaces[0], panes: [...main.workspaces[0].panes, { id: 'pane-t', title: 'scratch', sessionIds: [id] }] }]);
+      main.upsert({ id, paneId: 'pane-t', workspaceId: ws1, agent: 'claude', title: 'Scratch question', state: 'working', startedAt: Date.now(), updatedAt: Date.now(), pending: null });
+      main.add(id, { kind: 'user', text: 'What does `2 ** 10` evaluate to?' });
+      await sleep(3000);
+      main.add(id, { kind: 'assistant', text: '`1024`.' });
+      main.patch(id, { state: 'done' });
+      await sleep(8000);
+      main.gone(id);
+      main.setTree([{ ...main.workspaces[0], panes: main.workspaces[0].panes.filter((p) => p.id !== 'pane-t') }]);
+    }
+  }
+}
+
+seed();
+await Promise.all([main.connect(), side.connect()]);
+void playClaude();
+void churn();

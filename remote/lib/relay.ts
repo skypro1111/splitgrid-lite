@@ -1,0 +1,432 @@
+// Relay state machine for SplitGrid Remote (PROTOCOL.md). Transport-free: sockets are passed in as `Conn`s and
+// the clock is injectable, so the whole thing is unit tested without a network.
+import { randomUUID } from 'node:crypto';
+import { mergeItems } from './items';
+import {
+  BACKLOG_CAP,
+  MAX_FRAME_BYTES,
+  parseProducerMsg,
+  parseViewerMsg,
+  type FwdMsg,
+  type Hello,
+  type Item,
+  type ProducerState,
+  type RelayCmd,
+  type Session,
+  type ToViewer,
+  type ViewerCmd,
+  type Workspace,
+} from './protocol';
+
+export interface Conn {
+  send(data: string): void;
+  close(code: number, reason: string): void;
+}
+
+export interface RelayOptions {
+  now?: () => number;
+  newId?: () => string;
+  log?: (msg: string) => void;
+  /** How long an offline producer's last state is kept. */
+  offlineTtlMs?: number;
+  /** A forwarded command without a `cmdResult` fails after this long. */
+  cmdTimeoutMs?: number;
+  rateLimit?: { count: number; windowMs: number };
+  /** Byte budget of one outgoing backlog frame. */
+  backlogFrameBytes?: number;
+}
+
+/** Close codes the relay uses on its sockets. */
+export const CLOSE = {
+  replaced: 4000,
+  protocol: 4400,
+  unauthorized: 4401,
+  forbidden: 4403,
+} as const;
+
+interface ProducerRec {
+  hello: Hello;
+  control: boolean;
+  link: ProducerLink | null;
+  offlineSince: number | null;
+  workspaces: Workspace[];
+  sessions: Map<string, Session>;
+  items: Map<string, Item[]>;
+}
+
+interface PendingCmd {
+  viewer: ViewerLink;
+  viewerCmdId: string;
+  producerId: string;
+  deadline: number;
+}
+
+class Room {
+  readonly producers = new Map<string, ProducerRec>();
+  readonly viewers = new Set<ViewerLink>();
+  readonly pending = new Map<string, PendingCmd>();
+  /** Open producer sockets, counted before their hello so a sweep doesn't drop the room under them. */
+  readonly producerLinks = new Set<ProducerLink>();
+  get empty() {
+    return this.producers.size === 0 && this.viewers.size === 0 && this.producerLinks.size === 0;
+  }
+}
+
+export class ProducerLink {
+  rec: ProducerRec | null = null;
+  closed = false;
+  constructor(
+    private readonly relay: Relay,
+    readonly room: Room,
+    readonly conn: Conn,
+  ) {}
+  onMessage(raw: string) {
+    if (!this.closed) this.relay.producerMessage(this, raw);
+  }
+  onClose() {
+    if (this.closed) return;
+    this.closed = true;
+    this.relay.producerClosed(this);
+  }
+}
+
+export class ViewerLink {
+  closed = false;
+  readonly cmdTimes: number[] = [];
+  constructor(
+    private readonly relay: Relay,
+    readonly room: Room,
+    readonly conn: Conn,
+  ) {}
+  onMessage(raw: string) {
+    if (!this.closed) this.relay.viewerMessage(this, raw);
+  }
+  onClose() {
+    if (this.closed) return;
+    this.closed = true;
+    this.relay.viewerClosed(this);
+  }
+}
+
+const byteLength = (s: string) => Buffer.byteLength(s, 'utf8');
+
+export class Relay {
+  private readonly rooms = new Map<string, Room>();
+  private readonly now: () => number;
+  private readonly newId: () => string;
+  private readonly log: (msg: string) => void;
+  private readonly offlineTtlMs: number;
+  private readonly cmdTimeoutMs: number;
+  private readonly rate: { count: number; windowMs: number };
+  private readonly backlogFrameBytes: number;
+
+  constructor(opts: RelayOptions = {}) {
+    this.now = opts.now ?? Date.now;
+    this.newId = opts.newId ?? randomUUID;
+    this.log = opts.log ?? (() => {});
+    this.offlineTtlMs = opts.offlineTtlMs ?? 24 * 60 * 60 * 1000;
+    this.cmdTimeoutMs = opts.cmdTimeoutMs ?? 30_000;
+    this.rate = opts.rateLimit ?? { count: 10, windowMs: 10_000 };
+    this.backlogFrameBytes = opts.backlogFrameBytes ?? MAX_FRAME_BYTES - 64 * 1024;
+  }
+
+  private room(userId: string): Room {
+    let r = this.rooms.get(userId);
+    if (!r) {
+      r = new Room();
+      this.rooms.set(userId, r);
+    }
+    return r;
+  }
+
+  connectProducer(userId: string, conn: Conn): ProducerLink {
+    const room = this.room(userId);
+    const link = new ProducerLink(this, room, conn);
+    room.producerLinks.add(link);
+    return link;
+  }
+
+  connectViewer(userId: string, conn: Conn): ViewerLink {
+    const room = this.room(userId);
+    const v = new ViewerLink(this, room, conn);
+    room.viewers.add(v);
+    this.sendTo(v, { t: 'snapshot', producers: [...room.producers.values()].map(producerState) });
+    return v;
+  }
+
+  /** Drops producers offline past the TTL, fails timed-out commands, forgets empty rooms. Call periodically. */
+  sweep() {
+    const now = this.now();
+    for (const [userId, room] of this.rooms) {
+      for (const [pid, rec] of room.producers) {
+        if (rec.offlineSince !== null && now - rec.offlineSince >= this.offlineTtlMs) {
+          room.producers.delete(pid);
+          this.broadcast(room, { t: 'removed', producerId: pid });
+        }
+      }
+      for (const [cid, p] of room.pending) {
+        if (now >= p.deadline) {
+          room.pending.delete(cid);
+          this.sendTo(p.viewer, { t: 'cmdResult', id: p.viewerCmdId, ok: false, error: 'no answer from the window' });
+        }
+      }
+      if (room.empty) this.rooms.delete(userId);
+    }
+  }
+
+  stats() {
+    let producers = 0;
+    let online = 0;
+    let viewers = 0;
+    for (const r of this.rooms.values()) {
+      producers += r.producers.size;
+      viewers += r.viewers.size;
+      for (const p of r.producers.values()) if (p.link) online++;
+    }
+    return { rooms: this.rooms.size, producers, online, viewers };
+  }
+
+  // ── producers ─────────────────────────────────────────────────────────────
+
+  producerMessage(link: ProducerLink, raw: string) {
+    const parsed = parseProducerMsg(raw);
+    if (!parsed.ok) {
+      if (!link.rec && !parsed.ignore) return this.closeProducer(link, CLOSE.protocol, 'hello first');
+      if (!parsed.ignore) this.log(`producer: ${parsed.error}`);
+      return;
+    }
+    const msg = parsed.msg;
+    if (msg.t === 'hello') return this.hello(link, msg);
+    const rec = link.rec;
+    if (!rec) return this.closeProducer(link, CLOSE.protocol, 'hello first');
+    const room = link.room;
+    const pid = rec.hello.producerId;
+    switch (msg.t) {
+      case 'tree':
+        rec.workspaces = msg.workspaces;
+        return this.fwd(room, pid, msg);
+      case 'session':
+        rec.sessions.set(msg.session.id, msg.session);
+        return this.fwd(room, pid, msg);
+      case 'items': {
+        // Items for a session the producer has not announced are dropped (Lite sends `session` first).
+        if (!rec.sessions.has(msg.sessionId)) return;
+        const prev = msg.reset ? [] : (rec.items.get(msg.sessionId) ?? []);
+        rec.items.set(msg.sessionId, mergeItems(prev, msg.items, BACKLOG_CAP));
+        return this.fwd(room, pid, msg);
+      }
+      case 'gone':
+        rec.sessions.delete(msg.sessionId);
+        rec.items.delete(msg.sessionId);
+        return this.fwd(room, pid, msg);
+      case 'control':
+        rec.control = msg.control;
+        return this.fwd(room, pid, msg);
+      case 'cmdResult': {
+        const p = room.pending.get(msg.id);
+        // Only the producer the command went to may answer it.
+        if (!p || p.producerId !== pid) return;
+        room.pending.delete(msg.id);
+        const out: ToViewer = { t: 'cmdResult', id: p.viewerCmdId, ok: msg.ok };
+        if (msg.error !== undefined) out.error = msg.error;
+        return this.sendTo(p.viewer, out);
+      }
+    }
+  }
+
+  private hello(link: ProducerLink, msg: Hello) {
+    const room = link.room;
+    if (msg.producerId !== `${msg.deviceId}:${msg.envId}`) return this.closeProducer(link, CLOSE.protocol, 'producerId must be deviceId:envId');
+    if (link.rec) {
+      // A repeated hello on the same socket only refreshes the names and the control switch.
+      if (link.rec.hello.producerId !== msg.producerId) return this.closeProducer(link, CLOSE.protocol, 'producerId changed');
+      link.rec.hello = msg;
+      link.rec.control = msg.control;
+      return this.fwd(room, msg.producerId, msg);
+    }
+    let rec = room.producers.get(msg.producerId);
+    if (rec?.link && rec.link !== link) {
+      // Same window connected again (e.g. after a network change): the newer socket wins.
+      // Viewers see it go offline first, so they reset its sessions on the hello that follows.
+      const old = rec.link;
+      old.rec = null;
+      this.closeProducer(old, CLOSE.replaced, 'replaced by a newer connection');
+      this.broadcast(room, { t: 'offline', producerId: msg.producerId });
+    }
+    if (rec) this.failPending(room, msg.producerId, 'the window reconnected');
+    // A hello on a new connection starts the producer afresh: Lite re-sends tree, sessions and items next.
+    rec = {
+      hello: msg,
+      control: msg.control,
+      link,
+      offlineSince: null,
+      workspaces: [],
+      sessions: new Map(),
+      items: new Map(),
+    };
+    room.producers.set(msg.producerId, rec);
+    link.rec = rec;
+    this.fwd(room, msg.producerId, msg);
+  }
+
+  producerClosed(link: ProducerLink) {
+    link.room.producerLinks.delete(link);
+    const rec = link.rec;
+    link.rec = null;
+    // A socket that was replaced by a newer one no longer owns the producer.
+    if (!rec || rec.link !== link) return;
+    rec.link = null;
+    rec.offlineSince = this.now();
+    const room = link.room;
+    this.failPending(room, rec.hello.producerId, 'the window went offline');
+    this.broadcast(room, { t: 'offline', producerId: rec.hello.producerId });
+  }
+
+  private closeProducer(link: ProducerLink, code: number, reason: string) {
+    this.log(`producer closed: ${reason}`);
+    try {
+      link.conn.close(code, reason);
+    } catch {
+      /* already closed */
+    }
+    link.onClose();
+  }
+
+  private failPending(room: Room, producerId: string, error: string) {
+    for (const [cid, p] of room.pending) {
+      if (p.producerId !== producerId) continue;
+      room.pending.delete(cid);
+      this.sendTo(p.viewer, { t: 'cmdResult', id: p.viewerCmdId, ok: false, error });
+    }
+  }
+
+  // ── viewers ───────────────────────────────────────────────────────────────
+
+  viewerMessage(v: ViewerLink, raw: string) {
+    const parsed = parseViewerMsg(raw);
+    if (!parsed.ok) {
+      if (parsed.ignore) return;
+      this.log(`viewer: ${parsed.error}`);
+      // An invalid command still gets an answer, so the page doesn't wait forever.
+      const id = cmdIdOf(raw);
+      if (id) this.sendTo(v, { t: 'cmdResult', id, ok: false, error: parsed.error });
+      return;
+    }
+    const msg = parsed.msg;
+    if (msg.t === 'open') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec) return;
+      this.sendBacklog(v, msg.producerId, msg.sessionId, rec.items.get(msg.sessionId) ?? []);
+      return;
+    }
+    this.viewerCmd(v, msg);
+  }
+
+  private viewerCmd(v: ViewerLink, msg: ViewerCmd) {
+    const fail = (error: string) => this.sendTo(v, { t: 'cmdResult', id: msg.id, ok: false, error });
+    const now = this.now();
+    while (v.cmdTimes.length && now - v.cmdTimes[0] >= this.rate.windowMs) v.cmdTimes.shift();
+    if (v.cmdTimes.length >= this.rate.count) return fail('rate limited: too many commands, wait a few seconds');
+    v.cmdTimes.push(now);
+
+    const room = v.room;
+    const rec = room.producers.get(msg.producerId);
+    if (!rec) return fail('unknown window');
+    if (!rec.link) return fail('the window is offline');
+    if (!rec.control) return fail('control is off in this window');
+    if (!rec.sessions.has(msg.sessionId)) return fail('unknown session');
+    let out: RelayCmd;
+    const relayId = this.newId();
+    if (msg.action === 'prompt') {
+      const text = msg.text ?? '';
+      if (!text.trim()) return fail('empty prompt');
+      out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'prompt', text };
+    } else {
+      out = { t: 'cmd', id: relayId, sessionId: msg.sessionId, action: 'interrupt' };
+    }
+    room.pending.set(relayId, { viewer: v, viewerCmdId: msg.id, producerId: msg.producerId, deadline: now + this.cmdTimeoutMs });
+    try {
+      rec.link.conn.send(JSON.stringify(out));
+    } catch {
+      room.pending.delete(relayId);
+      fail('could not reach the window');
+    }
+  }
+
+  viewerClosed(v: ViewerLink) {
+    const room = v.room;
+    room.viewers.delete(v);
+    for (const [cid, p] of room.pending) if (p.viewer === v) room.pending.delete(cid);
+  }
+
+  private sendBacklog(v: ViewerLink, producerId: string, sessionId: string, items: Item[]) {
+    // Split so no frame passes the budget; the first frame replaces, the rest append.
+    let chunk: Item[] = [];
+    let size = 0;
+    let first = true;
+    const flush = () => {
+      const msg: ToViewer = { t: 'backlog', producerId, sessionId, items: chunk };
+      if (!first) msg.append = true;
+      this.sendTo(v, msg);
+      first = false;
+      chunk = [];
+      size = 0;
+    };
+    for (const it of items) {
+      const n = byteLength(JSON.stringify(it)) + 1;
+      if (chunk.length && size + n > this.backlogFrameBytes) flush();
+      chunk.push(it);
+      size += n;
+    }
+    if (chunk.length || first) flush();
+  }
+
+  // ── fan-out ───────────────────────────────────────────────────────────────
+
+  private fwd(room: Room, producerId: string, msg: FwdMsg) {
+    this.broadcast(room, { t: 'fwd', producerId, msg });
+  }
+
+  private broadcast(room: Room, msg: ToViewer) {
+    if (room.viewers.size === 0) return;
+    const data = JSON.stringify(msg);
+    for (const v of room.viewers) this.sendRaw(v, data);
+  }
+
+  private sendTo(v: ViewerLink, msg: ToViewer) {
+    this.sendRaw(v, JSON.stringify(msg));
+  }
+
+  private sendRaw(v: ViewerLink, data: string) {
+    if (v.closed) return;
+    try {
+      v.conn.send(data);
+    } catch {
+      /* socket closing; its close handler cleans up */
+    }
+  }
+}
+
+function cmdIdOf(raw: string): string | null {
+  try {
+    const m = JSON.parse(raw) as { t?: unknown; id?: unknown };
+    return m.t === 'cmd' && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= 128 ? m.id : null;
+  } catch {
+    return null;
+  }
+}
+
+function producerState(rec: ProducerRec): ProducerState {
+  const h = rec.hello;
+  return {
+    producerId: h.producerId,
+    deviceId: h.deviceId,
+    deviceName: h.deviceName,
+    envId: h.envId,
+    envName: h.envName,
+    online: rec.link !== null,
+    control: rec.control,
+    workspaces: rec.workspaces,
+    sessions: [...rec.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt),
+  };
+}
