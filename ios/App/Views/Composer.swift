@@ -79,31 +79,40 @@ struct Composer: View {
                     .background(RoundedRectangle(cornerRadius: 18).fill(Color.secondary.opacity(0.12)))
                     .onChange(of: draft) { _, _ in forced = false }
                     .accessibilityLabel("Prompt")
-                    Button {
-                        model.sendFromChat(.interrupt, sel)
-                    } label: {
-                        Image(systemName: "stop.fill").font(.body.weight(.bold)).frame(width: 36, height: 36)
-                            .foregroundStyle(working ? .white : .red)
-                            .background(Circle().fill(working ? Color.red : Color.red.opacity(0.15)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canControl)
-                    .accessibilityLabel("Interrupt (Esc)")
-                    Button(action: submit) {
-                        Group {
-                            if sending { ProgressView().tint(.white) } else { Image(systemName: "arrow.up").font(.body.weight(.bold)) }
+                    // One button: Stop while the agent works and nothing is typed, otherwise Send. Typing while it works
+                    // turns it into Send (the prompt queues in the agent); clearing the text brings Stop back.
+                    if working && jsTrim(draft).isEmpty && !sending {
+                        Button {
+                            model.sendFromChat(.interrupt, sel)
+                        } label: {
+                            Image(systemName: "stop.fill").font(.body.weight(.bold)).frame(width: 36, height: 36)
+                                .foregroundStyle(.white)
+                                .background(Circle().fill(canControl ? Color.red : Color.secondary.opacity(0.4)))
                         }
-                        .frame(width: 36, height: 36)
-                        .foregroundStyle(.white)
-                        .background(Circle().fill(canControl && !jsTrim(draft).isEmpty ? Color.accentColor : Color.secondary.opacity(0.4)))
+                        .buttonStyle(.plain)
+                        .disabled(!canControl)
+                        .accessibilityLabel("Stop")
+                        .accessibilityHint("Interrupts the agent, like Esc")
+                        .transition(.scale.combined(with: .opacity))
+                    } else {
+                        Button(action: submit) {
+                            Group {
+                                if sending { ProgressView().tint(.white) } else { Image(systemName: "arrow.up").font(.body.weight(.bold)) }
+                            }
+                            .frame(width: 36, height: 36)
+                            .foregroundStyle(.white)
+                            .background(Circle().fill(canControl && !jsTrim(draft).isEmpty ? Color.accentColor : Color.secondary.opacity(0.4)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canControl || jsTrim(draft).isEmpty)
+                        .accessibilityLabel("Send")
+                        .transition(.scale.combined(with: .opacity))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canControl || jsTrim(draft).isEmpty)
-                    .accessibilityLabel("Send")
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .animation(.snappy(duration: 0.2), value: working && jsTrim(draft).isEmpty)
         }
         .background(.bar)
         .onAppear {
