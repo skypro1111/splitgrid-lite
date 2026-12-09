@@ -57,7 +57,7 @@ struct MarkdownText: View {
     }
 }
 
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
     let item: Item
 
     var body: some View {
@@ -96,10 +96,12 @@ struct MessageRow: View {
 }
 
 /// A tool call and its result, folded to one line.
-struct ToolRow: View {
+struct ToolRow: View, Equatable {
     let call: Item?
     let result: Item?
     @State private var open = false
+
+    nonisolated static func == (a: ToolRow, b: ToolRow) -> Bool { a.call == b.call && a.result == b.result }
 
     var body: some View {
         let name = call?.tool?.name ?? "Tool result"

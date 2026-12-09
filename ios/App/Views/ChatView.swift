@@ -55,7 +55,10 @@ struct ChatBody: View {
 
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                // A plain VStack, not a LazyVStack: a lazy stack with a bottom anchor and scrollTo while the keyboard
+                // and the row count change sometimes left the chat blank until it was opened again. Rows are
+                // Equatable, so an update only redraws the rows that changed.
+                VStack(alignment: .leading, spacing: 14) {
                     ChatHeader(producer: producer, session: session, parent: parent, onOpen: open)
                     if !loaded && items == nil {
                         HStack { ProgressView(); Text("Loading…").foregroundStyle(.secondary) }.frame(maxWidth: .infinity)
@@ -64,8 +67,8 @@ struct ChatBody: View {
                     }
                     ForEach(rows) { row in
                         switch row {
-                        case .message(let it): MessageRow(item: it)
-                        case .tool(let call, let result): ToolRow(call: call, result: result)
+                        case .message(let it): MessageRow(item: it).equatable()
+                        case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
                         }
                     }
                     if working {
@@ -98,8 +101,9 @@ struct ChatBody: View {
                 atBottom = near
             }
             .onScrollPhaseChange { _, phase in if phase == .interacting { userScrolled = true } }
-            .onChange(of: rows.count) { _, _ in if !userScrolled { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: rows.last?.id) { _, _ in if atBottom { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } } }
+            // One pin per change of the end (a new row, or a longer last row), after layout, and only when the user is
+            // at the end or hasn't scrolled yet.
+            .onChange(of: rows.last) { _, _ in pin(proxy) }
             .onChange(of: sig) { _, _ in
                 // A pending form coming or going changes the height a lot; the lazy stack only settles a frame
                 // later, so pin to the end again after layout.
@@ -151,6 +155,14 @@ struct ChatBody: View {
             }
         }
         .onChange(of: sig) { _, _ in panelCmd = nil }
+    }
+
+    private func pin(_ proxy: ScrollViewProxy) {
+        guard atBottom || !userScrolled else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(30))
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
     }
 
     private func panelCmdId(_ sig: String) -> String?? {
