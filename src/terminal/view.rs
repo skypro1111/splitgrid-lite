@@ -432,12 +432,16 @@ impl TerminalView {
         };
         match ev {
             Event::Title(t) => {
-                self.title = t.into();
-                cx.emit(TerminalEvent::TitleChanged);
+                if self.title.as_ref() != t.as_str() {
+                    self.title = t.into();
+                    cx.emit(TerminalEvent::TitleChanged);
+                }
             }
             Event::ResetTitle => {
-                self.title = "shell".into();
-                cx.emit(TerminalEvent::TitleChanged);
+                if self.title.as_ref() != "shell" {
+                    self.title = "shell".into();
+                    cx.emit(TerminalEvent::TitleChanged);
+                }
             }
             // Replies the terminal owes the program (DA, DSR, colour queries…).
             Event::PtyWrite(s) => self.terminal.write(s.into_bytes()),

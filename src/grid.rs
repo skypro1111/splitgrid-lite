@@ -117,26 +117,21 @@ impl AppView {
                     }])
                     .child(self.render_pane(&id, true, window, cx))
                     .child(
-                        // The purple frame breathes (opacity 0.55 ↔ 1 over 3.4s), as in Electron,
-                        // with a glow inward (the lifted box clips anything outside it).
+                        // Static glowing purple frame around the lifted focus-mode pane
+                        // (avoids 60–120fps continuous blur-shadow redraws of the whole window).
                         div()
                             .absolute()
                             .inset_0()
                             .rounded(px(8.))
                             .border(px(2.))
-                            .border_color(hexa(0xb98aec, 1.))
+                            .border_color(hexa(0xb98aec, 0.85))
                             .shadow(vec![BoxShadow {
-                                color: c(hexa(0xb082e2, 0.55)),
+                                color: c(hexa(0xb082e2, 0.45)),
                                 offset: point(px(0.), px(0.)),
                                 blur_radius: px(18.),
                                 spread_radius: px(1.),
                                 inset: true,
-                            }])
-                            .with_animation(
-                                "focus-glow",
-                                Animation::new(std::time::Duration::from_millis(3400)).repeat(),
-                                |d, t| d.opacity(0.55 + 0.45 * (1. - (t * std::f32::consts::TAU).cos()) / 2.),
-                            ),
+                            }]),
                     );
                 let lifted = match (clip, size) {
                     // Content pinned at full size; the clipping box moves over it.

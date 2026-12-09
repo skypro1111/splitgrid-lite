@@ -42,16 +42,15 @@ const DONE_VIEWED: Rgba = hex(0x5e7a73);
 const DONE_UNVIEWED_BG: Rgba = hexa(0x15ac91, 0.16);
 
 /// "Working ··", "Waiting", "Done!" after a terminal's name.
-fn activity_label(id: &str, kind: Kind, unviewed: bool) -> AnyElement {
+const WORKING_FRAMES: [&str; 3] = ["Working ·  ", "Working ·· ", "Working ···"];
+const WORKING_DOT_INTERVAL: Duration = Duration::from_millis(467);
+
+fn activity_label(kind: Kind, unviewed: bool, working_step: usize) -> AnyElement {
     let label = div().flex_none().font_weight(if kind == Kind::Done && unviewed { FontWeight::BOLD } else { FontWeight::MEDIUM });
     match kind {
-        // The dots step · ·· ··· every 1.4s / 3, like the CSS animation.
-        Kind::Working => label
-            .text_color(WORKING)
-            .with_animation(SharedString::from(format!("working-{id}")), Animation::new(Duration::from_millis(1400)).repeat(), |d, t| {
-                d.child(["Working ·  ", "Working ·· ", "Working ···"][((t * 3.) as usize).min(2)])
-            })
-            .into_any_element(),
+        // The dots step · ·· ··· every ~467ms (1.4s / 3) via a discrete timer
+        // instead of a continuous 60–120fps Animation::repeat().
+        Kind::Working => label.text_color(WORKING).child(WORKING_FRAMES[working_step % WORKING_FRAMES.len()]).into_any_element(),
         Kind::Waiting => label.text_color(WAITING).child("Waiting").into_any_element(),
         Kind::Done => label.text_color(if unviewed { DONE_UNVIEWED } else { DONE_VIEWED }).child("Done!").into_any_element(),
     }
@@ -89,6 +88,7 @@ impl AppView {
 
     pub(crate) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let collapsed = self.settings.sidebar_collapsed;
+        self.sync_working_tick(collapsed, cx);
         let width = self.sidebar_current_width();
         self.settle_ws_sort(window, cx);
         if let Some((_, start)) = self.sidebar_anim {
@@ -137,6 +137,39 @@ impl AppView {
                 )
             })
             .into_any_element()
+    }
+
+    /// Run a discrete ~467ms timer only while the expanded sidebar has a visible
+    /// `Working` row, avoiding 60–120fps full-window redraws.
+    fn sync_working_tick(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        let active = !collapsed && self.attention.kinds.values().any(|k| *k == Kind::Working);
+        if !active {
+            self.working_tick = None;
+            return;
+        }
+        if self.working_tick.is_some() {
+            return;
+        }
+        self.working_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WORKING_DOT_INTERVAL).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let still = !this.settings.sidebar_collapsed && this.attention.kinds.values().any(|k| *k == Kind::Working);
+                        if still {
+                            this.working_step = (this.working_step + 1) % WORKING_FRAMES.len();
+                            cx.notify();
+                        } else {
+                            this.working_tick = None;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     fn render_sidebar_header(&self, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -377,7 +410,7 @@ impl AppView {
                     .child(div().size(px(5.)).flex_none().rounded_full().bg(dot))
                     .child(div().min_w_0().truncate().child(label.clone()))
                     .children(self.render_ports_button(&c.id, &label, cx))
-                    .when_some(activity, |d, (kind, unviewed)| d.child(activity_label(&c.id, kind, unviewed)))
+                    .when_some(activity, |d, (kind, unviewed)| d.child(activity_label(kind, unviewed, self.working_step)))
                     .into_any_element()
             })
             .collect();

@@ -281,6 +281,9 @@ pub struct AppView {
     pub(crate) agent: Option<Rc<crate::agent::AgentConfig>>,
     /// Agent terminals' Working / Waiting / Done, and what the user hasn't seen yet.
     pub(crate) attention: crate::agent::attention::Attention,
+    /// Discrete dot frame (`0..3`) and ~467ms timer for sidebar `Working` indicators.
+    pub(crate) working_step: usize,
+    pub(crate) working_tick: Option<Task<()>>,
     /// Terminals waiting for Claude's usage limit to reset (crate::agent::limit): the
     /// timer that types `continue`, dropped (cancelled) when the user goes on first.
     pub(crate) limit_waits: HashMap<String, Task<()>>,
@@ -472,6 +475,8 @@ impl AppView {
             manager: Default::default(),
             agent: shared.agent.clone(),
             attention: Default::default(),
+            working_step: 0,
+            working_tick: None,
             limit_waits: HashMap::new(),
             limit_answered: HashMap::new(),
             app_settings_seen: None,
@@ -1324,7 +1329,9 @@ impl AppView {
         let pane_id = id.clone();
         let subscription = cx.subscribe(&view, move |this, _, ev: &TerminalEvent, cx| match ev {
             TerminalEvent::Exited => this.close_pane(&pane_id, cx),
-            TerminalEvent::TitleChanged => cx.notify(),
+            // TerminalView.title is not rendered by AppView; ignore OSC title spinners
+            // (e.g. Claude Code's ~10Hz Braille title updates) to avoid wasted redraws.
+            TerminalEvent::TitleChanged => {}
             TerminalEvent::Remote(status) => this.on_remote_status(&pane_id, status.clone(), cx),
             TerminalEvent::Command(command) => this.record_recent_command(command, cx),
             TerminalEvent::OpenLink(target) => this.open_link(target.clone(), cx),
