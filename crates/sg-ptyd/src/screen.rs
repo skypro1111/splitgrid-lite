@@ -161,13 +161,16 @@ pub fn render_styled(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> V
             if f.contains(Flags::HIDDEN) {
                 fg = bg.unwrap_or(BACKGROUND);
             }
-            let mut ch = String::new();
-            ch.push(cell.c);
-            if let Some(zw) = cell.zerowidth() {
-                ch.extend(zw.iter());
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            struct RunStyle {
+                fg: u32,
+                bg: Option<u32>,
+                bold: bool,
+                italic: bool,
+                underline: bool,
+                strike: bool,
             }
-            let style = Run {
-                text: String::new(),
+            let style = RunStyle {
                 fg,
                 bg,
                 bold,
@@ -175,9 +178,30 @@ pub fn render_styled(bytes: &[u8], cols: u16, rows: u16, scrollback: usize) -> V
                 underline: f.intersects(Flags::ALL_UNDERLINES),
                 strike: f.contains(Flags::STRIKEOUT),
             };
-            match runs.last_mut() {
-                Some(r) if Run { text: String::new(), ..r.clone() } == style => r.text.push_str(&ch),
-                _ => runs.push(Run { text: ch, ..style }),
+            let matches_last = runs.last().is_some_and(|r| {
+                RunStyle { fg: r.fg, bg: r.bg, bold: r.bold, italic: r.italic, underline: r.underline, strike: r.strike } == style
+            });
+            if matches_last {
+                let r = runs.last_mut().expect("checked");
+                r.text.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    r.text.extend(zw.iter());
+                }
+            } else {
+                let mut text = String::new();
+                text.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    text.extend(zw.iter());
+                }
+                runs.push(Run {
+                    text,
+                    fg: style.fg,
+                    bg: style.bg,
+                    bold: style.bold,
+                    italic: style.italic,
+                    underline: style.underline,
+                    strike: style.strike,
+                });
             }
         }
         // Trailing default-background blanks carry nothing.

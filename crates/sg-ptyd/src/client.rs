@@ -1,6 +1,6 @@
 //! A blocking client for one session daemon.
 
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,9 @@ pub fn is_gone(e: &io::Error) -> bool {
 pub struct Conn {
     stream: UnixStream,
     dec: Decoder,
+    read_buf: Vec<u8>,
+    /// True until `attach()` receives the PTY master fd; afterwards plain `read(2)` suffices.
+    expect_fds: bool,
     fds: Vec<OwnedFd>,
     /// The agreed protocol version.
     pub version: u16,
@@ -44,6 +47,7 @@ fn open(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
     if uid != crate::sys::euid() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("session socket owned by uid {uid}")));
     }
+    crate::sys::tune_unix_socket(stream.as_raw_fd());
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
@@ -59,7 +63,7 @@ impl Conn {
     pub fn connect_with(socket: &Path, timeout: Duration, versions: (u16, u16)) -> io::Result<Self> {
         let mut stream = open(socket, timeout)?;
         stream.write_all(&proto::hello(versions.0, versions.1))?;
-        let mut conn = Self { stream, dec: Decoder::default(), fds: Vec::new(), version: 0, pid: 0 };
+        let mut conn = Self { stream, dec: Decoder::default(), read_buf: vec![0u8; 64 * 1024], expect_fds: true, fds: Vec::new(), version: 0, pid: 0 };
         match conn.recv()? {
             Some((kind::HELLO_OK, p)) => {
                 let (version, pid) = proto::parse_hello_ok(&p)?;
@@ -95,13 +99,17 @@ impl Conn {
             if let Some(f) = self.dec.next_frame()? {
                 return Ok(Some(f));
             }
-            let mut buf = vec![0u8; 64 * 1024];
-            let (n, fds) = crate::sys::recv_with_fds(self.stream.as_raw_fd(), &mut buf)?;
-            self.fds.extend(fds);
+            let n = if self.expect_fds {
+                let (n, fds) = crate::sys::recv_with_fds(self.stream.as_raw_fd(), &mut self.read_buf)?;
+                self.fds.extend(fds);
+                n
+            } else {
+                self.stream.read(&mut self.read_buf)?
+            };
             if n == 0 {
                 return Ok(None);
             }
-            self.dec.push(&buf[..n]);
+            self.dec.push(&self.read_buf[..n]);
         }
     }
 
@@ -137,6 +145,7 @@ impl Conn {
         let (size, pid) = proto::parse_attached(&p)?;
         let master = self.fds.pop();
         self.fds.clear();
+        self.expect_fds = false;
         Ok(Attached { size, pid, master })
     }
 

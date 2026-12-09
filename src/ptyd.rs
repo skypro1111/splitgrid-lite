@@ -177,10 +177,33 @@ impl Drop for Session {
 
 fn read_loop(mut conn: Conn, socket: &Path, term: SharedTerm, listener: Listener, replaying: Arc<AtomicBool>, detaching: Arc<AtomicBool>) {
     let mut parser: Processor = Processor::new();
+    let mut pending: Option<(u8, Vec<u8>)> = None;
     loop {
-        match conn.recv() {
+        let next = match pending.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => conn.recv(),
+        };
+        match next {
             Ok(Some((kind::OUTPUT, p))) => {
-                parser.advance(&mut *term.lock(), &p);
+                // Coalesce consecutive buffered OUTPUT frames under one bounded
+                // `Term` lock batch (up to 256 KiB) before waking the UI once.
+                let mut guard = term.lock();
+                parser.advance(&mut *guard, &p);
+                let mut batch_bytes = p.len();
+                while batch_bytes < 256 * 1024 {
+                    match conn.try_next_buffered() {
+                        Ok(Some((kind::OUTPUT, more))) => {
+                            batch_bytes += more.len();
+                            parser.advance(&mut *guard, &more);
+                        }
+                        Ok(Some(other)) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                drop(guard);
                 if !replaying.load(Ordering::Relaxed) {
                     listener.send_event(Event::Wakeup);
                 }

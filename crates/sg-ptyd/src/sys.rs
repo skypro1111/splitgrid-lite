@@ -19,13 +19,27 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Enlarge the Unix stream socket send/receive buffers (macOS defaults to 8 KiB,
+/// which causes severe backpressure and small-read churn under high PTY throughput).
+pub fn tune_unix_socket(fd: RawFd) {
+    for &size in &[512 * 1024i32, 256 * 1024i32] {
+        // SAFETY: plain setsockopt with a stack i32 on a valid socket fd.
+        let r1 = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const size).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
+        let r2 = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const size).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
+        if r1 == 0 && r2 == 0 {
+            return;
+        }
+    }
+}
+
 /// Send `data` with `fd` attached (SCM_RIGHTS). Returns the bytes sent.
 pub fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> io::Result<usize> {
     // SAFETY: the control buffer is sized with CMSG_SPACE for one fd and
     // aligned for cmsghdr; every pointer stays inside the buffers below.
     unsafe {
         let space = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize;
-        let mut cbuf = vec![0u64; space.div_ceil(8)];
+        let mut cbuf = [0u64; 16];
+        debug_assert!(space <= std::mem::size_of_val(&cbuf));
         let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -48,7 +62,8 @@ pub fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<Owne
     // SAFETY: as in send_with_fd; received fds are taken into OwnedFd once each.
     unsafe {
         let space = libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) as usize;
-        let mut cbuf = vec![0u64; space.div_ceil(8)];
+        let mut cbuf = [0u64; 16];
+        debug_assert!(space <= std::mem::size_of_val(&cbuf));
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -137,7 +152,21 @@ pub fn set_nonblocking(fd: RawFd, on: bool) {
 /// Close every fd from 3 up: a daemon must not keep whatever its launcher
 /// leaked (sockets, pipes) open for the life of the session.
 pub fn close_inherited_fds() {
-    // SAFETY: called first thing in the daemon, before it opens anything.
+    // Prefer `/dev/fd` so startup only closes actually open descriptors instead
+    // of issuing up to 65,533 `close(2)` syscalls.
+    if let Ok(entries) = std::fs::read_dir("/dev/fd") {
+        let fds: Vec<RawFd> = entries
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+            .filter(|&fd| fd >= 3)
+            .collect();
+        // `entries` is dropped above, closing its own directory fd first.
+        for fd in fds {
+            // SAFETY: called first thing in the daemon, before it opens anything.
+            unsafe { libc::close(fd) };
+        }
+        return;
+    }
+    // SAFETY: fallback when `/dev/fd` is unavailable.
     unsafe {
         let max = libc::getdtablesize().clamp(256, 65536);
         for fd in 3..max {
