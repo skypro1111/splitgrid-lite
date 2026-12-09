@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -74,6 +75,9 @@ pub(super) struct Native {
     webview: wry::WebView,
     wk: Retained<WryWebView>,
     monitor: Option<Retained<AnyObject>>,
+    key_monitor: Option<Retained<AnyObject>>,
+    /// gpui's focus is on this pane (its page or toolbar handle), as the pane last said.
+    page_focused: Rc<Cell<bool>>,
     /// Allowed on screen by the app (right workspace, nothing over it).
     shown: Cell<bool>,
     /// The pane's laid-out size in points (top-left origin), for `viewport`.
@@ -154,15 +158,34 @@ impl Native {
         let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
         let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
 
+        // Keys: the page must not keep AppKit's first responder while gpui's focus is on another pane. If it does
+        // (it took it while focus was moving elsewhere), the keyboard is split: keys the page ignores (letters)
+        // bubble up to gpui's view and reach the focused terminal, while the ones it uses (space scrolls,
+        // backspace, arrows) are eaten. Hand the keyboard back before the key is dispatched, so this key already
+        // goes to gpui's view.
+        let page_focused = Rc::new(Cell::new(false));
+        let (weak, focused) = (Weak::from_retained(&wk), page_focused.clone());
+        let key_block = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
+            if !focused.get()
+                && let Some(wk) = weak.load()
+            {
+                give_back_keyboard(&wk, unsafe { ev.as_ref() }, mtm);
+            }
+            ev.as_ptr()
+        });
+        let key_monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &key_block) };
+
         Ok(Self {
             webview,
             wk,
             monitor,
+            key_monitor,
+            page_focused,
             shown: Cell::new(false),
             size: Cell::new(initial),
             alpha: Cell::new(1.),
             destroyed: Cell::new(false),
-            _keep: RefCell::new(vec![Box::new(block)]),
+            _keep: RefCell::new(vec![Box::new(block), Box::new(key_block)]),
         })
     }
 
@@ -245,6 +268,14 @@ impl Native {
         match responder.downcast::<NSView>() {
             Ok(view) => view.isDescendantOf(&self.wk),
             Err(_) => false,
+        }
+    }
+
+    /// Whether gpui's focus is on this pane; while it isn't, the page never keeps the keyboard.
+    pub fn set_page_focused(&self, focused: bool) {
+        self.page_focused.set(focused);
+        if !focused {
+            self.release_keyboard();
         }
     }
 
@@ -434,6 +465,9 @@ impl Native {
         if let Some(monitor) = &self.monitor {
             unsafe { NSEvent::removeMonitor(monitor) };
         }
+        if let Some(monitor) = &self.key_monitor {
+            unsafe { NSEvent::removeMonitor(monitor) };
+        }
         self.wk.setHidden(true);
         self.wk.removeFromSuperview();
     }
@@ -442,6 +476,22 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         self.destroy();
+    }
+}
+
+/// A key for this window while the page holds the keyboard but gpui's focus is elsewhere: gpui's view takes it back.
+fn give_back_keyboard(wk: &WryWebView, event: &NSEvent, mtm: MainThreadMarker) {
+    let (Some(window), Some(event_window)) = (wk.window(), event.window(mtm)) else { return };
+    if !std::ptr::eq(&*window, &*event_window) {
+        return;
+    }
+    if let Some(responder) = window.firstResponder()
+        && let Ok(view) = responder.downcast::<NSView>()
+        && view.isDescendantOf(wk)
+        && let Some(parent) = unsafe { wk.superview() }
+    {
+        log::info!("browser: the page held the keyboard while another pane had focus; gave it back");
+        window.makeFirstResponder(Some(&parent));
     }
 }
 
