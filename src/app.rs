@@ -264,8 +264,8 @@ pub struct AppView {
     pub(crate) sync_settings: Option<crate::sync_settings::SyncSettingsUi>,
     pub(crate) sftp_panes: HashMap<String, (Entity<crate::sftp_pane::SftpPane>, Subscription)>,
     pub(crate) ide_panes: HashMap<String, (Entity<crate::ide::IdePane>, Subscription)>,
-    /// What each IDE pane was last told about its workspace's sync (push_ide_sync).
-    pub(crate) ide_sync_seen: HashMap<String, (bool, Option<serde_json::Value>)>,
+    /// The last `sftp_sync::sync_rev()` pushed to each IDE pane (push_ide_sync).
+    pub(crate) ide_sync_seen: HashMap<String, u64>,
     /// A running IDE push / pull per IDE pane: its cancel flag.
     pub(crate) ide_sftp_runs: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) sql_panes: HashMap<String, (Entity<crate::sql_pane::SqlPane>, Subscription)>,
@@ -1838,6 +1838,7 @@ fn load_state(store: &Store, env: &str) -> WorkspaceState {
         state.workspaces.push(Workspace::new("Workspace 1", None));
     }
     state.normalize();
+    crate::sftp_sync::bump_sync_rev();
     state
 }
 

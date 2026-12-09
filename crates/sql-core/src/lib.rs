@@ -99,10 +99,13 @@ impl Value {
             Value::Int(i) => i.to_string(),
             Value::Float(f) => f.to_string(),
             Value::Bytes(b) => {
-                let mut s = String::with_capacity(2 + b.len() * 2);
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let shown = b.len().min(64);
+                let mut s = String::with_capacity(2 + shown * 2 + if b.len() > 64 { 3 } else { 0 });
                 s.push_str("0x");
-                for byte in b.iter().take(64) {
-                    s.push_str(&format!("{byte:02x}"));
+                for &byte in &b[..shown] {
+                    s.push(HEX[(byte >> 4) as usize] as char);
+                    s.push(HEX[(byte & 0x0f) as usize] as char);
                 }
                 if b.len() > 64 {
                     s.push('…');

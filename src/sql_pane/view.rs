@@ -600,8 +600,8 @@ impl SqlPane {
     }
 
     fn render_value_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let cell = self.selected_cell(cx);
-        let editable = cell.as_ref().is_some_and(|c| c.4);
+        let cell = self.selected_cell_meta(cx);
+        let editable = cell.is_some_and(|c| c.4);
         let header = div()
             .h(px(TAB_BAR_H))
             .flex_none()
@@ -613,7 +613,7 @@ impl SqlPane {
             .border_color(border())
             .bg(ui::BG_BAR)
             .child(div().flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).child("Value"))
-            .when_some(cell.as_ref().filter(|c| c.3.is_null()), |d, _| d.child(muted("NULL")))
+            .when(cell.is_some_and(|c| c.3), |d| d.child(muted("NULL")))
             .when(editable, |d| d.child(ui::button("sql-value-apply", "Apply").on_click(cx.listener(|this, _, _, cx| this.apply_value(cx)))));
         let body: AnyElement = match &self.value_editor {
             Some((_, editor)) => Editor::new(editor).appearance(false).bordered(false).font_family(crate::theme::fonts().editor).text_size(px(crate::theme::fonts().editor_size - 1.)).size_full().into_any_element(),

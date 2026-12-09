@@ -652,7 +652,7 @@ impl AppView {
         let env_popover = self.popover.as_ref().is_some_and(|p| p.kind == PopoverKind::EnvTodos);
         let cmds_popover = self.popover.as_ref().is_some_and(|p| p.kind == PopoverKind::Commands);
         let prompts_popover = self.popover.as_ref().is_some_and(|p| p.kind == PopoverKind::Prompts);
-        let (fav_count, prompt_count) = (self.command_favorite_count(), self.env_prompts().len());
+        let (fav_count, prompt_count) = (self.command_favorite_count(), self.env_prompt_count());
         let sidebar_w = px(if collapsed { SIDEBAR_COLLAPSED } else { self.settings.sidebar_width });
 
         let button = |id: &'static str, icon_name: &'static str, label: &'static str, open: bool| {

@@ -291,6 +291,9 @@ pub struct SqlPane {
     value_editor: Option<((u64, usize, usize), Entity<EditorState>)>,
     /// Batches an agent (sg-sql) waits on.
     agent_waits: HashMap<u64, agent::AgentWait>,
+    /// Debounced persistence of SQL console edits so typing doesn't trigger
+    /// root `AppView::changed()` + full tree rebuilds on every keystroke.
+    persist_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -315,11 +318,9 @@ impl SqlPane {
             e
         });
         let running_mark = editor.update(cx, |e, cx| e.create_range_decorations_collection(Vec::new(), cx));
-        let subs = vec![cx.subscribe(&editor, |this, ed, ev: &InputEvent, cx| {
+        let subs = vec![cx.subscribe(&editor, |this, _ed, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                let text = ed.read(cx).value().to_string();
-                state::set_console_text(&mut this.state, &text);
-                this.persist(cx);
+                this.schedule_console_persist(cx);
             }
         })];
         let tree_w = state::size(&state, "treeWidth").unwrap_or(TREE_W);
@@ -386,6 +387,7 @@ impl SqlPane {
             value_panel: false,
             value_editor: None,
             agent_waits: HashMap::new(),
+            persist_task: None,
             _subs: subs,
         };
         // Restored: reconnect the active connection (to the database it was on).
@@ -404,7 +406,22 @@ impl SqlPane {
         }
     }
 
+    fn schedule_console_persist(&mut self, cx: &mut Context<Self>) {
+        self.persist_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.persist_task = None;
+                let text = this.editor.read(cx).value().to_string();
+                state::set_console_text(&mut this.state, &text);
+                this.persist(cx);
+            });
+        }));
+    }
+
     fn persist(&mut self, cx: &mut Context<Self>) {
+        self.persist_task = None;
+        let text = self.editor.read(cx).value().to_string();
+        state::set_console_text(&mut self.state, &text);
         state::set_size(&mut self.state, "treeWidth", self.tree_w);
         state::set_size(&mut self.state, "editorHeight", self.editor_h);
         state::set_tree_expanded(&mut self.state, &self.tree.expanded);
@@ -1092,22 +1109,22 @@ impl SqlPane {
 
     // ── Value panel ─────────────────────────────────────────────────────────
 
-    /// The selected cell of the active result: (tab, row, col, value, editable).
-    fn selected_cell(&self, cx: &App) -> Option<(u64, usize, usize, Value, bool)> {
+    /// Lightweight metadata of the selected cell without cloning `Value`: (tab, row, col, is_null, editable).
+    fn selected_cell_meta(&self, cx: &App) -> Option<(u64, usize, usize, bool, bool)> {
         let (id, grid) = self.active_grid()?;
         let g = grid.read(cx);
         let (row, col) = g.selected()?;
-        let value = g.cell(row, col)?.clone();
+        let is_null = g.cell(row, col)?.is_null();
         let editable = self.tabs.iter().find(|t| t.id == id).and_then(ResultTab::grid).and_then(|t| t.editable.as_ref()).is_some_and(|s| s.column_map.get(col).is_some_and(Option::is_some));
-        Some((id, row, col, value, editable))
+        Some((id, row, col, is_null, editable))
     }
 
-    /// Keep the value panel's editor on the selected cell.
+    /// Keep the value panel's editor on the selected cell (without cloning `Value` on unchanged frames).
     fn sync_value_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.value_panel {
             return;
         }
-        let Some((tab, row, col, value, editable)) = self.selected_cell(cx) else {
+        let Some((tab, row, col, _, editable)) = self.selected_cell_meta(cx) else {
             self.value_editor = None;
             return;
         };
@@ -1115,7 +1132,8 @@ impl SqlPane {
         if self.value_editor.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let (text, lang) = value_text(&value);
+        let Some((_, grid)) = self.active_grid() else { return };
+        let Some((text, lang)) = grid.read(cx).cell(row, col).map(value_text) else { return };
         let editor = cx.new(|cx| {
             let mut e = EditorState::new(window, cx).language(lang).soft_wrap(true).default_value(text);
             e.set_readonly(!editable, cx);

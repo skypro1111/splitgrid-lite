@@ -430,13 +430,20 @@ impl IdePane {
         let sub = cx.subscribe_in(&editor, window, move |this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = ed.read(cx).text();
+                let mut state_changed = false;
                 if let Some(t) = this.tabs.iter_mut().find(|t| t.path == tab_path) {
                     // No copy of the text per keystroke: length first, then the ropes.
-                    t.dirty = text.len() != t.saved.len() || *text != t.saved;
-                    // Editing pins a preview tab.
-                    t.preview = false;
+                    let dirty = text.len() != t.saved.len() || *text != t.saved;
+                    if dirty != t.dirty || t.preview {
+                        t.dirty = dirty;
+                        // Editing pins a preview tab.
+                        t.preview = false;
+                        state_changed = true;
+                    }
                 }
-                this.changed(cx);
+                if state_changed {
+                    this.changed(cx);
+                }
             }
             cx.emit(IdeEvent::Cursor);
         });

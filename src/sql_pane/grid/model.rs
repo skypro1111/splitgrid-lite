@@ -370,8 +370,91 @@ pub fn cell_text(v: &Value) -> String {
     let one_line = |s: &str| s.chars().filter(|&c| c != '\r').take(MAX_CELL_CHARS).map(|c| if c == '\n' { '⏎' } else if c == '\t' { ' ' } else { c }).collect();
     match v {
         Value::Text(s) | Value::Other(s) | Value::Decimal(s) | Value::Uuid(s) | Value::Date(s) | Value::Time(s) | Value::Timestamp(s) => one_line(s),
-        Value::Json(j) => one_line(&j.to_string()),
+        Value::Json(j) => {
+            let mut out = String::with_capacity(MAX_CELL_CHARS.min(128));
+            let mut rem = MAX_CELL_CHARS;
+            write_json_preview(j, &mut out, &mut rem);
+            out
+        }
         v => v.display(),
+    }
+}
+
+/// Bounded JSON preview writer: emits at most `rem` characters directly from a
+/// `serde_json::Value` tree without serializing multi-MB JSONB values per frame.
+fn write_json_preview(v: &serde_json::Value, out: &mut String, rem: &mut usize) {
+    if *rem == 0 {
+        return;
+    }
+    let push_str = |s: &str, out: &mut String, rem: &mut usize| {
+        for c in s.chars() {
+            if *rem == 0 {
+                break;
+            }
+            if c == '\r' {
+                continue;
+            }
+            out.push(if c == '\n' { '⏎' } else if c == '\t' { ' ' } else { c });
+            *rem -= 1;
+        }
+    };
+    let push_json_string = |s: &str, out: &mut String, rem: &mut usize| {
+        push_str("\"", out, rem);
+        for c in s.chars() {
+            if *rem == 0 {
+                break;
+            }
+            match c {
+                '"' => push_str("\\\"", out, rem),
+                '\\' => push_str("\\\\", out, rem),
+                '\n' => push_str("\\n", out, rem),
+                '\r' => push_str("\\r", out, rem),
+                '\t' => push_str("\\t", out, rem),
+                c if (c as u32) < 0x20 => {
+                    let esc = format!("\\u{:04x}", c as u32);
+                    push_str(&esc, out, rem);
+                }
+                c => {
+                    out.push(c);
+                    *rem -= 1;
+                }
+            }
+        }
+        push_str("\"", out, rem);
+    };
+    match v {
+        serde_json::Value::Null => push_str("null", out, rem),
+        serde_json::Value::Bool(b) => push_str(if *b { "true" } else { "false" }, out, rem),
+        serde_json::Value::Number(n) => push_str(&n.to_string(), out, rem),
+        serde_json::Value::String(s) => push_json_string(s, out, rem),
+        serde_json::Value::Array(items) => {
+            push_str("[", out, rem);
+            for (i, item) in items.iter().enumerate() {
+                if *rem == 0 {
+                    break;
+                }
+                if i > 0 {
+                    push_str(",", out, rem);
+                }
+                write_json_preview(item, out, rem);
+            }
+            push_str("]", out, rem);
+        }
+        serde_json::Value::Object(map) => {
+            push_str("{", out, rem);
+            for (i, (k, val)) in map.iter().enumerate() {
+                if *rem == 0 {
+                    break;
+                }
+                if i > 0 {
+                    push_str(",", out, rem);
+                }
+                push_json_string(k, out, rem);
+                push_str(":", out, rem);
+                write_json_preview(val, out, rem);
+            }
+            push_str("}", out, rem);
+        }
     }
 }
 

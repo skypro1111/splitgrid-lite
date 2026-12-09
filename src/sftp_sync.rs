@@ -106,6 +106,17 @@ impl SyncTarget {
     }
 }
 
+static SYNC_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic revision bumped whenever any workspace's `extra["sync"]` changes.
+pub fn sync_rev() -> u64 {
+    SYNC_REV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn bump_sync_rev() {
+    SYNC_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl SyncConfig {
     pub fn of(ws: &Workspace) -> Option<SyncConfig> {
         ws.extra.get("sync").and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -114,6 +125,7 @@ impl SyncConfig {
     pub fn store(&self, ws: &mut Workspace) {
         if let Ok(v) = serde_json::to_value(self) {
             ws.extra.insert("sync".into(), v);
+            bump_sync_rev();
         }
     }
 
@@ -767,6 +779,10 @@ fn watch_signature(root: &str, sync: &SyncConfig) -> String {
 pub fn reconcile_watchers(owner: &str, workspaces: &[Workspace], connections: &Connections) {
     let mut desired: HashMap<String, (PathBuf, SyncConfig, String)> = HashMap::new();
     for ws in workspaces {
+        // Fast pre-check before cloning/deserializing up to 5,000 fileStates.
+        if ws.extra.get("sync").and_then(|s| s.get("enabled")).and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
         let (Some(root), Some(sync)) = (ws.working_directory.as_deref().filter(|d| !d.is_empty()), SyncConfig::of(ws)) else { continue };
         if !sync.watchable() {
             continue;
@@ -1148,11 +1164,18 @@ impl crate::app::AppView {
     }
 
     /// Tell each IDE pane whether its workspace syncs and which files are synced
-    /// (only when that changed).
+    /// (only when that changed — O(1) revision check on steady-state frames).
     pub(crate) fn push_ide_sync(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let panes = &self.ide_panes;
         self.ide_sync_seen.retain(|id, _| panes.contains_key(id));
+        if panes.is_empty() {
+            return;
+        }
+        let rev = sync_rev();
         for (id, (pane, _)) in &self.ide_panes {
+            if self.ide_sync_seen.get(id) == Some(&rev) {
+                continue;
+            }
             let Some(ws) = self
                 .state
                 .workspaces
@@ -1163,18 +1186,9 @@ impl crate::app::AppView {
             };
             let sync = SyncConfig::of(ws);
             let on = sync.as_ref().is_some_and(SyncConfig::configured);
-            let states = ws
-                .extra
-                .get("sync")
-                .and_then(|s| s.get("fileStates"))
-                .cloned();
-            let seen = (on, states);
-            if self.ide_sync_seen.get(id) == Some(&seen) {
-                continue;
-            }
             let synced = std::rc::Rc::new(sync.map(|s| s.synced_paths()).unwrap_or_default());
             pane.update(cx, |p, _| p.set_sync(on, synced));
-            self.ide_sync_seen.insert(id.clone(), seen);
+            self.ide_sync_seen.insert(id.clone(), rev);
         }
     }
 

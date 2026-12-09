@@ -151,6 +151,45 @@ pub fn badge(sync: Option<&SyncConfig>, running: bool) -> Badge {
     }
 }
 
+/// Same as [`badge`], reading directly from `ws.extra.get("sync")` without
+/// cloning or deserializing `fileStates` / `logs` on every render frame.
+pub fn badge_from_value(sync: Option<&serde_json::Value>, running: bool) -> Badge {
+    let Some(sync) = sync.filter(|v| v.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)) else {
+        return Badge::Off;
+    };
+    let Some(targets) = sync.get("targets").and_then(serde_json::Value::as_array) else {
+        return Badge::Off;
+    };
+    let mut any_enabled = false;
+    let mut any_error = false;
+    let mut max_at: Option<i64> = None;
+    for t in targets {
+        if t.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        any_enabled = true;
+        if t.get("lastSyncStatus").and_then(serde_json::Value::as_str) == Some("error") {
+            any_error = true;
+        }
+        if let Some(at) = t.get("lastSyncAt").and_then(serde_json::Value::as_i64).filter(|&at| at > 0) {
+            max_at = Some(max_at.map_or(at, |m| m.max(at)));
+        }
+    }
+    if !any_enabled {
+        return Badge::Off;
+    }
+    if running {
+        return Badge::Running;
+    }
+    if any_error {
+        return Badge::Error;
+    }
+    match max_at {
+        Some(at) => Badge::Synced(at),
+        None => Badge::Ready,
+    }
+}
+
 /// Local wall-clock time of a ms timestamp: "14:03" or "14:03:22".
 fn clock(ms: i64, seconds: bool) -> String {
     let t = (ms / 1000) as libc::time_t;
@@ -414,8 +453,7 @@ impl AppView {
     /// The status bar's sync segment (hidden while sync is off); a click opens the settings.
     pub(crate) fn render_sync_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ws = self.state.active()?;
-        let sync = SyncConfig::of(ws);
-        let (dot, label) = match badge(sync.as_ref(), sftp_sync::is_running(&ws.id)) {
+        let (dot, label) = match badge_from_value(ws.extra.get("sync"), sftp_sync::is_running(&ws.id)) {
             Badge::Off => return None,
             Badge::Ready => (hex(0x888888), "Sync ready".to_owned()),
             Badge::Synced(at) => (ACCENT_GREEN, format!("Sync {}", clock(at, false))),
