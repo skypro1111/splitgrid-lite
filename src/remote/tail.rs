@@ -17,13 +17,23 @@ use serde_json::Value;
 use super::messages::{self, BACKLOG};
 use super::tasks::Tasks;
 
-/// The transcript at `path`, when it is one Lite may read: canonical, a `.jsonl`, under an agent's home folder.
-pub fn allowed_transcript(path: &Path, home: &Path) -> Option<PathBuf> {
+/// Canonicalized agent home folders (`~/.claude`, `~/.gemini`, `~/.codex`) that currently exist under `home`.
+pub fn agent_roots(home: &Path) -> Vec<PathBuf> {
+    [".claude", ".gemini", ".codex"].iter().filter_map(|d| home.join(d).canonicalize().ok()).collect()
+}
+
+/// The transcript at `path`, checked against pre-canonicalized agent home roots.
+pub fn allowed_transcript_in(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
         return None;
     }
-    [".claude", ".gemini", ".codex"].iter().filter_map(|d| home.join(d).canonicalize().ok()).any(|root| path.starts_with(&root)).then_some(path)
+    roots.iter().any(|root| path.starts_with(root)).then_some(path)
+}
+
+/// The transcript at `path`, when it is one Lite may read: canonical, a `.jsonl`, under an agent's home folder.
+pub fn allowed_transcript(path: &Path, home: &Path) -> Option<PathBuf> {
+    allowed_transcript_in(path, &agent_roots(home))
 }
 
 pub struct Tail {

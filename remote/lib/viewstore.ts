@@ -38,9 +38,27 @@ function dropKeys<T>(rec: Record<string, T>, pred: (k: string) => boolean): Reco
   return out;
 }
 
+const MAX_CMDS = 100;
+const KEEP_DONE_CMDS = 50;
+
+/** Caps finished command history (which may carry `listDir` payloads) while preserving all pending commands. */
+function pruneCmds(cmds: Record<string, CmdState>): Record<string, CmdState> {
+  const entries = Object.entries(cmds);
+  if (entries.length <= MAX_CMDS) return cmds;
+  const done: [string, CmdState][] = [];
+  const out: Record<string, CmdState> = {};
+  for (const e of entries) {
+    if (e[1].state === 'pending') out[e[0]] = e[1];
+    else done.push(e);
+  }
+  done.sort((a, b) => b[1].at - a[1].at);
+  for (let i = 0; i < Math.min(done.length, KEEP_DONE_CMDS); i++) out[done[i][0]] = done[i][1];
+  return out;
+}
+
 export function viewReducer(s: ViewState, a: ViewAction): ViewState {
   if (a.type === 'status') return { ...s, status: a.status, ...(a.status === 'open' ? {} : { loaded: {} }) };
-  if (a.type === 'cmdSent') return { ...s, cmds: { ...s.cmds, [a.id]: { state: 'pending', action: a.action, at: a.at } } };
+  if (a.type === 'cmdSent') return { ...s, cmds: pruneCmds({ ...s.cmds, [a.id]: { state: 'pending', action: a.action, at: a.at } }) };
   const m = a.msg;
   switch (m.t) {
     case 'snapshot': {
@@ -67,7 +85,7 @@ export function viewReducer(s: ViewState, a: ViewAction): ViewState {
       if (!prev) return s;
       const next: CmdState = { ...prev, state: m.ok ? 'ok' : 'error', error: m.error };
       if (m.data !== undefined) next.data = m.data;
-      return { ...s, cmds: { ...s.cmds, [m.id]: next } };
+      return { ...s, cmds: pruneCmds({ ...s.cmds, [m.id]: next }) };
     }
     case 'fwd':
       return applyFwd(s, m.producerId, m.msg);

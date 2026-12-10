@@ -236,7 +236,8 @@ export class Relay {
         return this.fwd(room, pid, msg);
       case 'gone': {
         // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
-        const children = [...rec.sessions.values()].filter((x) => x.parentId === msg.sessionId).map((x) => x.id);
+        const children: string[] = [];
+        for (const x of rec.sessions.values()) if (x.parentId === msg.sessionId) children.push(x.id);
         for (const cid of children) {
           dropSession(rec, cid);
           this.fwd(room, pid, { t: 'gone', sessionId: cid });
@@ -471,21 +472,22 @@ export class Relay {
 
   private sendBacklog(v: ViewerLink, producerId: string, sessionId: string, items: Item[]) {
     // Split so no frame passes the budget; the first frame replaces, the rest append.
-    let chunk: Item[] = [];
+    // Serialize each item once so large backlogs don't stringify every item twice.
+    const prefix = `{"t":"backlog","producerId":${JSON.stringify(producerId)},"sessionId":${JSON.stringify(sessionId)},"items":[`;
+    let chunk: string[] = [];
     let size = 0;
     let first = true;
     const flush = () => {
-      const msg: ToViewer = { t: 'backlog', producerId, sessionId, items: chunk };
-      if (!first) msg.append = true;
-      this.sendTo(v, msg);
+      this.sendRaw(v, `${prefix}${chunk.join(',')}${first ? ']}' : '],"append":true}'}`);
       first = false;
       chunk = [];
       size = 0;
     };
     for (const it of items) {
-      const n = byteLength(JSON.stringify(it)) + 1;
+      const raw = JSON.stringify(it);
+      const n = byteLength(raw) + 1;
       if (chunk.length && size + n > this.backlogFrameBytes) flush();
-      chunk.push(it);
+      chunk.push(raw);
       size += n;
     }
     if (chunk.length || first) flush();

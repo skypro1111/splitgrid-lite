@@ -27,7 +27,7 @@ use super::messages;
 use super::resume::{self, Resumable};
 use super::slash::{self, SlashCommand};
 use super::tail::{self, Tail};
-use super::tasks::Kind;
+use super::tasks::{Kind, TaskState};
 use super::{ConnStatus, Event};
 use crate::secrets::SecretBox;
 
@@ -85,6 +85,8 @@ pub struct Producer {
     /// Transcripts and slash commands are read only under this folder's agent homes (the user's home; a temp
     /// dir in tests).
     home: PathBuf,
+    /// Cached canonicalized `[.claude, .gemini, .codex]` roots for `home` (avoids 3× `canonicalize` per hook).
+    agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 /// A session's slash commands (super::slash) and, for Claude Code, the sessions it can resume (super::resume):
@@ -120,6 +122,8 @@ struct Subagents {
     linked: BTreeMap<String, String>,
     /// Child id → when Lite first saw it (its `startedAt` when the task has none).
     first_seen: HashMap<String, u64>,
+    /// Finished child ids whose final transcript read after leaving `Running` already ran.
+    settled: HashSet<String>,
 }
 
 /// A meta file bigger than this is not a subagent's meta.
@@ -182,7 +186,27 @@ impl Producer {
         let home = std::env::home_dir().unwrap_or_default();
         let (sessions, tails, subagents, commands) = (BTreeMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let resume_cache = resume::Cache::default();
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home }
+        let agent_roots = None;
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home, agent_roots }
+    }
+
+    fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
+        let stale = self.agent_roots.as_ref().is_none_or(|(h, _)| h != &self.home);
+        if stale {
+            self.agent_roots = Some((self.home.clone(), tail::agent_roots(&self.home)));
+        }
+        let roots = &self.agent_roots.as_ref().expect("populated").1;
+        if let Some(ok) = tail::allowed_transcript_in(path, roots) {
+            return Some(ok);
+        }
+        // If one of the three agent homes was created after caching, refresh once and retry.
+        if roots.len() < 3 {
+            let refreshed = tail::agent_roots(&self.home);
+            let res = tail::allowed_transcript_in(path, &refreshed);
+            self.agent_roots = Some((self.home.clone(), refreshed));
+            return res;
+        }
+        None
     }
 
     fn status(&self, s: ConnStatus) {
@@ -414,28 +438,35 @@ impl Producer {
     /// and whether the set of children changed.
     fn read_children(&mut self, id: &str, parent_path: &Path) -> (Vec<Value>, Vec<Value>, bool) {
         let Some(tail) = self.tails.get(id) else { return Default::default() };
-        let tasks: Vec<String> = tail.tasks().list().iter().filter(|t| t.kind == Kind::Subagent).map(|t| t.id.clone()).collect();
+        let tasks: Vec<(String, TaskState)> = tail
+            .tasks()
+            .list()
+            .iter()
+            .filter(|t| t.kind == Kind::Subagent)
+            .map(|t| (t.id.clone(), t.state))
+            .collect();
         let mut subs = self.subagents.remove(id).unwrap_or_default();
         let (mut gone, mut changed) = (Vec::new(), false);
-        let left: Vec<String> = subs.linked.keys().filter(|t| !tasks.contains(t)).cloned().collect();
+        let left: Vec<String> = subs.linked.keys().filter(|t| !tasks.iter().any(|(id, _)| id == *t)).cloned().collect();
         for task in left {
             if let Some(child) = subs.linked.remove(&task) {
                 subs.first_seen.remove(&child);
+                subs.settled.remove(&child);
                 gone.extend(self.forget_child(&child));
                 changed = true;
             }
         }
         let dir = parent_path.with_extension("").join("subagents");
-        if tasks.iter().any(|t| !subs.linked.contains_key(t) && !subs.agents.contains_key(t)) {
+        if tasks.iter().any(|(t, _)| !subs.linked.contains_key(t) && !subs.agents.contains_key(t)) {
             scan_metas(&dir, &mut subs);
         }
-        for task in &tasks {
+        for (task, _) in &tasks {
             if subs.linked.contains_key(task) {
                 continue;
             }
             let Some(agent) = subs.agents.get(task) else { continue };
             // Not written yet: tried again on the next read.
-            let Some(path) = tail::allowed_transcript(&dir.join(format!("agent-{agent}.jsonl")), &self.home) else { continue };
+            let Some(path) = self.allowed_transcript(&dir.join(format!("agent-{agent}.jsonl"))) else { continue };
             let child = format!("{id}/{agent}");
             subs.first_seen.entry(child.clone()).or_insert_with(now_ms);
             self.tails.insert(child.clone(), Tail::new(&child, "claude", path));
@@ -443,7 +474,14 @@ impl Producer {
             changed = true;
         }
         let mut items = Vec::new();
-        for child in subs.linked.values() {
+        for (task_id, child) in &subs.linked {
+            let running = tasks.iter().find(|(t, _)| t == task_id).is_some_and(|(_, st)| *st == TaskState::Running);
+            if running {
+                subs.settled.remove(child);
+            } else if !subs.settled.insert(child.clone()) {
+                // Finished subagent already had its final read: skip reopening its file on every parent hook.
+                continue;
+            }
             let announced = self.sessions.contains_key(child);
             let Some(tail) = self.tails.get_mut(child) else { continue };
             match tail.read() {
@@ -493,7 +531,7 @@ impl Producer {
 
     fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         // The path came from a hook (no token) and what is read leaves the machine.
-        let Some(path) = tail::allowed_transcript(&path, &self.home) else {
+        let Some(path) = self.allowed_transcript(&path) else {
             log::debug!("[remote] not reading a transcript outside the agents' folders");
             return Vec::new();
         };

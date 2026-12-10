@@ -233,4 +233,18 @@ describe('workspace management state', () => {
       { id: 'w2', cwd: undefined, active: undefined, panes: 0 },
     ]);
   });
+
+  it('prunes old completed cmds once over the cap while keeping pending and recent ones', () => {
+    let s = initialView;
+    s = viewReducer(s, { type: 'cmdSent', id: 'pending-0', action: 'prompt', at: 0 });
+    for (let i = 1; i <= 110; i++) {
+      const id = `c${i}`;
+      s = viewReducer(s, { type: 'cmdSent', id, action: 'listDir', at: i });
+      s = viewReducer(s, { type: 'msg', msg: { t: 'cmdResult', id, ok: true, data: { path: '/', home: '/', dirs: [] } } });
+    }
+    expect(s.cmds['pending-0']?.state).toBe('pending');
+    expect(s.cmds.c110?.state).toBe('ok');
+    expect(s.cmds.c1).toBeUndefined();
+    expect(Object.keys(s.cmds).length).toBeLessThanOrEqual(100);
+  });
 });
