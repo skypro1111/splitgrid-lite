@@ -114,10 +114,13 @@ pub fn ui_zoom(step: crate::ui::Step, cx: &mut App) {
         return;
     }
     crate::ui::apply(level, cx);
-    if let Some(shared) = cx.try_global::<crate::windows::Shared>()
-        && let Err(e) = shared.store.save_ui_zoom_level(level)
-    {
-        log::error!("saving the UI zoom: {e:#}");
+    if let Some(shared) = cx.try_global::<crate::windows::Shared>() {
+        let store = shared.store.clone();
+        crate::model::store::enqueue_io(move || {
+            if let Err(e) = store.save_ui_zoom_level(level) {
+                log::error!("saving the UI zoom: {e:#}");
+            }
+        });
     }
 }
 
@@ -532,7 +535,7 @@ impl AppView {
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let _ = this.update(cx, |this, _| this.flush());
+            let _ = this.update(cx, |this, _| this.flush_async());
         }));
         cx.notify();
     }
@@ -577,8 +580,22 @@ impl AppView {
         .detach();
     }
 
+    fn flush_async(&mut self) {
+        self.save_task = None;
+        let store = self.store.clone();
+        let env_id = self.env_id.clone();
+        let state = self.state.clone();
+        crate::history::workspaces_saved(&self.env_id, &self.state);
+        crate::model::store::enqueue_io(move || {
+            if let Err(e) = store.save(&env_id, &state) {
+                log::error!("saving environment {env_id}: {e:#}");
+            }
+        });
+    }
+
     fn flush(&mut self) {
         self.save_task = None;
+        crate::model::store::flush_pending_io();
         if let Err(e) = self.store.save(&self.env_id, &self.state) {
             log::error!("saving environment {}: {e:#}", self.env_id);
         }
@@ -589,14 +606,18 @@ impl AppView {
         self.settings.active_environment = self.env_id.clone();
         // App-wide, and maybe changed from another window since this one loaded.
         self.settings.ui_zoom_level = crate::ui::level();
-        // Saved on their own (Store::save_enabled_plugins, save_open_windows): keep what is on disk, not this window's copy.
-        let on_disk = self.store.settings();
-        self.settings.enabled_plugins = on_disk.enabled_plugins;
-        self.settings.open_windows = on_disk.open_windows;
-        self.settings.remote = on_disk.remote;
-        if let Err(e) = self.store.save_settings(&self.settings) {
-            log::error!("saving settings: {e:#}");
-        }
+        let store = self.store.clone();
+        let mut settings = self.settings.clone();
+        crate::model::store::enqueue_io(move || {
+            // Saved on their own (Store::save_enabled_plugins, save_open_windows): keep what is on disk, not this window's copy.
+            let on_disk = store.settings();
+            settings.enabled_plugins = on_disk.enabled_plugins;
+            settings.open_windows = on_disk.open_windows;
+            settings.remote = on_disk.remote;
+            if let Err(e) = store.save_settings(&settings) {
+                log::error!("saving settings: {e:#}");
+            }
+        });
     }
 
     // ── Environments ────────────────────────────────────────────────────────

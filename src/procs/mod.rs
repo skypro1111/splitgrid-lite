@@ -48,6 +48,7 @@ pub struct Scan {
     /// False when `ps` failed: "Process metrics: unavailable".
     pub supported: bool,
     /// When it was taken (CPU% divides by the time between scans).
+    #[allow(dead_code)]
     pub at: Instant,
 }
 
@@ -126,68 +127,120 @@ pub fn parse_lsof(output: &str) -> HashMap<i32, BTreeSet<u16>> {
 
 // ── Trees ────────────────────────────────────────────────────────────────────
 
-fn children_of(rows: &[Row]) -> HashMap<i32, Vec<usize>> {
-    let mut map: HashMap<i32, Vec<usize>> = HashMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        if r.pid != r.ppid {
-            map.entry(r.ppid).or_default().push(i);
+/// Pre-built index over a `ps` snapshot so multiple terminal trees can be
+/// walked in a single O(N) pass instead of rebuilding 3 HashMaps per pane.
+struct ProcIndex<'a> {
+    rows: &'a [Row],
+    by_pid: HashMap<i32, &'a Row>,
+    children: HashMap<i32, Vec<usize>>,
+}
+
+impl<'a> ProcIndex<'a> {
+    fn new(rows: &'a [Row]) -> Self {
+        let mut by_pid = HashMap::with_capacity(rows.len());
+        let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            by_pid.insert(r.pid, r);
+            if r.pid != r.ppid {
+                children.entry(r.ppid).or_default().push(i);
+            }
+        }
+        for kids in children.values_mut() {
+            kids.sort_by_key(|&i| rows[i].pid);
+        }
+        Self { rows, by_pid, children }
+    }
+
+    fn walk_pids(&self, root: i32, out: &mut Vec<i32>) {
+        if !self.by_pid.contains_key(&root) {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            out.push(pid);
+            if let Some(kids) = self.children.get(&pid) {
+                for &i in kids.iter().rev() {
+                    stack.push(self.rows[i].pid);
+                }
+            }
         }
     }
-    for kids in map.values_mut() {
-        kids.sort_by_key(|&i| rows[i].pid);
+
+    fn tree_entries(&self, root: i32) -> Vec<TreeEntry> {
+        if !self.by_pid.contains_key(&root) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![(root, 0usize)];
+        while let Some((pid, depth)) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let Some(r) = self.by_pid.get(&pid) else { continue };
+            out.push(TreeEntry { pid, ppid: r.ppid, depth, command: r.command.clone(), cpu_percent: r.cpu_percent, rss_bytes: r.rss_bytes });
+            if let Some(kids) = self.children.get(&pid) {
+                for &i in kids.iter().rev() {
+                    stack.push((self.rows[i].pid, depth + 1));
+                }
+            }
+        }
+        out
     }
-    map
+
+    fn summarize(&self, pids: &[i32], ports_by_pid: &HashMap<i32, BTreeSet<u16>>) -> TreeSummary {
+        let mut s = TreeSummary::default();
+        let mut port_pids: BTreeMap<u16, BTreeSet<i32>> = BTreeMap::new();
+        for &pid in pids {
+            let Some(r) = self.by_pid.get(&pid) else { continue };
+            s.cpu_seconds += r.cpu_seconds;
+            s.rss_bytes += r.rss_bytes;
+            s.process_count += 1;
+            if own_port_only(&r.command) {
+                continue;
+            }
+            for &port in ports_by_pid.get(&pid).into_iter().flatten() {
+                port_pids.entry(port).or_default().insert(pid);
+            }
+        }
+        s.ports = port_pids.into_iter().map(|(port, pids)| ListenPort { port, pids: pids.into_iter().collect() }).collect();
+        s
+    }
+}
+
+/// Result of one background poll aggregated for a specific window's terminals.
+pub struct ProcBatch {
+    pub supported: bool,
+    pub at: Instant,
+    pub summaries: HashMap<String, TreeSummary>,
+    pub pop_tree: Option<Vec<TreeEntry>>,
+    pub tm_tree: Option<Vec<TreeEntry>>,
 }
 
 /// Every pid of `root`'s tree, root first; empty when `root` is gone.
 pub fn tree_pids(rows: &[Row], root: i32) -> Vec<i32> {
-    tree_entries(rows, root).into_iter().map(|e| e.pid).collect()
+    let idx = ProcIndex::new(rows);
+    let mut out = Vec::new();
+    idx.walk_pids(root, &mut out);
+    out
 }
 
 /// `root` and everything below it, depth-first, children by pid
 /// (Electron's collectProcessTree).
 pub fn tree_entries(rows: &[Row], root: i32) -> Vec<TreeEntry> {
-    let by_pid: HashMap<i32, &Row> = rows.iter().map(|r| (r.pid, r)).collect();
-    if !by_pid.contains_key(&root) {
-        return Vec::new();
-    }
-    let kids = children_of(rows);
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = vec![(root, 0usize)];
-    while let Some((pid, depth)) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        let Some(r) = by_pid.get(&pid) else { continue };
-        out.push(TreeEntry { pid, ppid: r.ppid, depth, command: r.command.clone(), cpu_percent: r.cpu_percent, rss_bytes: r.rss_bytes });
-        // Reversed, so the lowest pid is walked first.
-        for &i in kids.get(&pid).map(Vec::as_slice).unwrap_or_default().iter().rev() {
-            stack.push((rows[i].pid, depth + 1));
-        }
-    }
-    out
+    ProcIndex::new(rows).tree_entries(root)
 }
 
 /// Sum a terminal's tree and collect the ports its processes listen on.
 pub fn summarize(scan: &Scan, root: i32) -> TreeSummary {
-    let by_pid: HashMap<i32, &Row> = scan.rows.iter().map(|r| (r.pid, r)).collect();
-    let mut s = TreeSummary::default();
-    let mut port_pids: BTreeMap<u16, BTreeSet<i32>> = BTreeMap::new();
-    for pid in tree_pids(&scan.rows, root) {
-        let r = by_pid[&pid];
-        s.cpu_seconds += r.cpu_seconds;
-        s.rss_bytes += r.rss_bytes;
-        s.process_count += 1;
-        if own_port_only(&r.command) {
-            continue;
-        }
-        for &port in scan.ports_by_pid.get(&pid).into_iter().flatten() {
-            port_pids.entry(port).or_default().insert(pid);
-        }
-    }
-    s.ports = port_pids.into_iter().map(|(port, pids)| ListenPort { port, pids: pids.into_iter().collect() }).collect();
-    s
+    let idx = ProcIndex::new(&scan.rows);
+    let mut pids = Vec::new();
+    idx.walk_pids(root, &mut pids);
+    idx.summarize(&pids, &scan.ports_by_pid)
 }
 
 /// A program whose listening port is its own plumbing, not something to open:
@@ -249,6 +302,86 @@ const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
 const PS_TIMEOUT: Duration = Duration::from_millis(3000);
 
 static CACHE: Mutex<Option<(Instant, Arc<Scan>)>> = Mutex::new(None);
+/// Singleflight guard so multiple windows polling at once share one `ps` pass.
+static PS_CACHE: Mutex<Option<(Instant, Instant, Arc<Vec<Row>>)>> = Mutex::new(None);
+static PS_LOCK: Mutex<()> = Mutex::new(());
+
+fn scan_ps(fresh: bool) -> (bool, Instant, Arc<Vec<Row>>) {
+    let _guard = PS_LOCK.lock().unwrap();
+    if !fresh
+        && let Some((cached_at, taken_at, rows)) = PS_CACHE.lock().unwrap().as_ref()
+        && cached_at.elapsed() < CACHE_FOR
+    {
+        return (true, *taken_at, rows.clone());
+    }
+    let at = Instant::now();
+    match run("/bin/ps", &PS_ARGS, PS_TIMEOUT) {
+        Some(out) => {
+            let rows = Arc::new(parse_ps(&out));
+            *PS_CACHE.lock().unwrap() = Some((Instant::now(), at, rows.clone()));
+            (true, at, rows)
+        }
+        None => (false, at, Arc::new(Vec::new())),
+    }
+}
+
+/// Query listening TCP ports ONLY for `pids` (skips `lsof` completely when empty).
+fn scan_ports_for_pids(pids: &[i32]) -> HashMap<i32, BTreeSet<u16>> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let mut pid_arg = String::with_capacity(pids.len() * 6);
+    for (i, pid) in pids.iter().enumerate() {
+        if i > 0 {
+            pid_arg.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(pid_arg, "{pid}");
+    }
+    run("/usr/sbin/lsof", &["-nP", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:LISTEN", "-Fpn"], LSOF_TIMEOUT)
+        .map(|o| parse_lsof(&o))
+        .unwrap_or_default()
+}
+
+/// Run the full process + targeted-port scan and aggregate all terminal trees
+/// on the caller's background thread (single O(N) `ProcIndex` pass, zero UI-thread HashMaps).
+pub fn scan_for_roots(fresh: bool, roots: &[(String, i32)], pop_root: Option<i32>, tm_root: Option<i32>) -> ProcBatch {
+    let (supported, at, rows) = scan_ps(fresh);
+    if !supported {
+        return ProcBatch { supported: false, at, summaries: HashMap::new(), pop_tree: pop_root.map(|_| Vec::new()), tm_tree: tm_root.map(|_| Vec::new()) };
+    }
+    let idx = ProcIndex::new(&rows);
+    let mut per_root: Vec<(&str, Vec<i32>)> = Vec::with_capacity(roots.len());
+    let mut candidate_pids: Vec<i32> = Vec::new();
+    for (id, root) in roots {
+        let mut pids = Vec::new();
+        idx.walk_pids(*root, &mut pids);
+        // Only non-shell descendants can hold dev-server listening ports; skip `lsof`
+        // completely when every terminal is idle at its shell prompt.
+        for &pid in pids.iter().skip(1) {
+            if let Some(r) = idx.by_pid.get(&pid)
+                && !own_port_only(&r.command)
+            {
+                candidate_pids.push(pid);
+            }
+        }
+        per_root.push((id.as_str(), pids));
+    }
+    candidate_pids.sort_unstable();
+    candidate_pids.dedup();
+    let ports_by_pid = scan_ports_for_pids(&candidate_pids);
+
+    let mut summaries = HashMap::with_capacity(per_root.len());
+    for (id, pids) in per_root {
+        let s = idx.summarize(&pids, &ports_by_pid);
+        if s.process_count > 0 {
+            summaries.insert(id.to_owned(), s);
+        }
+    }
+    let pop_tree = pop_root.map(|r| idx.tree_entries(r));
+    let tm_tree = tm_root.map(|r| idx.tree_entries(r));
+    ProcBatch { supported: true, at, summaries, pop_tree, tm_tree }
+}
 
 /// Run `program` and return its stdout, or None when it fails or overruns.
 fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {

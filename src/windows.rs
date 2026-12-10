@@ -190,10 +190,13 @@ fn write_pending(cx: &mut App) {
 }
 
 fn write(list: Option<Vec<crate::model::store::SavedWindow>>, cx: &App) {
-    if let Some(list) = list
-        && let Err(e) = cx.global::<Shared>().store.save_open_windows(&list)
-    {
-        log::error!("saving the open windows: {e:#}");
+    if let Some(list) = list {
+        let store = cx.global::<Shared>().store.clone();
+        crate::model::store::enqueue_io(move || {
+            if let Err(e) = store.save_open_windows(&list) {
+                log::error!("saving the open windows: {e:#}");
+            }
+        });
     }
 }
 

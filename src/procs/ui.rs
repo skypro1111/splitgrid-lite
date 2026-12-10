@@ -8,7 +8,6 @@
 //! thread, and folds the result in here.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,7 +16,7 @@ use gpui_kit::*;
 use crate::ui::px;
 
 use super::table::{SortDir, SortKey, TermRow, next_sort, sort_rows, totals};
-use super::{CPU_HOT, CpuTracker, Level, ListenPort, Scan, Signal, format_bytes, format_percent, merged_ports, meter, summarize, tree_entries};
+use super::{CPU_HOT, CpuTracker, Level, ListenPort, ProcBatch, Signal, format_bytes, format_percent, merged_ports, meter};
 use crate::app::AppView;
 use crate::assets::icon;
 use crate::model::layout::Direction;
@@ -127,6 +126,29 @@ fn popover_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow { color: c(hexa(0x000000, 0.45)), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }]
 }
 
+/// True only when something visible outside overlays (per-pane ports, process
+/// count, hot-CPU badge, or formatted total CPU/RAM) actually changed.
+fn visible_metrics_changed(prev: &HashMap<String, TermMetrics>, next: &HashMap<String, TermMetrics>) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    let mut prev_cpu = 0.0f32;
+    let mut prev_rss = 0u64;
+    let mut next_cpu = 0.0f32;
+    let mut next_rss = 0u64;
+    for (id, b) in next {
+        let Some(a) = prev.get(id) else { return true };
+        if a.process_count != b.process_count || a.ports != b.ports || (a.cpu_percent >= CPU_HOT) != (b.cpu_percent >= CPU_HOT) {
+            return true;
+        }
+        prev_cpu += a.cpu_percent;
+        prev_rss += a.rss_bytes;
+        next_cpu += b.cpu_percent;
+        next_rss += b.rss_bytes;
+    }
+    format_percent(prev_cpu) != format_percent(next_cpu) || format_bytes(prev_rss) != format_bytes(next_rss)
+}
+
 /// "14:03:07" in local time.
 fn clock(t: SystemTime) -> String {
     let secs = t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
@@ -148,15 +170,18 @@ impl AppView {
         }
         self.procs.poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok((any, interval)) = this.update(cx, |this, cx| {
+                let Ok((req, interval)) = this.update(cx, |this, cx| {
                     let interval = if this.procs.task_manager.is_some() { POLL_TASK_MANAGER } else { POLL };
-                    (!this.proc_roots(cx).is_empty(), interval)
+                    (this.proc_poll_request(cx), interval)
                 }) else {
                     break;
                 };
-                if any {
-                    let scan = cx.background_executor().spawn(async move { super::scan(false) }).await;
-                    if this.update(cx, |this, cx| this.apply_scan(&scan, cx)).is_err() {
+                if let Some((roots, pop_root, tm_root)) = req {
+                    let batch = cx
+                        .background_executor()
+                        .spawn(async move { super::scan_for_roots(false, &roots, pop_root, tm_root) })
+                        .await;
+                    if this.update(cx, |this, cx| this.apply_batch(batch, cx)).is_err() {
                         break;
                     }
                 } else if this.update(cx, |this, cx| this.clear_metrics(cx)).is_err() {
@@ -165,6 +190,21 @@ impl AppView {
                 cx.background_executor().timer(interval).await;
             }
         }));
+    }
+
+    /// Collect `(roots, pop_root, tm_root)` on the UI thread for one background scan.
+    fn proc_poll_request(&self, cx: &App) -> Option<(Vec<(String, i32)>, Option<i32>, Option<i32>)> {
+        let roots = self.proc_roots(cx);
+        if roots.is_empty() {
+            return None;
+        }
+        let root_of = |id: &str| roots.iter().find(|(c, _)| c == id).map(|(_, p)| *p);
+        let pop_root = self.procs.pop.as_ref().and_then(|pop| match &pop.kind {
+            PopKind::Processes(id) => root_of(id),
+            PopKind::Ports(_) => None,
+        });
+        let tm_root = self.procs.task_manager.as_ref().and_then(|tm| tm.expanded.as_deref()).and_then(root_of);
+        Some((roots, pop_root, tm_root))
     }
 
     /// Each local terminal's container id and shell pid.
@@ -183,33 +223,38 @@ impl AppView {
     /// One scan now, outside the poll's rhythm: a popover opened, a row
     /// expanded, Refresh, or a kill (`fresh`: don't reuse a cached scan).
     fn refresh_procs_now(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let Some((roots, pop_root, tm_root)) = self.proc_poll_request(cx) else {
+            self.clear_metrics(cx);
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let scan = cx.background_executor().spawn(async move { super::scan(fresh) }).await;
-            let _ = this.update(cx, |this, cx| this.apply_scan(&scan, cx));
+            let batch = cx
+                .background_executor()
+                .spawn(async move { super::scan_for_roots(fresh, &roots, pop_root, tm_root) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_batch(batch, cx));
         })
         .detach();
     }
 
-    fn apply_scan(&mut self, scan: &Arc<Scan>, cx: &mut Context<Self>) {
+    fn apply_batch(&mut self, batch: ProcBatch, cx: &mut Context<Self>) {
         let roots = self.proc_roots(cx);
         let procs = &mut self.procs;
-        let mut metrics = HashMap::new();
-        let mut live = HashSet::new();
+        let mut metrics = HashMap::with_capacity(batch.summaries.len());
+        let mut live = HashSet::with_capacity(batch.summaries.len());
         for (id, pid) in &roots {
-            let s = summarize(scan, *pid);
-            if s.process_count == 0 {
+            let Some(s) = batch.summaries.get(id) else {
                 continue;
-            }
+            };
             live.insert(*pid);
-            let cpu_percent = procs.cpu.sample(*pid, s.cpu_seconds, scan.at);
-            metrics.insert(id.clone(), TermMetrics { pid: *pid, cpu_percent, rss_bytes: s.rss_bytes, process_count: s.process_count, ports: s.ports });
+            let cpu_percent = procs.cpu.sample(*pid, s.cpu_seconds, batch.at);
+            metrics.insert(id.clone(), TermMetrics { pid: *pid, cpu_percent, rss_bytes: s.rss_bytes, process_count: s.process_count, ports: s.ports.clone() });
         }
         procs.cpu.retain(&live);
-        let root_of = |id: &str| roots.iter().find(|(c, _)| c == id).map(|(_, p)| *p);
         let mut close_pop = false;
         if let Some(pop) = &mut procs.pop {
             match &pop.kind {
-                PopKind::Processes(id) => pop.tree = Some(root_of(id).map(|p| tree_entries(&scan.rows, p)).unwrap_or_default()),
+                PopKind::Processes(_) => pop.tree = Some(batch.pop_tree.unwrap_or_default()),
                 // The ports button goes away with the last port, and its list with it.
                 PopKind::Ports(id) => close_pop = metrics.get(id).is_none_or(|m| m.ports.is_empty()),
             }
@@ -222,14 +267,16 @@ impl AppView {
         }
         let procs = &mut self.procs;
         if let Some(tm) = &mut procs.task_manager
-            && let Some(id) = &tm.expanded
+            && tm.expanded.is_some()
         {
-            tm.tree = Some(root_of(id).map(|p| tree_entries(&scan.rows, p)).unwrap_or_default());
+            tm.tree = Some(batch.tm_tree.unwrap_or_default());
         }
-        procs.supported = scan.supported;
+        let supported_changed = procs.supported != batch.supported;
+        procs.supported = batch.supported;
         procs.collected_at = Some(SystemTime::now());
-        if metrics != procs.metrics || procs.overlay_open() || close_pop {
-            procs.metrics = metrics;
+        let visible_changed = supported_changed || visible_metrics_changed(&procs.metrics, &metrics);
+        procs.metrics = metrics;
+        if visible_changed || procs.overlay_open() || close_pop {
             cx.notify();
         }
     }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, mpsc};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -159,6 +160,41 @@ pub struct Store {
 /// `~/Library/Application Support/<name>` on macOS.
 pub fn app_support_dir(name: &str) -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Library/Application Support").join(name)
+}
+
+/// Single ordered background writer for routine persistence so `write_atomic`
+/// (`fsync`) never stalls the GPUI main thread.
+enum IoMsg {
+    Run(Box<dyn FnOnce() + Send>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+static IO_TX: LazyLock<mpsc::Sender<IoMsg>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<IoMsg>();
+    let _ = std::thread::Builder::new().name("store-writer".into()).spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                IoMsg::Run(job) => job(),
+                IoMsg::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    tx
+});
+
+/// Run a disk write on the ordered background writer thread (FIFO).
+pub fn enqueue_io(job: impl FnOnce() + Send + 'static) {
+    let _ = IO_TX.send(IoMsg::Run(Box::new(job)));
+}
+
+/// Wait until all previously enqueued background writes have completed on disk.
+pub fn flush_pending_io() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if IO_TX.send(IoMsg::Flush(tx)).is_ok() {
+        let _ = rx.recv();
+    }
 }
 
 /// Write via a temp file + rename, so a crash mid-write never leaves half a file.
