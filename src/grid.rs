@@ -311,32 +311,39 @@ impl AppView {
                 let drag_path = path.clone();
                 let active = matches!(&self.drag, Some(Drag::Split { path: p, .. }) if *p == path);
 
-                // Each side gets `ratio − 3px`, the splitter the 6px between:
-                // the first side spans the full ratio and the splitter overlaps it.
+                // First and second meet cleanly at `ratio`; the 6px splitter handle overlays the seam
+                // after both panes so `second`'s background never clips or dims the 1px divider line.
                 let half = px(HANDLE / 2.);
                 let first = div()
                     .relative()
                     .flex_none()
                     .overflow_hidden()
-                    .map(|d| if horizontal { d.h_full().w(relative(ratio)).mr(-half) } else { d.w_full().h(relative(ratio)).mb(-half) })
+                    .map(|d| if horizontal { d.h_full().w(relative(ratio)) } else { d.w_full().h(relative(ratio)) })
                     .child(self.render_node(&s.first, first_path, lifted, window, cx));
+                let second = div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_node(&s.second, second_path, lifted, window, cx));
                 let line = div()
-                    .bg(if active { c(TEXT_MUTED) } else { c(BORDER_SUBTLE) })
+                    .bg(if active { c(TEXT_MUTED) } else { c(border_split()) })
                     .map(|d| {
                         let w = px(if active { 2. } else { 1. });
                         if horizontal { d.w(w).h_full() } else { d.h(w).w_full() }
                     });
                 let handle = div()
                     .id(SharedString::from(format!("split-{path:?}")))
-                    .flex_none()
+                    .absolute()
                     .flex()
                     .items_center()
                     .justify_center()
                     .map(|d| {
                         if horizontal {
-                            d.w(px(HANDLE)).h_full().cursor_col_resize()
+                            d.top_0().bottom_0().left(relative(ratio)).ml(-half).w(px(HANDLE)).cursor_col_resize()
                         } else {
-                            d.h(px(HANDLE)).w_full().cursor_row_resize()
+                            d.left_0().right_0().top(relative(ratio)).mt(-half).h(px(HANDLE)).cursor_row_resize()
                         }
                     })
                     .child(line)
@@ -351,14 +358,6 @@ impl AppView {
                             cx.notify();
                         }),
                     );
-                let second = div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .map(|d| if horizontal { d.ml(-half) } else { d.mt(-half) })
-                    .child(self.render_node(&s.second, second_path, lifted, window, cx));
 
                 div()
                     .relative()
@@ -367,8 +366,8 @@ impl AppView {
                     .map(|d| if horizontal { d.flex_row() } else { d.flex_col() })
                     .child(recorder)
                     .child(first)
-                    .child(handle)
                     .child(second)
+                    .child(handle)
                     .into_any_element()
             }
         }
