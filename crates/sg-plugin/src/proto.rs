@@ -399,14 +399,21 @@ pub fn encode_head<T: Serialize>(msg: &T, blob_len: usize) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-/// Writes one message (header, JSON, blob) and flushes. Callers sharing `w` between threads must hold one lock
-/// across the whole call.
-pub fn write_message<W: Write + ?Sized, T: Serialize>(w: &mut W, msg: &T, blob: &[u8]) -> io::Result<()> {
+/// Writes one message (header, JSON, blob) without flushing. Pair with a [`std::io::BufWriter`] when writing
+/// a coalesced batch and flush once at the end.
+pub fn write_message_unflushed<W: Write + ?Sized, T: Serialize>(w: &mut W, msg: &T, blob: &[u8]) -> io::Result<()> {
     let head = encode_head(msg, blob.len())?;
     w.write_all(&head)?;
     if !blob.is_empty() {
         w.write_all(blob)?;
     }
+    Ok(())
+}
+
+/// Writes one message (header, JSON, blob) and flushes. Callers sharing `w` between threads must hold one lock
+/// across the whole call.
+pub fn write_message<W: Write + ?Sized, T: Serialize>(w: &mut W, msg: &T, blob: &[u8]) -> io::Result<()> {
+    write_message_unflushed(w, msg, blob)?;
     w.flush()
 }
 

@@ -43,15 +43,20 @@ impl Registry {
         &self.dir
     }
 
-    /// Read the plugins folder again. True when what it holds changed.
-    pub fn rediscover(&mut self) -> bool {
+    /// Scan a plugins folder on any thread without touching the registry.
+    pub fn scan_dir(dir: &Path) -> (Vec<Manifest>, Vec<Invalid>) {
         let (mut plugins, mut invalid) = (Vec::new(), Vec::new());
-        for entry in discover(&self.dir) {
+        for entry in discover(dir) {
             match entry {
                 Ok(m) => plugins.push(m),
                 Err(e) => invalid.push(e),
             }
         }
+        (plugins, invalid)
+    }
+
+    /// Apply a completed [`Self::scan_dir`] result. True when what the registry holds changed.
+    pub fn apply_discovered(&mut self, plugins: Vec<Manifest>, invalid: Vec<Invalid>) -> bool {
         if plugins == self.plugins && invalid == self.invalid {
             return false;
         }
@@ -59,6 +64,12 @@ impl Registry {
         self.invalid = invalid;
         self.generation += 1;
         true
+    }
+
+    /// Read the plugins folder again. True when what it holds changed.
+    pub fn rediscover(&mut self) -> bool {
+        let (plugins, invalid) = Self::scan_dir(&self.dir);
+        self.apply_discovered(plugins, invalid)
     }
 
     /// Valid plugins, sorted by folder name.

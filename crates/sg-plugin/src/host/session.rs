@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as Process, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -347,14 +347,18 @@ fn start_threads(shared: &Arc<Shared>, stdin: ChildStdin, stdout: ChildStdout, s
     Ok(())
 }
 
-fn write_loop(mut stdin: ChildStdin, rx: Receiver<HostMsg>) {
+fn write_loop(stdin: ChildStdin, rx: Receiver<HostMsg>) {
+    let mut w = BufWriter::new(stdin);
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
         for msg in proto::coalesce(batch) {
-            if proto::write_message(&mut stdin, &msg, &[]).is_err() {
+            if proto::write_message_unflushed(&mut w, &msg, &[]).is_err() {
                 return; // the plugin closed stdin or exited; the waiter reports it
             }
+        }
+        if w.flush().is_err() {
+            return;
         }
     }
     // Every sender is gone (the session was dropped): dropping stdin gives the plugin EOF.

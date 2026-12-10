@@ -36,6 +36,10 @@ pub struct Plugins {
     pub registry: Registry,
     /// The data dir, for saving the switches and the plugins' data folders.
     store: crate::model::store::Store,
+    /// Background `scan_dir` coordination so render/settings never block on filesystem I/O.
+    rediscovering: bool,
+    rescan_pending: bool,
+    sync_after_scan: bool,
 }
 
 impl Global for Plugins {}
@@ -47,7 +51,13 @@ pub fn init(store: &crate::model::store::Store, cx: &mut App) {
     }
     let mut registry = Registry::new(plugins_dir(store.dir()), store.settings().enabled_plugins);
     registry.rediscover();
-    cx.set_global(Plugins { registry, store: store.clone() });
+    cx.set_global(Plugins {
+        registry,
+        store: store.clone(),
+        rediscovering: false,
+        rescan_pending: false,
+        sync_after_scan: false,
+    });
 }
 
 /// The registry, if [`init`] has run.
@@ -60,22 +70,59 @@ pub fn generation(cx: &App) -> u64 {
     registry(cx).map_or(0, Registry::generation)
 }
 
-/// Read the plugins folder again; redraws every window (and syncs the plugins' agent skills) when something changed.
+/// Read the plugins folder again off the UI thread; redraws every window (and syncs the plugins' agent skills)
+/// when something changed.
 pub fn rediscover(cx: &mut App) {
+    rediscover_inner(cx, false);
+}
+
+/// Settings → Plugins → Reload: read the plugins folder again off the UI thread, and sync the skills even when no
+/// manifest changed (a plugin's SKILL.md may have).
+pub fn reload(cx: &mut App) {
+    rediscover_inner(cx, true);
+}
+
+fn rediscover_inner(cx: &mut App, force_sync_skills: bool) {
     if !cx.has_global::<Plugins>() {
         return;
     }
-    if cx.global_mut::<Plugins>().registry.rediscover() {
-        sync_skills(cx);
-        cx.refresh_windows();
-    }
-}
-
-/// Settings → Plugins → Reload: read the plugins folder again, and sync the skills even when no manifest changed
-/// (a plugin's SKILL.md may have).
-pub fn reload(cx: &mut App) {
-    rediscover(cx);
-    sync_skills(cx);
+    let dir = {
+        let plugins = cx.global_mut::<Plugins>();
+        plugins.sync_after_scan |= force_sync_skills;
+        if plugins.rediscovering {
+            plugins.rescan_pending = true;
+            return;
+        }
+        plugins.rediscovering = true;
+        plugins.rescan_pending = false;
+        plugins.registry.dir().to_path_buf()
+    };
+    cx.spawn(async move |cx| {
+        let (valid, invalid) = cx.background_executor().spawn(async move { Registry::scan_dir(&dir) }).await;
+        let _ = cx.update(|cx| {
+            if !cx.has_global::<Plugins>() {
+                return;
+            }
+            let (changed, want_sync, rescan) = {
+                let plugins = cx.global_mut::<Plugins>();
+                plugins.rediscovering = false;
+                let changed = plugins.registry.apply_discovered(valid, invalid);
+                let want_sync = std::mem::take(&mut plugins.sync_after_scan);
+                let rescan = std::mem::take(&mut plugins.rescan_pending);
+                (changed, want_sync, rescan)
+            };
+            if changed || want_sync {
+                sync_skills(cx);
+            }
+            if changed {
+                cx.refresh_windows();
+            }
+            if rescan {
+                rediscover_inner(cx, false);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Install the enabled plugins' agent skills and remove the others (agent::install), off the UI thread.

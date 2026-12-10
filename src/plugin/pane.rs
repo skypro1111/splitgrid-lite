@@ -11,7 +11,9 @@
 //! hover logic). Keys go to the plugin while the pane has focus; app shortcuts are bindings and run first, so they
 //! keep working.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -578,6 +580,7 @@ impl PluginPane {
         let image = self.image.clone();
         let cursor = input::cursor(self.cursor);
         let dragging = self.pointer.pressed.is_some();
+        let active = Rc::new(Cell::new(self.pointer.inside || dragging));
         canvas(
             {
                 let entity = entity.clone();
@@ -600,27 +603,45 @@ impl PluginPane {
                 }
                 let origin = bounds.origin;
                 let id = hitbox.id;
-                let (e, h) = (entity.clone(), hitbox.clone());
+                let (e, h, a) = (entity.clone(), hitbox.clone(), active.clone());
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                     // Geometry too: a capture left over from a drag makes the surface "hovered" everywhere.
                     if phase == DispatchPhase::Bubble && bounds.contains(&ev.position) && h.is_hovered(window) {
+                        a.set(true);
                         let _ = e.update(cx, |pane, cx| pane.on_mouse_down(ev, origin, id, window, cx));
                     }
                 });
-                let (e, h) = (entity.clone(), hitbox.clone());
+                let (e, h, a) = (entity.clone(), hitbox.clone(), active.clone());
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         // Hover too: an up over Settings or a popover covering the pane isn't the plugin's.
                         let inside = bounds.contains(&ev.position) && h.is_hovered(window);
-                        let _ = e.update(cx, |pane, _| pane.on_mouse_up(ev, origin, inside));
+                        if !inside && !a.get() {
+                            return;
+                        }
+                        if let Ok(still_active) = e.update(cx, |pane, _| {
+                            pane.on_mouse_up(ev, origin, inside);
+                            pane.pointer.inside || pane.pointer.pressed.is_some()
+                        }) {
+                            a.set(still_active);
+                        }
                     }
                 });
-                let (e, h) = (entity.clone(), hitbox.clone());
+                let (e, h, a) = (entity.clone(), hitbox.clone(), active);
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         // Geometry too: while the pointer is captured the surface counts as hovered everywhere.
                         let inside = bounds.contains(&ev.position) && h.is_hovered(window);
-                        let ended = e.update(cx, |pane, _| pane.on_mouse_move(ev, origin, inside)).unwrap_or(false);
+                        if !inside && !a.get() {
+                            return;
+                        }
+                        let (ended, still_active) = e
+                            .update(cx, |pane, _| {
+                                let ended = pane.on_mouse_move(ev, origin, inside);
+                                (ended, pane.pointer.inside || pane.pointer.pressed.is_some())
+                            })
+                            .unwrap_or((false, false));
+                        a.set(still_active);
                         // The up never reached the window, so gpui keeps the capture: let it go.
                         if ended && window.captured_hitbox() == Some(h.id) {
                             window.release_pointer();
