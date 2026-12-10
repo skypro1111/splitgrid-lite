@@ -252,6 +252,26 @@ impl HistoryIndexer {
         let mut pending = 0usize;
         let mut dirty = false;
 
+        // Memoize `fs::canonicalize()` and per-workspace `files` rows across the
+        // entire scan pass instead of repeating O(F × W) realpath syscalls and point queries.
+        let realpath_cache: std::cell::RefCell<HashMap<String, Option<String>>> =
+            std::cell::RefCell::new(HashMap::new());
+        let cached_realpath = |raw: &str| -> Option<String> {
+            if let Some(hit) = realpath_cache.borrow().get(raw) {
+                return hit.clone();
+            }
+            let res = std::fs::canonicalize(raw)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            realpath_cache.borrow_mut().insert(raw.to_owned(), res.clone());
+            res
+        };
+        let belongs_opts = crate::transcripts::BelongsToOptions {
+            platform: crate::transcripts::Platform::Darwin,
+            realpath: &cached_realpath,
+        };
+        let mut ws_files: HashMap<String, HashMap<String, (u64, i64)>> = HashMap::new();
+
         for file in &files {
             if should_stop() {
                 break;
@@ -275,7 +295,7 @@ impl HistoryIndexer {
                 dirty = true;
             }
             let cwds = seen[&file.file].cwds.clone();
-            pending += self.write_file(file, None, &cwds, parsed, &workspaces)?;
+            pending += self.write_file(file, None, &cwds, parsed, &workspaces, &belongs_opts, &mut ws_files)?;
         }
 
         // Antigravity conversations: their folders come from Antigravity's own metadata, read on every pass, so
@@ -285,7 +305,7 @@ impl HistoryIndexer {
             if should_stop() {
                 break;
             }
-            pending += self.write_file(&conv.file, Some(&conv), &conv.dirs, None, &workspaces)?;
+            pending += self.write_file(&conv.file, Some(&conv), &conv.dirs, None, &workspaces, &belongs_opts, &mut ws_files)?;
         }
 
         // Transcripts Claude Code deleted are kept in the DBs on purpose (that is
@@ -310,20 +330,24 @@ impl HistoryIndexer {
         cwds: &[String],
         mut parsed: Option<ParsedTranscript>,
         workspaces: &[(String, String)],
+        belongs_opts: &crate::transcripts::BelongsToOptions<'_>,
+        ws_files: &mut HashMap<String, HashMap<String, (u64, i64)>>,
     ) -> Result<usize> {
         let mut pending = 0;
+        let rounded_mtime = js_round(file.mtime_ms);
         for (ws_id, folder) in workspaces {
-            if !transcript_belongs_to(cwds, Some(folder), None) {
+            if !transcript_belongs_to(cwds, Some(folder), Some(belongs_opts)) {
                 continue;
             }
             let Some(store) = self.usable_store(ws_id, true) else {
                 continue;
             };
+            let known = match ws_files.entry(ws_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(store.all_file_states()?),
+            };
             // The DB keeps mtime rounded to whole ms (as the Electron app writes it).
-            if let Some(state) = store.get_file_state(&file.file)?
-                && state.size == file.size
-                && state.mtime_ms as i64 == js_round(file.mtime_ms)
-            {
+            if known.get(&file.file) == Some(&(file.size, rounded_mtime)) {
                 continue;
             }
             if parsed.is_none() {
@@ -340,6 +364,7 @@ impl HistoryIndexer {
                     session_id: Some(p.meta.id.clone()),
                 },
             )?;
+            known.insert(file.file.clone(), (file.size, rounded_mtime));
         }
         Ok(pending)
     }
@@ -567,11 +592,7 @@ impl HistoryIndexer {
         let Some(store) = self.usable_store(&item.workspace_id, false) else {
             return Ok(None);
         };
-        let Some(cand) = store
-            .distill_candidates()?
-            .into_iter()
-            .find(|c| c.session_id == item.session_id)
-        else {
+        let Some(cand) = store.distill_candidate(&item.session_id)? else {
             return Ok(None);
         };
         let groups = group_session_chunks(&cand.chunks, DISTILL_GROUP_CHARS);

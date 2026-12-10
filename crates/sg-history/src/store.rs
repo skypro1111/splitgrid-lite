@@ -209,6 +209,9 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS chunks_session_seq ON chunks(session_id, seq);
 CREATE INDEX IF NOT EXISTS chunks_ts ON chunks(ts);
+CREATE INDEX IF NOT EXISTS chunks_pending_vec ON chunks(ts, rid) WHERE vec IS NULL;
+CREATE INDEX IF NOT EXISTS chunks_kind_session ON chunks(kind, session_id, seq, rid);
+CREATE INDEX IF NOT EXISTS files_session_id ON files(session_id);
 CREATE TABLE IF NOT EXISTS chunk_files (
   chunk_rid INTEGER NOT NULL REFERENCES chunks(rid) ON DELETE CASCADE,
   path      TEXT NOT NULL,
@@ -498,10 +501,15 @@ impl VectorCache {
                 continue;
             }
             let row = &self.data[s * D..(s + 1) * D];
-            let mut dot = 0f64;
-            for j in 0..D {
-                dot += f64::from(row[j]) * f64::from(query[j]);
+            // Accumulate in f32 across 4 lanes so LLVM emits NEON/AVX FMA instructions.
+            let mut acc = [0.0f32; 4];
+            for (rc, qc) in row.chunks_exact(4).zip(query.chunks_exact(4)) {
+                acc[0] += rc[0] * qc[0];
+                acc[1] += rc[1] * qc[1];
+                acc[2] += rc[2] * qc[2];
+                acc[3] += rc[3] * qc[3];
             }
+            let dot = f64::from((acc[0] + acc[1]) + (acc[2] + acc[3]));
             if best.len() >= k && dot <= floor {
                 continue;
             }
@@ -1174,15 +1182,34 @@ impl HistoryStore {
         })
     }
 
+    /// All recorded file states `(size, mtime_ms)` in one query, for batch scan passes.
+    pub fn all_file_states(&self) -> Result<HashMap<String, (u64, i64)>> {
+        let inner = self.lock();
+        let c = inner.conn()?;
+        let mut st = c.prepare_cached("SELECT path, size, mtime_ms FROM files")?;
+        let mut out = HashMap::new();
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let path: String = r.get(0)?;
+            let size: i64 = r.get(1)?;
+            let mtime_ms: i64 = r.get(2)?;
+            out.insert(path, (size as u64, mtime_ms));
+        }
+        Ok(out)
+    }
+
     pub fn stats(&self) -> Result<HistoryStats> {
         let inner = self.lock();
         let c = inner.conn()?;
-        let (sessions, chunks, embedded): (i64, i64, i64) = c.query_row(
+        // Use the partial `chunks_pending_vec` index (`WHERE vec IS NULL`) instead of
+        // scanning every chunk page for `WHERE vec IS NOT NULL`.
+        let (sessions, chunks, pending): (i64, i64, i64) = c.query_row(
             "SELECT (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM chunks),
-             (SELECT COUNT(*) FROM chunks WHERE vec IS NOT NULL)",
+             (SELECT COUNT(*) FROM chunks WHERE vec IS NULL)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        let embedded = (chunks - pending).max(0);
         let db_bytes = if self.db_path == ":memory:" {
             let pc: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
             let ps: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
@@ -1209,7 +1236,7 @@ impl HistoryStore {
             let cache = {
                 let c = inner.conn()?;
                 let n: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM chunks WHERE vec IS NOT NULL",
+                    "SELECT (SELECT COUNT(*) FROM chunks) - (SELECT COUNT(*) FROM chunks WHERE vec IS NULL)",
                     [],
                     |r| r.get(0),
                 )?;
@@ -1518,6 +1545,43 @@ impl HistoryStore {
         }
         out.retain(|c| !c.chunks.is_empty());
         Ok(out)
+    }
+
+    /// Single-session counterpart of [`Self::distill_candidates`], using `chunks_kind_session`.
+    pub fn distill_candidate(&self, session_id: &str) -> Result<Option<DistillCandidate>> {
+        let inner = self.lock();
+        let c = inner.conn()?;
+        let row: Option<(Option<String>, i64)> = c
+            .prepare_cached("SELECT title, last_ts FROM sessions WHERE id = ?1 AND parent_id IS NULL")?
+            .query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((title, last_ts)) = row else {
+            return Ok(None);
+        };
+        let mut st = c.prepare_cached(
+            "SELECT id, seq, hash, length(text) AS chars, ts FROM chunks
+             WHERE kind = 'turn' AND session_id = ?1 ORDER BY seq, rid",
+        )?;
+        let chunks = st
+            .query_map([session_id], |r| {
+                Ok(CandidateChunk {
+                    id: r.get(0)?,
+                    seq: r.get(1)?,
+                    hash: r.get(2)?,
+                    chars: r.get(3)?,
+                    ts: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(DistillCandidate {
+            session_id: session_id.to_owned(),
+            title: title.filter(|t| !t.is_empty()),
+            last_ts,
+            chunks,
+        }))
     }
 
     /// Text of the given chunks, in the order given (missing ids skipped).

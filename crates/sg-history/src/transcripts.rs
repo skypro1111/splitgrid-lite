@@ -306,17 +306,18 @@ pub(crate) fn classify_user_text(raw: &str) -> UserTextKind {
 }
 
 pub(crate) fn peer_message_body(text: &str) -> String {
-    let lead = cached_regex_owned(format!(
-        "^[{JS_WS}]*Another Claude session sent a message:[{JS_WS}]*"
-    ));
-    let out = lead.replacen(text, 1, "");
-    let out = cached_regex(r"<agent-message(?:[^A-Za-z0-9_>][^>]*)?>").replace_all(&out, "");
+    static LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            "^[{JS_WS}]*Another Claude session sent a message:[{JS_WS}]*"
+        ))
+        .unwrap()
+    });
+    static TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<agent-message(?:[^A-Za-z0-9_>][^>]*)?>").unwrap());
+    let out = LEAD_RE.replacen(text, 1, "");
+    let out = TAG_RE.replace_all(&out, "");
     let out = out.replace("</agent-message>", "");
     js_trim(&out).to_string()
-}
-
-fn cached_regex_owned(pattern: String) -> &'static Regex {
-    cached_regex(Box::leak(pattern.into_boxed_str()))
 }
 
 // ─── Record helpers ──────────────────────────────────────────────────────────
