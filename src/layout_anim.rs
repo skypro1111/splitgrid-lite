@@ -146,13 +146,17 @@ impl crate::app::AppView {
         if moving {
             window.request_animation_frame();
         }
-        // Panes made this frame (the split's new one) are held too.
-        if moving || self.layout_anim.held {
+        // Hold terminal PTY resizes during split/close tweens, sidebar collapse/expand,
+        // and split/sidebar divider drags so shells get one SIGWINCH on settle.
+        let sidebar_moving = self.sidebar_anim.is_some_and(|(_, start)| start.elapsed() < crate::sidebar::SIDEBAR_ANIM);
+        let dragging_layout = matches!(self.drag, Some(crate::app::Drag::Sidebar | crate::app::Drag::Split { .. }));
+        let holding = moving || sidebar_moving || dragging_layout;
+        if holding || self.layout_anim.held {
             for pane in self.panes.values() {
-                pane.view.update(cx, |v, _| v.set_resize_hold(moving));
+                pane.view.update(cx, |v, _| v.set_resize_hold(holding));
             }
         }
-        self.layout_anim.held = moving;
+        self.layout_anim.held = holding;
     }
 }
 

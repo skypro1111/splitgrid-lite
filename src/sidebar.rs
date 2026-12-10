@@ -56,7 +56,7 @@ fn activity_label(kind: Kind, unviewed: bool, working_step: usize) -> AnyElement
     }
 }
 
-const SIDEBAR_ANIM: Duration = Duration::from_millis(150);
+pub(crate) const SIDEBAR_ANIM: Duration = Duration::from_millis(150);
 
 impl AppView {
     /// The sidebar's resting width for its current state.
