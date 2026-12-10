@@ -22,8 +22,10 @@ export function relTime(ms: number, now: number): string {
   return `${Math.round(d / 86400)}d`;
 }
 
+const CLOCK_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+
 export function clock(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return CLOCK_FMT.format(ms);
 }
 
 /** A subagent (a small bot) or a shell (a prompt) icon. */

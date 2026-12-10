@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { answerable, buildAnswers, canTypeOther, chooseOther, cmdErrorText, emptyForm, isAnswered, toggle, utf8Bytes, type QuestionForm as QForm } from '@/lib/answer';
 import { MAX_OTHER_BYTES, type Answer, type Item, type Pending, type ProducerState, type Resumable, type Session, type SlashCommand } from '@/lib/protocol';
 import { filterCommands, filterResumable, pickCommand, relativeTime, RESUME_COMMAND, resumePrompt, resumeQuery, slashQuery, sourceLabel, withResume } from '@/lib/slash';
@@ -42,13 +42,15 @@ function inputText(input: unknown): string | null {
   }
 }
 
-function ToolRow({ call, result }: { call: Item | null; result: Item | null }) {
+const ToolRow = memo(function ToolRow({ call, result }: { call: Item | null; result: Item | null }) {
+  const [open, setOpen] = useState(false);
   const name = call?.tool?.name ?? 'Tool result';
   const summary = call?.tool?.summary ?? '';
   const status = !result ? 'run' : result.isError ? 'err' : 'ok';
-  const input = inputText(call?.tool?.input);
+  // Only serialize tool JSON input when the <details> disclosure is actually expanded.
+  const input = useMemo(() => (open ? inputText(call?.tool?.input) : null), [open, call?.tool?.input]);
   return (
-    <details className={`tool tool-${status}`}>
+    <details className={`tool tool-${status}`} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
         <span className="tool-icon" aria-hidden="true">
           {status === 'run' ? '…' : status === 'err' ? '✕' : '✓'}
@@ -56,27 +58,29 @@ function ToolRow({ call, result }: { call: Item | null; result: Item | null }) {
         <span className="tool-name">{name}</span>
         <span className="tool-sum">{summary}</span>
       </summary>
-      <div className="tool-body">
-        {input && (
-          <>
-            <div className="tool-label">Input</div>
-            <pre>{input}</pre>
-          </>
-        )}
-        {result ? (
-          <>
-            <div className="tool-label">{result.isError ? 'Error' : 'Result'}</div>
-            <pre>{result.text || '(empty)'}</pre>
-          </>
-        ) : (
-          <div className="tool-label">Running…</div>
-        )}
-      </div>
+      {open && (
+        <div className="tool-body">
+          {input && (
+            <>
+              <div className="tool-label">Input</div>
+              <pre>{input}</pre>
+            </>
+          )}
+          {result ? (
+            <>
+              <div className="tool-label">{result.isError ? 'Error' : 'Result'}</div>
+              <pre>{result.text || '(empty)'}</pre>
+            </>
+          ) : (
+            <div className="tool-label">Running…</div>
+          )}
+        </div>
+      )}
     </details>
   );
-}
+});
 
-function Message({ item }: { item: Item }) {
+const Message = memo(function Message({ item }: { item: Item }) {
   if (item.kind === 'notice') {
     return <div className="notice">{item.text}</div>;
   }
@@ -89,7 +93,34 @@ function Message({ item }: { item: Item }) {
       {item.ts ? <div className="msg-time">{clock(item.ts)}</div> : null}
     </div>
   );
-}
+});
+
+const ChatRows = memo(function ChatRows({
+  rows,
+  loaded,
+  hasItems,
+  working,
+}: {
+  rows: Row[];
+  loaded: boolean;
+  hasItems: boolean;
+  working: boolean;
+}) {
+  return (
+    <div className="chat-list">
+      {!loaded && !hasItems && <div className="chat-empty">Loading…</div>}
+      {loaded && rows.length === 0 && <div className="chat-empty">No messages yet.</div>}
+      {rows.map((r) => (r.kind === 'msg' ? <Message key={r.item.id} item={r.item} /> : <ToolRow key={r.key} call={r.call} result={r.result} />))}
+      {working && (
+        <div className="typing" aria-label="working">
+          <span />
+          <span />
+          <span />
+        </div>
+      )}
+    </div>
+  );
+});
 
 function PendingPanel({ pending, hint }: { pending: Pending; hint?: string | null }) {
   if (pending.kind === 'permission') {
@@ -724,18 +755,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
       </header>
 
       <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
-        <div className="chat-list">
-          {!loaded && !items && <div className="chat-empty">Loading…</div>}
-          {loaded && rows.length === 0 && <div className="chat-empty">No messages yet.</div>}
-          {rows.map((r) => (r.kind === 'msg' ? <Message key={r.item.id} item={r.item} /> : <ToolRow key={r.key} call={r.call} result={r.result} />))}
-          {working && (
-            <div className="typing" aria-label="working">
-              <span />
-              <span />
-              <span />
-            </div>
-          )}
-        </div>
+        <ChatRows rows={rows} loaded={loaded} hasItems={Boolean(items)} working={working} />
       </div>
 
       {!atBottom && (

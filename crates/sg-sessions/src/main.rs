@@ -85,6 +85,29 @@ fn main() {
 }
 
 fn icon_turned_off(settings: &Path) -> bool {
-    let v: Option<serde_json::Value> = std::fs::read(settings).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    v.and_then(|v| v.get("ptydMenuBarIcon")?.as_bool()) == Some(false)
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::SystemTime;
+    type Stamp = (Option<SystemTime>, u64, u64);
+    thread_local! {
+        static CACHE: RefCell<Option<(Option<Stamp>, bool)>> = const { RefCell::new(None) };
+    }
+    let stamp = std::fs::metadata(settings)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len(), m.ino()));
+    CACHE.with(|c| {
+        if let Some((prev, val)) = c.borrow().as_ref()
+            && *prev == stamp
+        {
+            return *val;
+        }
+        let off = stamp.is_some()
+            && std::fs::read(settings)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("ptydMenuBarIcon")?.as_bool())
+                == Some(false);
+        *c.borrow_mut() = Some((stamp, off));
+        off
+    })
 }

@@ -24,10 +24,12 @@ const components: Components = {
   ),
 };
 
+const REMARK_PLUGINS = [remarkGfm];
+
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} skipHtml components={components}>
         {text}
       </ReactMarkdown>
     </div>
