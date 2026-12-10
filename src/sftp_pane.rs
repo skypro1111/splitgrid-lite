@@ -93,21 +93,29 @@ impl Side {
         }
     }
 
-    fn sorted(&self) -> Vec<Entry> {
-        let mut v = self.entries.clone();
+    /// Keep `self.entries` sorted in place (called on `load` and column-header click),
+    /// pre-lowercasing names once instead of cloning & re-sorting on every render/click/key.
+    fn resort(&mut self) {
         let (col, asc) = self.sort;
-        v.sort_by(|a, b| {
-            let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+        let mut keyed: Vec<(Entry, String)> = self
+            .entries
+            .drain(..)
+            .map(|e| {
+                let lower = e.name.to_lowercase();
+                (e, lower)
+            })
+            .collect();
+        keyed.sort_by(|(a, al), (b, bl)| {
             let ord = match col {
-                Col::Name => by_name(),
-                Col::Size => a.size.cmp(&b.size).then_with(by_name),
-                Col::Modified => a.modified.cmp(&b.modified).then_with(by_name),
-                Col::Mode => a.mode.cmp(&b.mode).then_with(by_name),
+                Col::Name => al.cmp(bl),
+                Col::Size => a.size.cmp(&b.size).then_with(|| al.cmp(bl)),
+                Col::Modified => a.modified.cmp(&b.modified).then_with(|| al.cmp(bl)),
+                Col::Mode => a.mode.cmp(&b.mode).then_with(|| al.cmp(bl)),
             };
             // Folders first whatever the direction.
             b.is_dir.cmp(&a.is_dir).then(if asc { ord } else { ord.reverse() })
         });
-        v
+        self.entries = keyed.into_iter().map(|(e, _)| e).collect();
     }
 
     fn join(&self, name: &str) -> String {
@@ -316,7 +324,10 @@ impl SftpPane {
                 side.selected.clear();
                 side.anchor = None;
                 match result {
-                    Ok(entries) => side.entries = entries,
+                    Ok(entries) => {
+                        side.entries = entries;
+                        side.resort();
+                    }
                     Err(e) => {
                         side.entries.clear();
                         side.error = Some(format!("{e:#}"));
@@ -343,8 +354,7 @@ impl SftpPane {
     // ── Selection and keys ──────────────────────────────────────────────────
 
     fn click_row(&mut self, kind: SideKind, ix: usize, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.side_ref(kind).sorted();
-        let Some(entry) = rows.get(ix).cloned() else { return };
+        let Some(entry) = self.side_ref(kind).entries.get(ix).cloned() else { return };
         if ev.click_count() >= 2 {
             let path = self.side_ref(kind).join(&entry.name);
             if entry.is_dir {
@@ -364,7 +374,8 @@ impl SftpPane {
             side.anchor = Some(ix);
         } else if m.shift && let Some(a) = side.anchor {
             let (lo, hi) = if a <= ix { (a, ix) } else { (ix, a) };
-            side.selected = rows[lo..=hi].iter().map(|e| e.name.clone()).collect();
+            let hi = hi.min(side.entries.len().saturating_sub(1));
+            side.selected = side.entries[lo..=hi].iter().map(|e| e.name.clone()).collect();
         } else {
             side.selected = [entry.name.clone()].into();
             side.anchor = Some(ix);
@@ -377,17 +388,16 @@ impl SftpPane {
         if self.inline.is_some() || self.side_ref(kind).confirm_delete {
             return;
         }
-        let rows = self.side_ref(kind).sorted();
         let side = self.side(kind);
-        let current = side.selected.iter().next().and_then(|n| rows.iter().position(|e| &e.name == n));
+        let current = side.selected.iter().next().and_then(|n| side.entries.iter().position(|e| &e.name == n));
         match ev.keystroke.key.as_str() {
-            "up" | "down" if !rows.is_empty() => {
+            "up" | "down" if !side.entries.is_empty() => {
                 let next = match (current, ev.keystroke.key.as_str()) {
                     (None, _) => 0,
                     (Some(i), "up") => i.saturating_sub(1),
-                    (Some(i), _) => (i + 1).min(rows.len() - 1),
+                    (Some(i), _) => (i + 1).min(side.entries.len() - 1),
                 };
-                side.selected = [rows[next].name.clone()].into();
+                side.selected = [side.entries[next].name.clone()].into();
                 side.anchor = Some(next);
                 cx.notify();
             }
@@ -395,11 +405,13 @@ impl SftpPane {
                 if let Some(i) = current
                     && side.selected.len() == 1
                 {
-                    let path = side.join(&rows[i].name);
-                    if rows[i].is_dir {
+                    let path = side.join(&side.entries[i].name);
+                    let is_dir = side.entries[i].is_dir;
+                    let size = side.entries[i].size;
+                    if is_dir {
                         self.navigate(kind, path, cx);
                     } else if kind == SideKind::Remote {
-                        self.open_remote(path, rows[i].size, window, cx);
+                        self.open_remote(path, size, window, cx);
                     }
                 }
             }
@@ -965,8 +977,11 @@ impl Render for SftpPane {
                 )
         });
 
+        // Remote editor covers the entire pane: skip rendering both occluded tables beneath it.
+        if let Some(remote_editor) = self.render_remote_editor(cx) {
+            return div().relative().size_full().child(remote_editor).into_any_element();
+        }
         let menu = self.menu.map(|(kind, at)| self.render_menu(kind, at, cx));
-        let remote_editor = self.render_remote_editor(cx);
 
         div()
             .relative()
@@ -1008,7 +1023,6 @@ impl Render for SftpPane {
             })
             .children(progress)
             .children(menu)
-            .children(remote_editor)
             .into_any_element()
     }
 }
@@ -1056,7 +1070,7 @@ impl SftpPane {
 
     fn render_table(&self, kind: SideKind, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let side = self.side_ref(kind);
-        let rows = side.sorted();
+        let rows = &side.entries;
         let width = side.width.get();
         let (show_size, show_mod, show_mode) = (width >= 240., width >= 360., width >= 460.);
         let fs = px(FONT * 0.92);
@@ -1141,6 +1155,7 @@ impl SftpPane {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let side = this.side(kind);
                     side.sort = if side.sort.0 == col { (col, !side.sort.1) } else { (col, true) };
+                    side.resort();
                     cx.notify();
                 }))
         };
