@@ -1189,16 +1189,24 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
             }
         }
         Op::Import { table, path, schema } => {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) => return fail_with(("import_failed", format!("{}: {e}", path.display()))),
+            // Read and parse CSV off the UI thread (matches Op::Export above).
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                    let mut matrix = parse_csv(text, detect_delimiter(text));
+                    if matrix.is_empty() {
+                        return Err("CSV is empty".into());
+                    }
+                    let headers = matrix.remove(0);
+                    Ok::<_, String>((headers, matrix))
+                })
+                .await;
+            let (headers, matrix) = match parsed {
+                Ok(v) => v,
+                Err(e) => return fail_with(("import_failed", e)),
             };
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let mut matrix = parse_csv(text, detect_delimiter(text));
-            if matrix.is_empty() {
-                return fail_with(("import_failed", "CSV is empty".into()));
-            }
-            let headers = matrix.remove(0);
             if let Err(f) = wait_ready(&pane, true, cx).await {
                 return fail_with(or_code(f, "import_failed"));
             }
@@ -1207,7 +1215,12 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
                 Some(f) => (Some(f.schema), f.name),
                 None => (schema.or_else(|| current_schema(&catalog, d)), table.clone()),
             };
-            let stmts = insert_batches(&table_sql(sch.as_deref(), &name, d), &headers, &matrix, d);
+            let table_expr = table_sql(sch.as_deref(), &name, d);
+            let row_count = matrix.len();
+            let stmts = cx
+                .background_executor()
+                .spawn(async move { insert_batches(&table_expr, &headers, &matrix, d) })
+                .await;
             if stmts.is_empty() {
                 return success(&note, json!({ "table": table, "imported": 0 }));
             }
@@ -1219,7 +1232,7 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
                 Ok(_) => {
                     let reload = TableRef::new(sch.as_deref(), &name);
                     pane.update(cx, |p, cx| p.agent_reload_table(&reload, cx));
-                    let mut out = json!({ "table": table, "imported": matrix.len() });
+                    let mut out = json!({ "table": table, "imported": row_count });
                     if !committed {
                         out["committed"] = false.into();
                         out["note"] = "the pane is in Manual commit mode: the rows are in its open transaction until the user commits".into();

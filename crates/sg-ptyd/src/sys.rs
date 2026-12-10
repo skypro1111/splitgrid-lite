@@ -93,9 +93,38 @@ pub fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<Owne
     }
 }
 
+/// A kqueue fd that becomes readable (in `select(2)`) as soon as `pid` exits.
+/// Lets an idle daemon sleep indefinitely with 0 wakeups/sec instead of 4Hz polling.
+pub fn watch_child_exit(pid: i32) -> Option<OwnedFd> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: kqueue + kevent with stack structs; fd is wrapped in OwnedFd or closed on error.
+    unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            return None;
+        }
+        libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC);
+        let kev = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+            libc::close(kq);
+            return None;
+        }
+        Some(OwnedFd::from_raw_fd(kq))
+    }
+}
+
 /// poll(2)'s interface over select(2): poll(2) is documented as unsupported
 /// on devices on macOS (the PTY master is one); select works on them. Fds of
-/// -1 are skipped; fds past FD_SETSIZE get POLLNVAL.
+/// -1 are skipped; fds past FD_SETSIZE get POLLNVAL. `timeout_ms < 0` waits indefinitely.
 pub fn select_poll(fds: &mut [libc::pollfd], timeout_ms: i32) {
     // SAFETY: fd_sets are zeroed and only touched with in-range fds.
     unsafe {
@@ -121,8 +150,13 @@ pub fn select_poll(fds: &mut [libc::pollfd], timeout_ms: i32) {
             }
             max = max.max(p.fd);
         }
-        let mut tv = libc::timeval { tv_sec: (timeout_ms / 1000) as _, tv_usec: ((timeout_ms % 1000) * 1000) as _ };
-        let n = libc::select(max + 1, &mut rd, &mut wr, std::ptr::null_mut(), &mut tv);
+        let mut tv = if timeout_ms >= 0 {
+            libc::timeval { tv_sec: (timeout_ms / 1000) as _, tv_usec: ((timeout_ms % 1000) * 1000) as _ }
+        } else {
+            libc::timeval { tv_sec: 0, tv_usec: 0 }
+        };
+        let tv_ptr = if timeout_ms >= 0 { &mut tv as *mut _ } else { std::ptr::null_mut() };
+        let n = libc::select(max + 1, &mut rd, &mut wr, std::ptr::null_mut(), tv_ptr);
         if n <= 0 {
             return;
         }

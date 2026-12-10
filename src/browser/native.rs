@@ -82,6 +82,10 @@ pub(super) struct Native {
     shown: Cell<bool>,
     /// The pane's laid-out size in points (top-left origin), for `viewport`.
     size: Cell<(f64, f64)>,
+    /// Last applied `(x, y, w, h)` in window points, to skip redundant per-frame ObjC calls.
+    last_frame: Cell<Option<(f64, f64, f64, f64)>>,
+    /// Last applied page zoom factor, to skip per-frame `pageZoom()` ObjC calls.
+    zoom: Cell<f64>,
     alpha: Cell<f64>,
     destroyed: Cell<bool>,
     _keep: RefCell<Vec<Box<dyn std::any::Any>>>,
@@ -183,6 +187,8 @@ impl Native {
             page_focused,
             shown: Cell::new(false),
             size: Cell::new(initial),
+            last_frame: Cell::new(None),
+            zoom: Cell::new(1.0),
             alpha: Cell::new(1.),
             destroyed: Cell::new(false),
             _keep: RefCell::new(vec![Box::new(block), Box::new(key_block)]),
@@ -202,6 +208,7 @@ impl Native {
             return;
         }
         if !shown && self.shown.get() {
+            self.last_frame.set(None);
             self.release_keyboard();
             self.wk.setHidden(true);
         }
@@ -225,10 +232,22 @@ impl Native {
         }
         self.size.set((w, h));
         if !self.shown.get() || w < 2. || h < 2. {
+            self.last_frame.set(None);
             if !self.wk.isHidden() {
                 self.release_keyboard();
                 self.wk.setHidden(true);
             }
+            return;
+        }
+        // Fast path: when DevTools isn't docked inside our superview, skip ObjC
+        // superview/bounds/frame queries on steady-state GPUI frames.
+        if !self.devtools_open()
+            && let Some((lx, ly, lw, lh)) = self.last_frame.get()
+            && (lx - x).abs() < 0.25
+            && (ly - y).abs() < 0.25
+            && (lw - w).abs() < 0.25
+            && (lh - h).abs() < 0.25
+        {
             return;
         }
         let Some(parent) = (unsafe { self.wk.superview() }) else { return };
@@ -236,13 +255,18 @@ impl Native {
         let frame = (x, fy, w, h);
         // Against the view's real frame: WebKit moves it too (a docked inspector).
         let f = self.wk.frame();
-        if (f.origin.x, f.origin.y, f.size.width, f.size.height) != frame {
+        if (f.origin.x - x).abs() >= 0.25
+            || (f.origin.y - fy).abs() >= 0.25
+            || (f.size.width - w).abs() >= 0.25
+            || (f.size.height - h).abs() >= 0.25
+        {
             self.wk.setFrame(CGRect::new(CGPoint::new(x, fy), CGSize::new(w, h)));
             log::debug!("browser: webview frame {frame:?} for pane bounds ({x}, {y}, {w}, {h}) in a {}pt-high view", parent.bounds().size.height);
         }
         if self.wk.isHidden() {
             self.wk.setHidden(false);
         }
+        self.last_frame.set(Some((x, y, w, h)));
     }
 
     /// The applied native frame (bottom-left origin), the parent's height and
@@ -360,9 +384,10 @@ impl Native {
 
     /// Page zoom (pane zoom × UI zoom); a no-op when it's already that.
     pub fn set_zoom(&self, factor: f64) {
-        if self.destroyed.get() || (unsafe { self.wk().pageZoom() } - factor).abs() < 1e-6 {
+        if self.destroyed.get() || (self.zoom.get() - factor).abs() < 1e-6 {
             return;
         }
+        self.zoom.set(factor);
         unsafe { self.wk().setPageZoom(factor) };
     }
 
@@ -441,12 +466,28 @@ impl Native {
         let tx = RefCell::new(Some(tx));
         let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
             let Some(tx) = tx.borrow_mut().take() else { return };
-            let result = match (unsafe { image.as_ref() }, unsafe { error.as_ref() }) {
-                (_, Some(error)) => Err(anyhow!("snapshot failed: {}", error.localizedDescription())),
-                (Some(image), None) => png_of(image),
-                (None, None) => Err(anyhow!("snapshot failed")),
-            };
-            let _ = tx.send(result);
+            match (unsafe { image.as_ref() }, unsafe { error.as_ref() }) {
+                (_, Some(error)) => {
+                    let _ = tx.send(Err(anyhow!("snapshot failed: {}", error.localizedDescription())));
+                }
+                (Some(image), None) => match extract_snapshot(image) {
+                    Ok(SnapshotPixels::Raw { width, height, spp, data }) => {
+                        // Run zlib PNG encoding off the macOS main thread so the UI never freezes.
+                        std::thread::spawn(move || {
+                            let _ = tx.send(encode_png(width, height, spp, &data));
+                        });
+                    }
+                    Ok(SnapshotPixels::Png(bytes)) => {
+                        let _ = tx.send(Ok(bytes));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                },
+                (None, None) => {
+                    let _ = tx.send(Err(anyhow!("snapshot failed")));
+                }
+            }
         });
         unsafe {
             let config = WKSnapshotConfiguration::new(mtm);
@@ -582,9 +623,51 @@ fn to_json(value: &AnyObject) -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::from_slice(&data.to_vec())?)
 }
 
-fn png_of(image: &NSImage) -> anyhow::Result<Vec<u8>> {
+enum SnapshotPixels {
+    Raw { width: u32, height: u32, spp: usize, data: Vec<u8> },
+    Png(Vec<u8>),
+}
+
+/// Extract uncompressed pixel bytes quickly on the main thread so PNG zlib
+/// compression can run on a background thread.
+fn extract_snapshot(image: &NSImage) -> anyhow::Result<SnapshotPixels> {
     let tiff: Retained<NSData> = image.TIFFRepresentation().context("snapshot has no bitmap")?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff).context("snapshot bitmap unreadable")?;
+    let w = rep.pixelsWide();
+    let h = rep.pixelsHigh();
+    let spp = rep.samplesPerPixel();
+    let bps = rep.bitsPerSample();
+    let bpr = rep.bytesPerRow();
+    if w > 0 && h > 0 && bps == 8 && !rep.isPlanar() && (spp == 3 || spp == 4) {
+        let ptr = rep.bitmapData();
+        if !ptr.is_null() {
+            let (w, h, spp, bpr) = (w as usize, h as usize, spp as usize, bpr as usize);
+            let row_bytes = w * spp;
+            if bpr >= row_bytes {
+                let mut data = Vec::with_capacity(row_bytes * h);
+                for y in 0..h {
+                    // SAFETY: `bitmapData` holds at least `h * bpr` readable bytes while `rep` is alive.
+                    let row = unsafe { std::slice::from_raw_parts(ptr.add(y * bpr), row_bytes) };
+                    data.extend_from_slice(row);
+                }
+                return Ok(SnapshotPixels::Raw { width: w as u32, height: h as u32, spp, data });
+            }
+        }
+    }
+    // Fallback for uncommon pixel layouts.
     let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }.context("PNG encoding failed")?;
-    Ok(png.to_vec())
+    Ok(SnapshotPixels::Png(png.to_vec()))
+}
+
+fn encode_png(width: u32, height: u32, spp: usize, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 4);
+    {
+        let mut enc = png::Encoder::new(&mut out, width, height);
+        enc.set_color(if spp == 4 { png::ColorType::Rgba } else { png::ColorType::Rgb });
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().context("PNG header failed")?;
+        writer.write_image_data(data).context("PNG encoding failed")?;
+    }
+    Ok(out)
 }

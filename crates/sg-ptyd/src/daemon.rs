@@ -351,15 +351,20 @@ impl Daemon {
     }
 
     pub fn run(mut self) -> ! {
+        // Watch the shell PID via kqueue(EVFILT_PROC / NOTE_EXIT) so an idle
+        // daemon sleeps with 0 wakeups/sec instead of polling every 250ms.
+        let mut child_watch = sys::watch_child_exit(self.child_pid);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
         loop {
-            let mut pfds = vec![
-                libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd {
-                    fd: if self.pty_eof { -1 } else { self.master },
-                    events: libc::POLLIN | if self.to_pty.is_empty() { 0 } else { libc::POLLOUT },
-                    revents: 0,
-                },
-            ];
+            pfds.clear();
+            pfds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.push(libc::pollfd {
+                fd: if self.pty_eof { -1 } else { self.master },
+                events: libc::POLLIN | if self.to_pty.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            });
+            let watch_fd = child_watch.as_ref().map_or(-1, |f| f.as_raw_fd());
+            pfds.push(libc::pollfd { fd: watch_fd, events: if watch_fd >= 0 { libc::POLLIN } else { 0 }, revents: 0 });
             let reading = self.to_pty.len() < PTY_IN_CAP;
             for c in &self.conns {
                 let mut ev = 0;
@@ -371,7 +376,13 @@ impl Daemon {
                 }
                 pfds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
-            let timeout = if self.kill_deadline.is_some() || self.pty_eof { 50 } else { 250 };
+            let timeout = if self.kill_deadline.is_some() || self.pty_eof {
+                50
+            } else if child_watch.is_some() {
+                -1
+            } else {
+                250
+            };
             // select(2) rather than poll(2): macOS has long documented poll as
             // unsupported on devices, and the PTY master is one.
             sys::select_poll(&mut pfds, timeout);
@@ -385,9 +396,13 @@ impl Daemon {
             if pfds[1].revents & libc::POLLOUT != 0 || !self.to_pty.is_empty() {
                 self.write_pty();
             }
-            let n = self.conns.len().min(pfds.len() - 2);
+            if pfds[2].revents != 0 {
+                // Child exited: drop the one-shot kqueue fd so we don't busy-loop if reaping takes a moment.
+                child_watch = None;
+            }
+            let n = self.conns.len().min(pfds.len() - 3);
             for i in 0..n {
-                let re = pfds[i + 2].revents;
+                let re = pfds[i + 3].revents;
                 if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     self.read_conn(i);
                 }

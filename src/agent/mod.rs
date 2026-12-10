@@ -381,17 +381,26 @@ impl crate::app::AppView {
             "hook" => {
                 let terminal = req.query("terminal").map(str::to_owned).or_else(|| req.body["terminal"].as_str().map(str::to_owned));
                 let mut event = req.query("event").map(str::to_owned).or_else(|| req.body["event"].as_str().map(str::to_owned));
+                let pre_normalized = req.antigravity_event.clone();
                 req.respond(json!({}));
-                // Antigravity's payloads read as Claude's; one Lite doesn't follow is dropped.
+                // Antigravity's payloads are pre-normalized on the HTTP worker thread in server.rs.
                 let mut req_body = req_body;
-                let from_antigravity = antigravity::is_antigravity(&req_body);
-                if from_antigravity {
+                let from_antigravity = if let Some(ev) = pre_normalized {
+                    event = Some(ev);
+                    true
+                } else if antigravity::is_antigravity(&req_body) {
                     let home = std::env::home_dir().unwrap_or_default();
                     match antigravity::normalize(&req_body, &home) {
-                        Some((e, body)) => (event, req_body) = (Some(e.to_owned()), body),
+                        Some((e, body)) => {
+                            event = Some(e.to_owned());
+                            req_body = body;
+                            true
+                        }
                         None => return,
                     }
-                }
+                } else {
+                    false
+                };
                 if let (Some(terminal), Some(event)) = (terminal, event)
                     && self.state.workspaces.iter().any(|w| w.container(&terminal).is_some())
                 {
