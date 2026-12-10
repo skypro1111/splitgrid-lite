@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +149,10 @@ pub trait Canceller: Send + Sync {
     fn cancel(&self) -> BoxFuture<'static, anyhow::Result<()>>;
 }
 
+/// Bounded event-channel depth between SQL drivers and the UI (~32 × 500 = 16k
+/// rows in flight), preventing multi-GB OOM spikes on accidental `SELECT *`.
+pub const EVENT_CHANNEL_CAPACITY: usize = 32;
+
 /// An open connection. One statement at a time; `execute` streams into `events`.
 /// When the receiver is dropped the driver stops fetching and returns `Ok`.
 #[async_trait::async_trait]
@@ -160,7 +164,7 @@ pub trait Connection: Send {
 
     /// Run ONE statement (the pane splits scripts with sql-lang). `params` bind
     /// the dialect's native placeholders ($1 / ? / @P1).
-    async fn execute(&mut self, sql: &str, params: &[Value], events: UnboundedSender<Event>) -> anyhow::Result<()>;
+    async fn execute(&mut self, sql: &str, params: &[Value], events: Sender<Event>) -> anyhow::Result<()>;
 
     /// Cancels whatever `execute` is running on this connection.
     fn canceller(&self) -> Arc<dyn Canceller>;

@@ -148,7 +148,7 @@ impl SqlPane {
 
     /// Run one statement on the active session outside the pane's queue (an export's read).
     #[allow(clippy::type_complexity)]
-    pub(crate) fn agent_stream(&self, sql: String) -> Option<(mpsc::UnboundedReceiver<Event>, impl Future<Output = anyhow::Result<()>> + use<>)> {
+    pub(crate) fn agent_stream(&self, sql: String) -> Option<(mpsc::Receiver<Event>, impl Future<Output = anyhow::Result<()>> + use<>)> {
         Some(self.session.as_ref()?.execute(sql, Vec::new()))
     }
 

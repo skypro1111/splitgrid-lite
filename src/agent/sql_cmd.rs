@@ -515,7 +515,7 @@ impl Sink {
 
 /// Stream one SELECT's rows into `path`; the row count.
 async fn write_export(
-    mut events: futures::channel::mpsc::UnboundedReceiver<Event>,
+    mut events: futures::channel::mpsc::Receiver<Event>,
     done: impl Future<Output = anyhow::Result<()>>,
     path: PathBuf,
     format: Format,

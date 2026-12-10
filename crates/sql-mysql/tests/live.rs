@@ -29,7 +29,7 @@ fn config() -> Option<ConnectConfig> {
 }
 
 async fn run(conn: &mut Box<dyn Connection>, sql: &str, params: &[Value]) -> anyhow::Result<Vec<Event>> {
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     conn.execute(sql, params, tx).await?;
     Ok(rx.collect().await)
 }
@@ -143,7 +143,7 @@ async fn live_mysql() -> anyhow::Result<()> {
     assert_eq!(rows(&run(&mut conn, "select 7", &[]).await?)[0], vec![Value::Int(7)]);
 
     // A dropped receiver stops the stream without an error.
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     drop(rx);
     conn.execute("select * from information_schema.columns", &[], tx).await?;
 

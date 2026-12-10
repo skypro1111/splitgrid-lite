@@ -13,7 +13,7 @@ use futures::channel::{mpsc, oneshot};
 use sql_core::{Canceller, Catalog, ConnectConfig, Connection, Dialect, Event, TableRef, Value};
 
 enum Job {
-    Execute { sql: String, params: Vec<Value>, events: mpsc::UnboundedSender<Event>, done: oneshot::Sender<Result<()>> },
+    Execute { sql: String, params: Vec<Value>, events: mpsc::Sender<Event>, done: oneshot::Sender<Result<()>> },
     Introspect(oneshot::Sender<Result<Catalog>>),
     Ddl(TableRef, oneshot::Sender<Result<String>>),
     Databases(oneshot::Sender<Result<Vec<String>>>),
@@ -98,8 +98,8 @@ impl Session {
 
     /// Run one statement; its results stream into the returned receiver, and
     /// the second future resolves when it is done. Dropping the receiver stops the fetch.
-    pub fn execute(&self, sql: String, params: Vec<Value>) -> (mpsc::UnboundedReceiver<Event>, impl Future<Output = Result<()>> + use<>) {
-        let (events, rx) = mpsc::unbounded();
+    pub fn execute(&self, sql: String, params: Vec<Value>) -> (mpsc::Receiver<Event>, impl Future<Output = Result<()>> + use<>) {
+        let (events, rx) = mpsc::channel(sql_core::EVENT_CHANNEL_CAPACITY);
         let done = self.send(|done| Job::Execute { sql, params, events, done });
         (rx, flatten(done))
     }

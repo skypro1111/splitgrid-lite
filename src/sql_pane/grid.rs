@@ -312,10 +312,19 @@ impl ResultGrid {
     }
 
     fn autosize(&mut self) {
+        let from = self.sampled;
         let upto = self.model.row_count().min(model::AUTOSIZE_SAMPLE);
+        if from > 0 && upto <= from {
+            return;
+        }
         for col in 0..self.widths.len() {
             if !self.resized[col] {
-                self.widths[col] = self.fit_width(col, 0..upto);
+                if from == 0 {
+                    self.widths[col] = self.fit_width(col, 0..upto);
+                } else {
+                    let delta = self.fit_width(col, from..upto);
+                    self.widths[col] = self.widths[col].max(delta);
+                }
             }
         }
         self.sampled = upto;

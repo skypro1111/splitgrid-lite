@@ -40,11 +40,14 @@ impl CompletionProvider for SqlCompletion {
     fn completions(&self, text: &Rope, offset: usize, _: CompletionContext, _: &mut Window, cx: &mut App) -> Task<Result<CompletionResponse>> {
         let (rope, catalog, dialect) = (text.clone(), self.0.catalog.borrow().clone(), self.0.dialect.get());
         cx.background_executor().spawn(async move {
+            const MAX_UI_COMPLETIONS: usize = 250;
             let res = sql_lang::complete(&rope.to_string(), offset, dialect, &catalog);
             let range = lsp_types::Range { start: rope.offset_to_position(res.replace.start), end: rope.offset_to_position(res.replace.end) };
+            let is_incomplete = res.items.len() > MAX_UI_COMPLETIONS;
             let items = res
                 .items
                 .into_iter()
+                .take(MAX_UI_COMPLETIONS)
                 .enumerate()
                 .map(|(i, c)| CompletionItem {
                     label: c.label,
@@ -56,7 +59,7 @@ impl CompletionProvider for SqlCompletion {
                     ..Default::default()
                 })
                 .collect();
-            Ok(CompletionResponse::Array(items))
+            Ok(CompletionResponse::List(lsp_types::CompletionList { is_incomplete, items }))
         })
     }
 

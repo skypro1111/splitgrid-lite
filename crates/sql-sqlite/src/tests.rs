@@ -14,7 +14,7 @@ async fn run(
     sql: &str,
     params: &[Value],
 ) -> anyhow::Result<Vec<Event>> {
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     c.execute(sql, params, tx).await?;
     Ok(futures::StreamExt::collect(rx).await)
 }
@@ -149,7 +149,7 @@ async fn streams_in_batches_and_runs_each_statement() {
     assert_eq!(ev.len(), 2);
 
     // A dropped receiver stops the statement without an error.
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     drop(rx);
     c.execute(
         "with recursive n(x) as (select 1 union all select x + 1 from n) select x from n",

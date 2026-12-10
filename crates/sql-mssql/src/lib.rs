@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::TryStreamExt as _;
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt as _;
+use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
 use sql_core::{Canceller, Catalog, Column, ConnectConfig, Connection, Dialect, Event, TableRef, Value};
 use tiberius::{AuthMethod, ColumnType, Config, EncryptionLevel, Query, QueryItem, ToSql};
@@ -234,7 +235,7 @@ impl MssqlConnection {
 
 /// Turns the stream (plus what the tap saw) into events.
 struct Results<'a> {
-    tx: &'a UnboundedSender<Event>,
+    tx: &'a mut Sender<Event>,
     /// Column types of the open result set.
     open: Option<Vec<ColumnType>>,
     rows: Vec<Vec<Value>>,
@@ -246,41 +247,47 @@ struct Results<'a> {
 
 impl Results<'_> {
     /// Each returns false once the receiver is gone.
-    fn send(&mut self, e: Event) -> bool {
+    async fn send(&mut self, e: Event) -> bool {
         self.emitted = true;
-        self.tx.unbounded_send(e).is_ok()
+        self.tx.send(e).await.is_ok()
     }
 
-    fn flush(&mut self) -> bool {
+    async fn flush(&mut self) -> bool {
         self.since = Instant::now();
-        self.rows.is_empty() || self.tx.unbounded_send(Event::Rows(std::mem::take(&mut self.rows))).is_ok()
+        self.rows.is_empty() || self.tx.send(Event::Rows(std::mem::take(&mut self.rows))).await.is_ok()
     }
 
-    fn close(&mut self) -> bool {
+    async fn close(&mut self) -> bool {
         if self.open.take().is_none() {
             return true;
         }
-        self.flush() && self.send(Event::ResultEnd { affected: None })
+        self.flush().await && self.send(Event::ResultEnd { affected: None }).await
     }
 
-    fn drain(&mut self, tapped: Vec<Tapped>) -> bool {
-        tapped.into_iter().all(|t| match t {
-            Tapped::Message(m) => self.send(Event::Notice(m)),
-            Tapped::Database(db) => {
-                self.database = Some(db);
-                true
+    async fn drain(&mut self, tapped: Vec<Tapped>) -> bool {
+        for t in tapped {
+            let ok = match t {
+                Tapped::Message(m) => self.send(Event::Notice(m)).await,
+                Tapped::Database(db) => {
+                    self.database = Some(db);
+                    true
+                }
+                // A DONE ends the open result set; otherwise it is a statement
+                // without rows, worth an event when the server counted rows.
+                Tapped::Done { rows } => match (self.open.is_some(), rows) {
+                    (false, Some(n)) => self.send(Event::ResultEnd { affected: Some(n) }).await,
+                    _ => self.close().await,
+                },
+            };
+            if !ok {
+                return false;
             }
-            // A DONE ends the open result set; otherwise it is a statement
-            // without rows, worth an event when the server counted rows.
-            Tapped::Done { rows } => match (self.open.is_some(), rows) {
-                (false, Some(n)) => self.send(Event::ResultEnd { affected: Some(n) }),
-                _ => self.close(),
-            },
-        })
+        }
+        true
     }
 
-    fn start(&mut self, cols: &[tiberius::Column]) -> bool {
-        if !self.close() {
+    async fn start(&mut self, cols: &[tiberius::Column]) -> bool {
+        if !self.close().await {
             return false;
         }
         let columns = cols
@@ -288,19 +295,19 @@ impl Results<'_> {
             .map(|c| Column { name: c.name().to_owned(), type_name: types::type_name(c.column_type()).to_owned(), origin: None })
             .collect();
         self.open = Some(cols.iter().map(|c| c.column_type()).collect());
-        self.send(Event::ResultStart(columns))
+        self.send(Event::ResultStart(columns)).await
     }
 
-    fn row(&mut self, row: tiberius::Row) -> bool {
+    async fn row(&mut self, row: tiberius::Row) -> bool {
         let tys = self.open.as_deref().unwrap_or_default();
         let cells = row.into_iter().enumerate().map(|(i, d)| types::cell(tys.get(i).copied().unwrap_or(ColumnType::Null), d)).collect();
         self.rows.push(cells);
-        if self.rows.len() >= BATCH_ROWS || self.since.elapsed() >= BATCH_AGE { self.flush() } else { true }
+        if self.rows.len() >= BATCH_ROWS || self.since.elapsed() >= BATCH_AGE { self.flush().await } else { true }
     }
 
-    fn finish(&mut self) {
-        if self.close() && !self.emitted {
-            self.send(Event::ResultEnd { affected: None });
+    async fn finish(&mut self) {
+        if self.close().await && !self.emitted {
+            self.send(Event::ResultEnd { affected: None }).await;
         }
     }
 }
@@ -320,26 +327,26 @@ async fn run(client: &mut Client, sql: &str, params: &[Value], out: &mut Results
     let mut stream = match stream {
         Ok(s) => s,
         Err(e) => {
-            out.drain(tap.take());
+            out.drain(tap.take()).await;
             return Err(e);
         }
     };
     loop {
         let item = stream.try_next().await;
         // Messages and DONEs seen while fetching this item came before it.
-        if !out.drain(tap.take()) {
+        if !out.drain(tap.take()).await {
             return Ok(());
         }
         let alive = match item? {
             None => break,
-            Some(QueryItem::Metadata(meta)) => out.start(meta.columns()),
-            Some(QueryItem::Row(row)) => out.row(row),
+            Some(QueryItem::Metadata(meta)) => out.start(meta.columns()).await,
+            Some(QueryItem::Row(row)) => out.row(row).await,
         };
         if !alive {
             return Ok(());
         }
     }
-    out.finish();
+    out.finish().await;
     Ok(())
 }
 
@@ -363,12 +370,14 @@ impl Connection for MssqlConnection {
         self.version.clone()
     }
 
-    async fn execute(&mut self, sql: &str, params: &[Value], events: UnboundedSender<Event>) -> anyhow::Result<()> {
+    async fn execute(&mut self, sql: &str, params: &[Value], mut events: Sender<Event>) -> anyhow::Result<()> {
         if self.client.is_none() {
             self.client().await?;
-            let _ = events.unbounded_send(Event::Notice(
-                "Reconnected: the previous session was lost (temporary tables, SET options and any open transaction are gone).".into(),
-            ));
+            let _ = events
+                .send(Event::Notice(
+                    "Reconnected: the previous session was lost (temporary tables, SET options and any open transaction are gone).".into(),
+                ))
+                .await;
         }
         let cancel = self.cancel.clone();
         let abort = cancel.abort.notified();
@@ -378,7 +387,7 @@ impl Connection for MssqlConnection {
         cancel.running.store(true, Ordering::SeqCst);
         let running = Running(&cancel.running);
 
-        let mut out = Results { tx: &events, open: None, rows: Vec::new(), since: Instant::now(), emitted: false, database: None };
+        let mut out = Results { tx: &mut events, open: None, rows: Vec::new(), since: Instant::now(), emitted: false, database: None };
         let client = self.client.as_mut().expect("connected above");
         let work = run(client, sql, params, &mut out, &self.tap).with_subscriber(self.dispatch.clone());
         let result = tokio::select! {
@@ -473,12 +482,16 @@ mod tests {
         assert_eq!(version_label("15.0.2000"), "SQL Server 15.0.2000");
     }
 
-    fn collect(f: impl FnOnce(&mut Results<'_>)) -> Vec<Event> {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        let mut out = Results { tx: &tx, open: None, rows: Vec::new(), since: Instant::now(), emitted: false, database: None };
-        f(&mut out);
-        drop(tx);
-        futures::executor::block_on(futures::StreamExt::collect(rx))
+    fn collect(f: impl AsyncFnOnce(&mut Results<'_>)) -> Vec<Event> {
+        futures::executor::block_on(async {
+            let (mut tx, rx) = futures::channel::mpsc::channel(64);
+            {
+                let mut out = Results { tx: &mut tx, open: None, rows: Vec::new(), since: Instant::now(), emitted: false, database: None };
+                f(&mut out).await;
+            }
+            drop(tx);
+            futures::StreamExt::collect(rx).await
+        })
     }
 
     fn col(name: &str) -> tiberius::Column {
@@ -487,22 +500,22 @@ mod tests {
 
     #[test]
     fn dml_reports_affected_rows_and_prints_become_notices() {
-        let events = collect(|out| {
-            assert!(out.drain(vec![Tapped::Message("hi".into()), Tapped::Done { rows: Some(3) }]));
-            out.finish();
+        let events = collect(async |out| {
+            assert!(out.drain(vec![Tapped::Message("hi".into()), Tapped::Done { rows: Some(3) }]).await);
+            out.finish().await;
         });
         assert_eq!(events, vec![Event::Notice("hi".into()), Event::ResultEnd { affected: Some(3) }]);
     }
 
     #[test]
     fn result_sets_end_at_their_done_or_the_next_metadata() {
-        let events = collect(|out| {
-            out.start(&[col("a")]);
-            out.drain(vec![Tapped::Done { rows: Some(0) }]);
-            out.start(&[col("b")]);
+        let events = collect(async |out| {
+            out.start(&[col("a")]).await;
+            out.drain(vec![Tapped::Done { rows: Some(0) }]).await;
+            out.start(&[col("b")]).await;
             // No DONE seen (e.g. trace events compiled out): the next set closes it.
-            out.start(&[col("c")]);
-            out.finish();
+            out.start(&[col("c")]).await;
+            out.finish().await;
         });
         let starts = events.iter().filter(|e| matches!(e, Event::ResultStart(_))).count();
         let ends = events.iter().filter(|e| matches!(e, Event::ResultEnd { affected: None })).count();
@@ -512,10 +525,10 @@ mod tests {
 
     #[test]
     fn a_statement_with_nothing_to_say_still_ends() {
-        let events = collect(|out| {
-            out.drain(vec![Tapped::Done { rows: None }, Tapped::Database("app".into())]);
+        let events = collect(async |out| {
+            out.drain(vec![Tapped::Done { rows: None }, Tapped::Database("app".into())]).await;
             assert_eq!(out.database.as_deref(), Some("app"));
-            out.finish();
+            out.finish().await;
         });
         assert_eq!(events, vec![Event::ResultEnd { affected: None }]);
     }

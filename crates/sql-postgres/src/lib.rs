@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt as _;
+use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use sql_core::{
@@ -110,7 +111,7 @@ pub async fn connect(cfg: &ConnectConfig) -> anyhow::Result<Box<dyn Connection>>
 }
 
 /// Where NOTICEs go: the events of the statement currently running, if any.
-type NoticeSink = Arc<Mutex<Option<UnboundedSender<Event>>>>;
+type NoticeSink = Arc<Mutex<Option<Sender<Event>>>>;
 
 /// Drives the connection on its own task, forwarding NOTICEs. Returns the
 /// client and the server_version the server reported at startup.
@@ -129,9 +130,9 @@ where
         // An error here means the connection is gone; the client's next call reports it.
         while let Some(Ok(msg)) = messages.next().await {
             if let AsyncMessage::Notice(n) = msg {
-                let sink = notices.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(events) = sink.as_ref() {
-                    let _ = events.unbounded_send(Event::Notice(format!(
+                let mut sink = notices.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(events) = sink.as_mut() {
+                    let _ = events.try_send(Event::Notice(format!(
                         "{}: {}",
                         n.severity(),
                         n.message()
@@ -250,7 +251,7 @@ impl PgConnection {
         &mut self,
         sql: &str,
         params: &[Value],
-        events: &UnboundedSender<Event>,
+        events: &mut Sender<Event>,
     ) -> anyhow::Result<()> {
         let scanned = scan(sql, params)?;
         // Describing a multi-statement string fails, and in a transaction that
@@ -275,7 +276,7 @@ impl PgConnection {
             let msg = match stream.next().now_or_never() {
                 Some(msg) => msg,
                 None => {
-                    if !flush(&mut batch, events) {
+                    if !flush(&mut batch, events).await {
                         return self.abandon().await;
                     }
                     stream.next().await
@@ -319,7 +320,7 @@ impl PgConnection {
                         };
                     let (columns, decode): (Vec<Column>, Vec<Decode>) = columns.into_iter().unzip();
                     decoders = decode;
-                    if events.unbounded_send(Event::ResultStart(columns)).is_err() {
+                    if events.send(Event::ResultStart(columns)).await.is_err() {
                         return self.abandon().await;
                     }
                 }
@@ -331,14 +332,15 @@ impl PgConnection {
                             .map(|(i, d)| d.value(row.get(i)))
                             .collect(),
                     );
-                    if batch.len() >= BATCH && !flush(&mut batch, events) {
+                    if batch.len() >= BATCH && !flush(&mut batch, events).await {
                         return self.abandon().await;
                     }
                 }
                 Some(SimpleQueryMessage::CommandComplete(n)) => {
-                    if !flush(&mut batch, events)
+                    if !flush(&mut batch, events).await
                         || events
-                            .unbounded_send(Event::ResultEnd { affected: Some(n) })
+                            .send(Event::ResultEnd { affected: Some(n) })
+                            .await
                             .is_err()
                     {
                         return self.abandon().await;
@@ -358,10 +360,11 @@ impl PgConnection {
 }
 
 /// Sends the pending rows; false when the receiver is gone.
-fn flush(batch: &mut Vec<Vec<Value>>, events: &UnboundedSender<Event>) -> bool {
+async fn flush(batch: &mut Vec<Vec<Value>>, events: &mut Sender<Event>) -> bool {
     batch.is_empty()
         || events
-            .unbounded_send(Event::Rows(std::mem::take(batch)))
+            .send(Event::Rows(std::mem::take(batch)))
+            .await
             .is_ok()
 }
 
@@ -379,10 +382,10 @@ impl Connection for PgConnection {
         &mut self,
         sql: &str,
         params: &[Value],
-        events: UnboundedSender<Event>,
+        mut events: Sender<Event>,
     ) -> anyhow::Result<()> {
         *self.notices.lock().unwrap_or_else(|e| e.into_inner()) = Some(events.clone());
-        let result = self.run(sql, params, &events).await;
+        let result = self.run(sql, params, &mut events).await;
         *self.notices.lock().unwrap_or_else(|e| e.into_inner()) = None;
         result
     }

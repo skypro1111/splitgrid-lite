@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt as _;
+use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
 use mysql_async::prelude::{Protocol, Queryable};
 use mysql_async::{Conn, Opts, OptsBuilder, QueryResult, SslOpts};
@@ -158,14 +159,14 @@ impl Batch {
     }
 
     /// False once the receiver is gone.
-    fn push(&mut self, row: Vec<Value>, tx: &UnboundedSender<Event>) -> bool {
+    async fn push(&mut self, row: Vec<Value>, tx: &mut Sender<Event>) -> bool {
         self.rows.push(row);
-        if self.rows.len() >= BATCH_ROWS || self.since.elapsed() >= BATCH_AGE { self.flush(tx) } else { true }
+        if self.rows.len() >= BATCH_ROWS || self.since.elapsed() >= BATCH_AGE { self.flush(tx).await } else { true }
     }
 
-    fn flush(&mut self, tx: &UnboundedSender<Event>) -> bool {
+    async fn flush(&mut self, tx: &mut Sender<Event>) -> bool {
         self.since = Instant::now();
-        self.rows.is_empty() || tx.unbounded_send(Event::Rows(std::mem::take(&mut self.rows))).is_ok()
+        self.rows.is_empty() || tx.send(Event::Rows(std::mem::take(&mut self.rows))).await.is_ok()
     }
 }
 
@@ -193,7 +194,7 @@ fn result_columns(cols: &[mysql_async::Column]) -> Vec<Column> {
 }
 
 /// Streams every result set of a statement (a `CALL` may return several).
-async fn stream<P: Protocol>(r: &mut QueryResult<'_, 'static, P>, tx: &UnboundedSender<Event>) -> Result<Outcome, mysql_async::Error> {
+async fn stream<P: Protocol>(r: &mut QueryResult<'_, 'static, P>, tx: &mut Sender<Event>) -> Result<Outcome, mysql_async::Error> {
     let stopped = Outcome { stopped: true, warnings: false };
     let mut out = Outcome::default();
     let mut had_rows = false;
@@ -205,23 +206,23 @@ async fn stream<P: Protocol>(r: &mut QueryResult<'_, 'static, P>, tx: &Unbounded
                 out.warnings |= r.warnings() > 0;
                 r.next().await?; // consumes the OK packet, moves to the next set
                 // A procedure ends with a status-only result; after its rows that is noise.
-                if !(had_rows && r.is_empty()) && tx.unbounded_send(Event::ResultEnd { affected: Some(affected) }).is_err() {
+                if !(had_rows && r.is_empty()) && tx.send(Event::ResultEnd { affected: Some(affected) }).await.is_err() {
                     return Ok(stopped);
                 }
             }
             Some(cols) => {
-                if tx.unbounded_send(Event::ResultStart(result_columns(&cols))).is_err() {
+                if tx.send(Event::ResultStart(result_columns(&cols))).await.is_err() {
                     return Ok(stopped);
                 }
                 let mut batch = Batch::new();
                 while let Some(row) = r.next().await? {
                     let cells = row.unwrap().into_iter().zip(cols.iter()).map(|(v, c)| types::cell(c, v)).collect();
-                    if !batch.push(cells, tx) {
+                    if !batch.push(cells, tx).await {
                         return Ok(stopped);
                     }
                 }
                 out.warnings |= r.warnings() > 0;
-                if !batch.flush(tx) || tx.unbounded_send(Event::ResultEnd { affected: None }).is_err() {
+                if !batch.flush(tx).await || tx.send(Event::ResultEnd { affected: None }).await.is_err() {
                     return Ok(stopped);
                 }
                 had_rows = true;
@@ -234,7 +235,7 @@ async fn stream<P: Protocol>(r: &mut QueryResult<'_, 'static, P>, tx: &Unbounded
     Ok(out)
 }
 
-async fn run(conn: &mut Conn, sql: &str, params: &[Value], tx: &UnboundedSender<Event>) -> Result<(), mysql_async::Error> {
+async fn run(conn: &mut Conn, sql: &str, params: &[Value], tx: &mut Sender<Event>) -> Result<(), mysql_async::Error> {
     // Plain text protocol without parameters: it accepts every statement
     // (prepared statements reject some) and is what the mysql CLI does.
     let out = if params.is_empty() {
@@ -249,7 +250,7 @@ async fn run(conn: &mut Conn, sql: &str, params: &[Value], tx: &UnboundedSender<
         for row in rows {
             let cells: Vec<String> = row.unwrap().into_iter().map(|v| types::text(v).unwrap_or_default()).collect();
             let [level, code, message] = cells.as_slice() else { continue };
-            if tx.unbounded_send(Event::Notice(format!("{level} {code}: {message}"))).is_err() {
+            if tx.send(Event::Notice(format!("{level} {code}: {message}"))).await.is_err() {
                 break;
             }
         }
@@ -281,18 +282,20 @@ impl Connection for MysqlConnection {
         self.version.clone()
     }
 
-    async fn execute(&mut self, sql: &str, params: &[Value], events: UnboundedSender<Event>) -> anyhow::Result<()> {
+    async fn execute(&mut self, sql: &str, params: &[Value], mut events: Sender<Event>) -> anyhow::Result<()> {
         if self.conn.is_none() {
             self.conn().await?;
-            let _ = events.unbounded_send(Event::Notice(
-                "Reconnected: the previous session was lost (session variables, temporary tables and any open transaction are gone).".into(),
-            ));
+            let _ = events
+                .send(Event::Notice(
+                    "Reconnected: the previous session was lost (session variables, temporary tables and any open transaction are gone).".into(),
+                ))
+                .await;
         }
         let cancel = self.cancel.clone();
         let conn = self.conn().await?;
         cancel.running.store(true, Ordering::SeqCst);
         let _running = Running(&cancel.running);
-        let result = run(conn, sql, params, &events).await;
+        let result = run(conn, sql, params, &mut events).await;
         if let Err(e) = &result
             && is_fatal(e)
         {
