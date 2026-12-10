@@ -217,13 +217,15 @@ enum Inline {
 
 #[derive(Clone)]
 enum Menu {
-    Tree(Option<PathBuf>),
+    Tree(Option<(PathBuf, bool)>),
     Tab(usize),
 }
 
 pub struct IdePane {
     tree: FileTree,
     tree_focus: FocusHandle,
+    tree_scroll: UniformListScrollHandle,
+    last_cursor: Option<(usize, usize)>,
     sidebar_width: f32,
     sidebar_collapsed: bool,
     resizing: bool,
@@ -276,6 +278,8 @@ impl IdePane {
         let mut this = Self {
             tree,
             tree_focus: cx.focus_handle(),
+            tree_scroll: UniformListScrollHandle::new(),
+            last_cursor: None,
             sidebar_width: state.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             sidebar_collapsed: state.sidebar_collapsed,
             resizing: false,
@@ -445,7 +449,12 @@ impl IdePane {
                     this.changed(cx);
                 }
             }
-            cx.emit(IdeEvent::Cursor);
+            let pos = ed.read(cx).cursor_position();
+            let cur = (pos.line as usize + 1, pos.character as usize + 1);
+            if this.last_cursor != Some(cur) {
+                this.last_cursor = Some(cur);
+                cx.emit(IdeEvent::Cursor);
+            }
         });
         let tab = Tab { path, preview, editor: editor.clone(), saved, dirty: false, notice: readonly, _sub: sub };
         match self.tabs.iter().position(|t| t.preview).filter(|_| preview) {
@@ -462,6 +471,37 @@ impl IdePane {
             editor.update(cx, |e, cx| e.focus(window, cx));
         }
         self.changed(cx);
+    }
+
+    /// Save asynchronously on `⌘S` so cloud-mounted / slow disks never freeze the UI thread.
+    fn save_async(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let text = tab.editor.read(cx).value().to_string();
+        let saved_rope = Rope::from(text.as_str());
+        cx.spawn(async move |this, cx| {
+            let write_path = path.clone();
+            let res = cx.background_executor().spawn(async move { std::fs::write(&write_path, &text) }).await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.saved = saved_rope;
+                        let current = tab.editor.read(cx).text();
+                        tab.dirty = current.len() != tab.saved.len() || *current != tab.saved;
+                    }
+                    this.error = None;
+                    cx.notify();
+                }
+                Err(e) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    this.error = Some(format!("Failed to save {name}: {e}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn save(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
@@ -509,17 +549,48 @@ impl IdePane {
         }
     }
 
-    /// Reload open files changed on disk, unless they have unsaved edits.
+    /// Reload open files changed on disk off the UI thread, skipping dirty tabs and oversized files.
     fn reload_changed(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        for t in self.tabs.iter_mut().filter(|t| !t.dirty && paths.contains(&t.path)) {
-            if let Ok(bytes) = std::fs::read(&t.path) {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                if t.saved != text.as_str() {
-                    t.saved = Rope::from(text.as_str());
-                    t.editor.update(cx, |e, cx| e.set_value(text, window, cx));
-                }
-            }
+        let targets: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.dirty && paths.contains(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
         }
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded: Vec<(PathBuf, String)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for path in targets {
+                        if let Ok(meta) = std::fs::metadata(&path)
+                            && meta.len() <= MAX_FILE
+                            && let Ok(bytes) = std::fs::read(&path)
+                        {
+                            out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+                        }
+                    }
+                    out
+                })
+                .await;
+            if loaded.is_empty() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (path, text) in loaded {
+                    if let Some(t) = this.tabs.iter_mut().find(|t| !t.dirty && t.path == path)
+                        && t.saved != text.as_str()
+                    {
+                        t.saved = Rope::from(text.as_str());
+                        t.editor.update(cx, |e, cx| e.set_value(text, window, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn watch(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -839,7 +910,7 @@ impl Render for IdePane {
             .text_color(TEXT_PRIMARY)
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
                 if let Some(i) = this.active {
-                    this.save(i, cx);
+                    this.save_async(i, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
@@ -911,7 +982,7 @@ impl IdePane {
     }
 
     fn render_explorer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.tree.rows();
+        let rows = std::rc::Rc::new(self.tree.rows());
         let fs = self.font_size;
         let row_h = (fs * 1.7).round();
         let header_btn = |id: &'static str, name: &'static str, tip: &'static str| {
@@ -951,79 +1022,32 @@ impl IdePane {
                     }))),
             );
 
-        let inline_field = || {
+        let new_inline = matches!(self.inline, Some(Inline::NewFile(_)) | Some(Inline::NewFolder(_))).then(|| {
             div()
-                .flex_1()
-                .px(px(2.))
-                .rounded(px(2.))
-                .bg(hex(0x1e1e1e))
-                .border_1()
-                .border_color(border())
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.inline = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(Input::new(&self.inline_input).appearance(false).xsmall())
-        };
+                .flex_none()
+                .px(px(12.))
+                .py(px(2.))
+                .child(self.render_inline_field(cx))
+        });
 
-        let mut list: Vec<AnyElement> = Vec::new();
-        if matches!(self.inline, Some(Inline::NewFile(_)) | Some(Inline::NewFolder(_))) {
-            list.push(div().px(px(12.)).py(px(2.)).child(inline_field()).into_any_element());
-        }
         let focused_tree = self.tree_focus.is_focused(window);
-        for (depth, node) in rows {
-            let selected = self.tree.selected.contains(&node.path) || (focused_tree && self.tree.focused.as_ref() == Some(&node.path));
-            let renaming = self.inline == Some(Inline::Rename(node.path.clone()));
-            let expanded = self.tree.expanded.contains(&node.path);
-            let (p_click, p_menu) = (node.path.clone(), node.path.clone());
-            let is_dir = node.is_dir;
-            let icon_el: AnyElement = if is_dir {
-                svg().path(icon(if expanded { "folder-open" } else { "folder" })).size(px(16.)).flex_none().text_color(hexa(0x7a797a, if expanded { 0.9 } else { 0.85 })).into_any_element()
-            } else {
-                file_icon(&node.path, 16.).into_any_element()
-            };
-            list.push(
-                div()
-                    .id(SharedString::from(format!("node-{}", node.path.display())))
-                    .h(px(row_h))
-                    .pl(px(4. + 17. * depth as f32))
-                    .pr(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(selected, |d| d.bg(bg_hover()))
-                    .hover(|d| d.bg(bg_hover()))
-                    .child(
-                        div().w(px(18.)).flex_none().flex().justify_center().when(is_dir, |d| {
-                            d.child(svg().path(icon(if expanded { "chevron-down" } else { "chevron-right" })).size(px(12.)).text_color(TEXT_MUTED))
-                        }),
-                    )
-                    .child(icon_el)
-                    .map(|d| {
-                        if renaming {
-                            d.child(inline_field())
-                        } else {
-                            let synced = !is_dir && self.synced.contains(&node.path);
-                            d.child(div().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(node.name.clone()))
-                        }
+        let count = rows.len();
+        let rows_for_list = rows.clone();
+        let tree_list = uniform_list(
+            "ide-tree-list",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        let (depth, node) = &rows_for_list[i];
+                        this.render_tree_row(*depth, node, row_h, focused_tree, cx)
                     })
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), is_dir, ev, window, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.tree_focus.focus(window, cx);
-                        if !this.tree.selected.contains(&p_menu) {
-                            this.tree.selected = [p_menu.clone()].into();
-                        }
-                        this.tree.focused = Some(p_menu.clone());
-                        this.menu = Some((Menu::Tree(Some(p_menu.clone())), ev.position));
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.tree_scroll)
+        .size_full();
+
         let left_cell = self.explorer_left.clone();
         let recorder = canvas(move |b, _, _| left_cell.set(crate::ui::unpx(b.left())), |_, _, _, _| {}).absolute().size_full();
         div()
@@ -1037,21 +1061,98 @@ impl IdePane {
             .text_size(px(fs))
             .child(recorder)
             .child(header)
+            .children(new_inline)
             .child(
                 div()
                     .id("ide-tree")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .track_focus(&self.tree_focus)
                     .on_key_down(cx.listener(Self::tree_key))
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        let target = this.tree.selected.iter().next().cloned().or_else(|| this.tree.focused.clone());
+                        let target = this
+                            .tree
+                            .selected
+                            .iter()
+                            .next()
+                            .cloned()
+                            .or_else(|| this.tree.focused.clone())
+                            .map(|p| {
+                                let d = p.is_dir();
+                                (p, d)
+                            });
                         this.menu = Some((Menu::Tree(target), ev.position));
                         cx.notify();
                     }))
-                    .children(list),
+                    .child(tree_list),
             )
+            .into_any_element()
+    }
+
+    fn render_inline_field(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .px(px(2.))
+            .rounded(px(2.))
+            .bg(hex(0x1e1e1e))
+            .border_1()
+            .border_color(border())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.inline = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Input::new(&self.inline_input).appearance(false).xsmall())
+    }
+
+    fn render_tree_row(&self, depth: usize, node: &tree::Node, row_h: f32, focused_tree: bool, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.tree.selected.contains(&node.path) || (focused_tree && self.tree.focused.as_ref() == Some(&node.path));
+        let renaming = self.inline == Some(Inline::Rename(node.path.clone()));
+        let expanded = self.tree.expanded.contains(&node.path);
+        let (p_click, p_menu) = (node.path.clone(), node.path.clone());
+        let is_dir = node.is_dir;
+        let icon_el: AnyElement = if is_dir {
+            svg().path(icon(if expanded { "folder-open" } else { "folder" })).size(px(16.)).flex_none().text_color(hexa(0x7a797a, if expanded { 0.9 } else { 0.85 })).into_any_element()
+        } else {
+            file_icon(&node.path, 16.).into_any_element()
+        };
+        div()
+            .id(SharedString::from(format!("node-{}", node.path.display())))
+            .h(px(row_h))
+            .pl(px(4. + 17. * depth as f32))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(selected, |d| d.bg(bg_hover()))
+            .hover(|d| d.bg(bg_hover()))
+            .child(
+                div().w(px(18.)).flex_none().flex().justify_center().when(is_dir, |d| {
+                    d.child(svg().path(icon(if expanded { "chevron-down" } else { "chevron-right" })).size(px(12.)).text_color(TEXT_MUTED))
+                }),
+            )
+            .child(icon_el)
+            .map(|d| {
+                if renaming {
+                    d.child(self.render_inline_field(cx))
+                } else {
+                    let synced = !is_dir && self.synced.contains(&node.path);
+                    d.child(div().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(node.name.clone()))
+                }
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), is_dir, ev, window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.tree_focus.focus(window, cx);
+                if !this.tree.selected.contains(&p_menu) {
+                    this.tree.selected = [p_menu.clone()].into();
+                }
+                this.tree.focused = Some(p_menu.clone());
+                this.menu = Some((Menu::Tree(Some((p_menu.clone(), is_dir))), ev.position));
+                cx.notify();
+            }))
             .into_any_element()
     }
 
@@ -1227,8 +1328,7 @@ impl IdePane {
         let mut items: Vec<AnyElement> = Vec::new();
         match menu {
             Menu::Tree(target) => {
-                let clicked = target.unwrap_or_else(|| self.tree.root.clone());
-                let is_dir = clicked.is_dir();
+                let (clicked, is_dir) = target.unwrap_or_else(|| (self.tree.root.clone(), true));
                 let targets = self.targets(&clicked);
                 let multi = targets.len() > 1;
                 if is_dir {
