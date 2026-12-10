@@ -49,7 +49,7 @@ const SHOW_TEXT_MAX_CHARS: usize = 6_000;
 
 /// Agent integrations AND the user's history consent, as Electron arms them.
 pub fn enabled(cfg: &AgentConfig) -> bool {
-    let v: Value = std::fs::read(&cfg.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let v = crate::app_settings::read_cached(&cfg.settings_file);
     let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     on("agentIntegrations") && on("historyEnabled")
 }

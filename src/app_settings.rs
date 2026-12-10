@@ -4,8 +4,10 @@
 //! Electron app's (shared/types AppSettings, sounds/, quick-chat-hotkey.ts,
 //! terminal-mouse-config.ts), since both apps read and write the same file.
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::{App, KeyBinding, Keystroke};
@@ -15,6 +17,44 @@ pub type Settings = Map<String, Value>;
 
 pub fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+type FileStamp = (Option<SystemTime>, u64, u64);
+
+struct CachedSettings {
+    stamp: Option<FileStamp>,
+    data: Arc<Settings>,
+}
+
+static SETTINGS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSettings>>> = LazyLock::new(Default::default);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len(), meta.ino()))
+}
+
+/// Read and parse `app-settings.json`, caching the parsed map in memory keyed by
+/// `(mtime, len, ino)` so repeated UI-thread polls, Settings renders, and agent
+/// checks avoid redundant file reads and JSON parses while still observing
+/// external edits immediately.
+pub fn read_cached(path: &Path) -> Arc<Settings> {
+    let stamp = file_stamp(path);
+    if let Ok(cache) = SETTINGS_CACHE.lock()
+        && let Some(entry) = cache.get(path)
+        && entry.stamp == stamp
+    {
+        return entry.data.clone();
+    }
+    let parsed: Settings = if stamp.is_some() {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    } else {
+        Settings::new()
+    };
+    let data = Arc::new(parsed);
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        cache.insert(path.to_path_buf(), CachedSettings { stamp, data: data.clone() });
+    }
+    data
 }
 
 // ── Appearance: background colour and fonts (Settings → Appearance) ─────────

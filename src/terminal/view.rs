@@ -377,34 +377,82 @@ impl TerminalView {
         self.screen_rows().1.join("\n")
     }
 
-    /// Scrollback and screen as plain text: wrapped rows joined, trailing
-    /// blanks trimmed (what an agent reads with `sg-terminal read`).
-    pub fn text(&self) -> String {
+    /// The last `max_lines` logical lines of scrollback + screen, scanning
+    /// backwards from the bottom so large scrollbacks aren't allocated whole.
+    /// Returns `(output, line_count, truncated)`.
+    pub fn text_tail(&self, max_lines: usize) -> (String, usize, bool) {
         let term = self.terminal.term.lock();
         let grid = term.grid();
         let cols = grid.columns();
-        let mut out = String::new();
-        for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
-            let row = &grid[Line(line)];
-            let mut text = String::with_capacity(cols);
+        let top = -(grid.history_size() as i32);
+        let bottom = grid.screen_lines() as i32 - 1;
+        if bottom < top || cols == 0 {
+            return (String::new(), 1, false);
+        }
+
+        let mut row_buf = String::with_capacity(cols);
+        let read_row = |line_idx: i32, buf: &mut String| {
+            buf.clear();
+            let row = &grid[Line(line_idx)];
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                text.push(cell.c);
+                buf.push(cell.c);
                 if let Some(zw) = cell.zerowidth() {
-                    text.extend(zw.iter());
+                    buf.extend(zw.iter());
                 }
             }
-            if cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
-                out.push_str(&text);
-            } else {
-                out.push_str(text.trim_end());
-                out.push('\n');
+        };
+
+        // Find the last non-empty logical line (mirrors `trim_end_matches('\n')`).
+        let mut cursor = bottom;
+        while cursor >= top {
+            let wrapped = grid[Line(cursor)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if wrapped {
+                break;
             }
+            read_row(cursor, &mut row_buf);
+            if !row_buf.trim_end().is_empty() {
+                break;
+            }
+            cursor -= 1;
         }
-        out.trim_end_matches('\n').to_owned()
+        if cursor < top {
+            return (String::new(), 1, false);
+        }
+
+        // Walk backwards assembling logical lines until we have `max_lines` (and detect truncation).
+        let mut logical: Vec<String> = Vec::with_capacity(max_lines.min(512));
+        let mut truncated = false;
+        while cursor >= top {
+            // Find the start row of this logical line (previous rows with WRAPLINE).
+            let mut start = cursor;
+            while start > top && grid[Line(start - 1)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                start -= 1;
+            }
+            if logical.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            let mut line_out = String::with_capacity(cols * ((cursor - start + 1) as usize));
+            for r in start..=cursor {
+                read_row(r, &mut row_buf);
+                if r < cursor {
+                    line_out.push_str(&row_buf);
+                } else {
+                    line_out.push_str(row_buf.trim_end());
+                }
+            }
+            logical.push(line_out);
+            cursor = start - 1;
+        }
+        drop(term);
+
+        logical.reverse();
+        let count = logical.len();
+        (logical.join("\n"), count, truncated)
     }
 
     /// A remote shell's last reported state; None for a local one.

@@ -77,9 +77,9 @@ impl AgentConfig {
         self.ext.as_ref()
     }
 
-    /// Read fresh each time: the user may flip them in either app.
+    /// Read fresh each time: the user may flip them in either app (cached by file stamp).
     pub fn switches(&self) -> Switches {
-        let v: Value = std::fs::read(&self.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let v = crate::app_settings::read_cached(&self.settings_file);
         let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         let integrations = on("agentIntegrations");
         Switches { integrations, terminal_control: integrations && on("agentTerminalControl") }
@@ -87,7 +87,7 @@ impl AgentConfig {
 
     /// (system notifications on, notify on Waiting, mute all), as the user set them.
     pub fn notify_prefs(&self) -> (bool, bool, bool) {
-        let v: Value = std::fs::read(&self.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let v = crate::app_settings::read_cached(&self.settings_file);
         let flag = |k: &str, default: bool| v.get(k).and_then(Value::as_bool).unwrap_or(default);
         (flag("systemNotifications", true), flag("notifyOnWaiting", true), flag("muteAll", false))
     }
@@ -322,6 +322,9 @@ impl crate::app::AppView {
             cx.notify();
         }
 
+        if alerts.is_empty() {
+            return;
+        }
         let Some(cfg) = self.agent.clone() else { return };
         let (system, on_waiting, mute_all) = cfg.notify_prefs();
         for (alert, id, ws_id) in alerts {

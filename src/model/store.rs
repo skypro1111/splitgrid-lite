@@ -204,7 +204,7 @@ impl Store {
 
     /// The Electron app's `app-settings.json` (shared: both apps read and write it).
     pub fn app_settings(&self) -> Map<String, Value> {
-        fs::read(self.app_settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        (*crate::app_settings::read_cached(&self.app_settings_path())).clone()
     }
 
     /// Change some keys of `app-settings.json`, keeping every other one as it

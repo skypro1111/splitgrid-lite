@@ -62,8 +62,7 @@ pub fn sessions_dir() -> Option<PathBuf> {
 }
 
 fn setting(dir: &Path, key: &str) -> Option<bool> {
-    let v: serde_json::Value = std::fs::read(dir.join("app-settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
-    v.get(key)?.as_bool()
+    crate::app_settings::read_cached(&dir.join("app-settings.json")).get(key)?.as_bool()
 }
 
 /// New local terminals run in a daemon.

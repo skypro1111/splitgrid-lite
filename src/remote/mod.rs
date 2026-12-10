@@ -292,6 +292,12 @@ impl AppView {
 
     /// Bring the producer and what it was told in line with the window (after hooks, on the poll, on events).
     pub(crate) fn remote_sync(&mut self, cx: &mut Context<Self>) {
+        self.remote_reconcile(cx);
+        self.remote_close_finished(cx);
+        // When Remote is off, skip per-second filesystem `stat()` / `find_transcript` scans on the UI thread.
+        if self.remote.running.is_none() {
+            return;
+        }
         // A session the pane left without a word (an agent started, then `/resume`d or `/clear`ed) has no
         // transcript: nothing to show, so it leaves the list.
         let empty: Vec<(String, String)> = self
@@ -314,9 +320,7 @@ impl AppView {
         r.transcripts.retain(|id, _| kept.contains(id));
         r.seeded.retain(|id| kept.contains(id));
 
-        self.remote_reconcile(cx);
         self.remote_seed();
-        self.remote_close_finished(cx);
         let Some(run) = &self.remote.running else { return };
         let tx = run.tx.clone();
 

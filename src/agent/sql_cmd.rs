@@ -49,7 +49,7 @@ const WRITE_BLOCKED: &str = "This statement modifies data/schema. Ask the user t
 /// (SQL control, writes allowed), fresh from `app-settings.json`: Electron's
 /// initAgentIntegrations (control needs the master switch, writes need control).
 pub fn switches(cfg: &AgentConfig) -> (bool, bool) {
-    let v: Json = std::fs::read(&cfg.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let v = crate::app_settings::read_cached(&cfg.settings_file);
     let on = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
     let control = on("agentIntegrations") && on("agentSqlControl");
     (control, control && on("agentSqlWrite"))
