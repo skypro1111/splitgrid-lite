@@ -511,7 +511,8 @@ impl AppView {
                         workspace_id: ws.id.clone(),
                         agent: k.agent.clone(),
                         cwd: k.cwd.clone(),
-                        title: None,
+                        // The name the user gave the pane (its header); a title given to the session wins in the producer.
+                        title: c.content.custom_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned),
                         state,
                         detail: detail.map(str::to_owned),
                         started_at: k.started_at,

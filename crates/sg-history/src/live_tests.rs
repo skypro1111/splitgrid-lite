@@ -46,8 +46,9 @@ fn claude_noise_commands_titles_and_skipped_records() {
     assert!(caveat.entries.is_empty());
     let meta = claude_line(&line(json!({ "type": "user", "isMeta": true, "message": { "content": "injected" } })));
     assert!(meta.entries.is_empty());
-    let title = claude_line(&line(json!({ "type": "ai-title", "aiTitle": "Reconnect fix" })));
+    let title = claude_line(&line(json!({ "type": "custom-title", "customTitle": "Reconnect fix" })));
     assert_eq!(title.title.as_deref(), Some("Reconnect fix"));
+    assert_eq!(claude_line(&line(json!({ "type": "ai-title", "aiTitle": "Generated" }))).title, None, "only the user's own title");
     assert_eq!(claude_line(br#"{"type":"progress","data":{}}"#), Record::default());
     assert_eq!(claude_line(br#"{"type":"assistant","mess"#), Record::default(), "a torn tail");
     let synthetic = claude_line(&line(json!({ "type": "assistant", "message": { "model": "<synthetic>", "content": "No response requested." } })));

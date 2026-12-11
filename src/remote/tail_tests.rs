@@ -30,7 +30,7 @@ fn reads_from_the_remembered_offset_and_waits_for_whole_lines() {
     assert!(reset, "the first read is the backlog");
     assert_eq!(items.len(), 1);
     assert_eq!((items[0]["id"].as_str(), items[0]["seq"].as_u64(), items[0]["kind"].as_str()), (Some("u1"), Some(0), Some("user")));
-    assert_eq!(tail.title(), Some("Fix the reconnect loop"));
+    assert_eq!((tail.title(), tail.first_prompt()), (None, Some("Fix the reconnect loop")));
     let after_first = tail.offset();
     assert_eq!(after_first, std::fs::metadata(&path).unwrap().len());
     assert!(tail.read().unwrap().is_none(), "nothing new");

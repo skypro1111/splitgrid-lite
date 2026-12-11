@@ -80,9 +80,23 @@ impl Tail {
         self.offset
     }
 
-    /// The agent's own title, else the first prompt.
+    /// The title the user gave the session (`/rename`).
     pub fn title(&self) -> Option<&str> {
-        self.title.as_deref().or(self.first_prompt.as_deref())
+        self.title.as_deref()
+    }
+
+    /// The first line of the first prompt: the title of last resort.
+    pub fn first_prompt(&self) -> Option<&str> {
+        self.first_prompt.as_deref()
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    /// The file is longer than what was read (or was never read): [`Self::read`] has something to do.
+    pub fn grew(&self) -> bool {
+        !self.started || std::fs::metadata(&self.path).is_ok_and(|m| m.len() != self.offset)
     }
 
     pub fn tasks(&self) -> &Tasks {

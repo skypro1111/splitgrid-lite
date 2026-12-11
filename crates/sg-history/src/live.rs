@@ -57,7 +57,8 @@ pub struct Record {
     /// (an Antigravity step updated in place, a Claude record repeated on resume) carries the same one.
     pub id: Option<String>,
     pub entries: Vec<Entry>,
-    /// A session title the record sets (Claude's `ai-title` / `custom-title`).
+    /// The title the user gave the session (Claude's `custom-title`, written by `/rename`). The generated
+    /// `ai-title` is not read: a session is named by the user, or by its pane.
     pub title: Option<String>,
 }
 
@@ -108,9 +109,8 @@ pub fn claude_line(line: &[u8]) -> Record {
         Some("system") if str_field(&record, "subtype") == Some("compact_boundary") => {
             out.entries.push(Entry::text(EntryKind::Notice, ts, "Conversation compacted".into()));
         }
-        Some("ai-title") | Some("custom-title") => {
-            let key = if str_field(&record, "type") == Some("ai-title") { "aiTitle" } else { "customTitle" };
-            out.title = str_field(&record, key).map(js_trim).filter(|t| !t.is_empty()).map(str::to_owned);
+        Some("custom-title") => {
+            out.title = str_field(&record, "customTitle").map(js_trim).filter(|t| !t.is_empty()).map(str::to_owned);
         }
         _ => {}
     }
