@@ -42,6 +42,10 @@ struct ChatBody: View {
         let items = model.view.items[sel.key]
         let loaded = model.view.loaded.contains(sel.key)
         let rows = chatRows(items ?? [])
+        // The prompt just sent, until the transcript has it (the agent writes it once it takes it up).
+        let echo = model.sentPrompts[sel.key].flatMap { sp in
+            sp.shows(items: items ?? [], cmd: model.view.cmds[sp.cmdId]) ? sp : nil
+        }
         let pending = isSub ? nil : session.pending
         let sig = pendingSignature(pending)
         // .none: nothing sent from the form for this pending; .some(nil): it could not be sent.
@@ -71,6 +75,12 @@ struct ChatBody: View {
                         case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
                         }
                     }
+                    if let echo {
+                        MessageRow(item: Item(id: "echo", seq: .infinity, kind: "user", text: echo.text))
+                            .opacity(0.55)
+                            .accessibilityHint("Sent; shows in the transcript once the agent takes it up")
+                            .id("echo")
+                    }
                     if working {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -95,6 +105,8 @@ struct ChatBody: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
+            // A tap on the chat puts the keyboard away (a drag down does too); buttons in it still work.
+            .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })
             .onScrollGeometryChange(for: Bool.self) { g in
                 g.visibleRect.maxY >= g.contentSize.height - 80
             } action: { _, near in
@@ -104,6 +116,11 @@ struct ChatBody: View {
             // One pin per change of the end (a new row, or a longer last row), after layout, and only when the user is
             // at the end or hasn't scrolled yet.
             .onChange(of: rows.last) { _, _ in pin(proxy) }
+            .onChange(of: echo) { _, new in
+                // Sending is the person's own move: follow it to the end even after scrolling up.
+                if new != nil { userScrolled = false }
+                pin(proxy)
+            }
             .onChange(of: sig) { _, _ in
                 // A pending form coming or going changes the height a lot; the lazy stack only settles a frame
                 // later, so pin to the end again after layout.

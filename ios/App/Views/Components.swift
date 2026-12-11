@@ -1,5 +1,11 @@
 import SplitGridKit
 import SwiftUI
+import UIKit
+
+/// Puts the keyboard away, whichever field has it.
+@MainActor func hideKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
 
 /// The color of a session state; unknown states are grey.
 func stateColor(_ state: String) -> Color {

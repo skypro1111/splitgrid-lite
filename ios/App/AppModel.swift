@@ -41,6 +41,8 @@ final class AppModel {
     private(set) var spawns = SpawnTracker()
     /// The last command sent from each session's chat, by `itemKey`.
     private(set) var lastCmdBySession: [String: String] = [:]
+    /// The last prompt sent from each session's chat, by `itemKey`, shown until the transcript has it.
+    private(set) var sentPrompts: [String: SentPrompt] = [:]
     /// Debug: a draft to put in the composer (launch argument `-SGDraft`).
     var debugDraft: String?
     /// Debug: a sheet to present (`present:` step of `-SGSteps`): folder, rename, new, settings.
@@ -293,7 +295,12 @@ final class AppModel {
     @discardableResult
     func sendFromChat(_ body: CmdBody, _ sel: Selection) -> String? {
         let id = send(body, producerId: sel.producerId, sessionId: sel.sessionId)
-        if let id { lastCmdBySession[sel.key] = id }
+        if let id {
+            lastCmdBySession[sel.key] = id
+            if case .prompt(let text) = body {
+                sentPrompts[sel.key] = SentPrompt(text: text, cmdId: id, items: view.items[sel.key] ?? [])
+            }
+        }
         return id
     }
 

@@ -43,3 +43,27 @@ public func pendingSignature(_ p: Pending?) -> String {
     enc.outputFormatting = .sortedKeys
     return (try? enc.encode(p)).map { String(decoding: $0, as: UTF8.self) } ?? ""
 }
+
+/// A prompt sent from the chat, shown until the transcript has it: the agent writes it only once it takes it up.
+public struct SentPrompt: Sendable, Equatable {
+    public var text: String
+    public var cmdId: String
+    /// The last item's `seq` when it was sent: a user item after it is the prompt's own.
+    public var afterSeq: Double
+
+    public init(text: String, cmdId: String, afterSeq: Double) {
+        self.text = text
+        self.cmdId = cmdId
+        self.afterSeq = afterSeq
+    }
+
+    public init(text: String, cmdId: String, items: [Item]) {
+        self.init(text: text, cmdId: cmdId, afterSeq: items.map(\.seq).max() ?? -1)
+    }
+
+    /// Whether it still shows: no user item came after it, and its command did not fail.
+    public func shows(items: [Item], cmd: CmdState?) -> Bool {
+        if cmd?.state == .error { return false }
+        return !items.contains { $0.kind == "user" && $0.seq > afterSeq }
+    }
+}

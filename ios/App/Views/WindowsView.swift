@@ -8,7 +8,17 @@ struct WindowsView: View {
 
     var body: some View {
         let devices = model.devices
+        let recent = recentSessions(model.view.producers)
         List {
+            if !recent.isEmpty {
+                Section("Recent") {
+                    ForEach(recent) { r in
+                        NavigationLink(value: Route.session(Selection(producerId: r.producerId, sessionId: r.session.id))) {
+                            RecentRow(r: r, now: model.now.timeIntervalSince1970 * 1000)
+                        }
+                    }
+                }
+            }
             ForEach(devices) { d in
                 Section {
                     ForEach(d.envs) { env in
@@ -85,5 +95,34 @@ struct WindowRow: View {
         let ws = env.workspaces.filter(\.real).count
         let s = env.sessionCount
         return "\(ws) \(ws == 1 ? "workspace" : "workspaces") · \(s) \(s == 1 ? "session" : "sessions")"
+    }
+}
+
+/// A session of the "Recent" list: its title, where it lives, its state and how long ago it last changed.
+struct RecentRow: View {
+    let r: RecentSession
+    let now: Double
+
+    var body: some View {
+        let s = r.session
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            StateDot(state: s.state).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(s.title?.isEmpty == false ? s.title! : "\(agentLabel(s.agent)) session").lineLimit(2)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Text(shortAge(s.updatedAt, now: now)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .opacity(s.state == "ended" || !r.online ? 0.55 : 1)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// "Window · Workspace · state", one text so it wraps as a whole.
+    private var subtitle: String {
+        var parts = [r.envName.isEmpty ? "Window" : r.envName]
+        if let w = r.workspaceName { parts.append(w.isEmpty ? "Workspace" : w) }
+        parts.append(r.online ? r.session.state : "offline")
+        return parts.joined(separator: " · ")
     }
 }
