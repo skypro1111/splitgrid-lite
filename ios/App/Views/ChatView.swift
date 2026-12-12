@@ -7,13 +7,17 @@ struct ChatView: View {
     let sel: Selection
 
     var body: some View {
-        if let p = model.view.producers[sel.producerId], let s = p.sessions.first(where: { $0.id == sel.sessionId }) {
-            ChatBody(producer: p, session: s, sel: sel)
-        } else {
-            ContentUnavailableView(
-                model.connected ? "Session gone" : "Not connected", systemImage: "bubble.left.and.exclamationmark.bubble.right",
-                description: Text(model.connected ? "This session is no longer shown." : "The session shows again once the app reconnects."))
+        Group {
+            if let p = model.view.producers[sel.producerId], let s = p.sessions.first(where: { $0.id == sel.sessionId }) {
+                ChatBody(producer: p, session: s, sel: sel)
+            } else {
+                ContentUnavailableView(
+                    model.connected ? "Session gone" : "Not connected", systemImage: "bubble.left.and.exclamationmark.bubble.right",
+                    description: Text(model.connected ? "This session is no longer shown." : "The session shows again once the app reconnects."))
+            }
         }
+        // Inside a session the tabs give the screen to the chat and the composer.
+        .toolbar(.hidden, for: .tabBar)
     }
 }
 
@@ -104,7 +108,6 @@ struct ChatBody: View {
                 .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom)
-            .tabBarOnScroll()
             .scrollDismissesKeyboard(.interactively)
             // A tap on the chat puts the keyboard away (a drag down does too); buttons in it still work.
             .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })
