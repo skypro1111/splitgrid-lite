@@ -55,11 +55,12 @@ final class AppModel {
             }
         }
     }
-    /// The tab bar steps aside while a list is scrolled (it comes back at the end of the list) and while the
-    /// keyboard is up.
+    /// The tab bar steps aside while a list is scrolled (it comes back at the end of the list), while the keyboard
+    /// is up, and inside a session. Every screen of a stack sets the bar from this one value: a root screen's
+    /// `.visible` would otherwise win over a pushed chat's `.hidden`.
     var scrollHidesTabBar = false
     var keyboardShown = false
-    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown }
+    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil }
     private(set) var authPhase: AuthPhase = .unknown
     /// Why connecting failed last (nil once connected).
     private(set) var problem: String?

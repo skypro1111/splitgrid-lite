@@ -16,8 +16,8 @@ struct ChatView: View {
                     description: Text(model.connected ? "This session is no longer shown." : "The session shows again once the app reconnects."))
             }
         }
-        // Inside a session the tabs give the screen to the chat and the composer.
-        .toolbar(.hidden, for: .tabBar)
+        // Inside a session the tabs give the screen to the chat and the composer (AppModel.tabBarHidden).
+        .toolbar(model.tabBarHidden ? .hidden : .visible, for: .tabBar)
     }
 }
 
