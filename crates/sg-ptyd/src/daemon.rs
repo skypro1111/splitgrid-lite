@@ -219,13 +219,13 @@ impl Conn {
     }
 
     /// Append a protocol frame directly into `self.out` without an intermediate `Vec<u8>`.
+    /// Same bytes as [`proto::frame`]: kind, payload length (u32 LE), payload.
     fn queue_frame(&mut self, k: u8, payload: &[u8]) {
-        let len = 1 + payload.len();
-        self.out.reserve(4 + len);
-        self.out.extend((len as u32).to_le_bytes());
+        self.out.reserve(5 + payload.len());
         self.out.push_back(k);
+        self.out.extend((payload.len() as u32).to_le_bytes());
         self.out.extend(payload);
-        self.queued += (4 + len) as u64;
+        self.queued += (5 + payload.len()) as u64;
         if self.out.len() > CLIENT_OUT_CAP {
             self.dead = true;
         }
