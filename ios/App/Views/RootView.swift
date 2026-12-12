@@ -1,5 +1,7 @@
+import Combine
 import SplitGridKit
 import SwiftUI
+import UIKit
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
@@ -11,46 +13,106 @@ struct RootView: View {
         case .signedOut:
             LoginView()
         case .signedIn, .dev:
-            MainStack()
+            MainTabs()
         }
     }
 }
 
-struct MainStack: View {
+/// Home (recent sessions), Devices (windows by Mac) and Settings. Home and Devices each keep their own stack.
+struct MainTabs: View {
     @Environment(AppModel.self) private var model
-    @State private var showSettings = false
 
     var body: some View {
         @Bindable var model = model
-        NavigationStack(path: $model.path) {
-            WindowsView(showSettings: $showSettings)
-                .withConnectionBanner()
-                .navigationDestination(for: Route.self) { route in
-                    Group {
-                        switch route {
-                        case .window(let pid): WindowView(producerId: pid)
-                        case .workspace(let pid, let wid): WorkspaceView(producerId: pid, workspaceId: wid)
-                        case .session(let sel): ChatView(sel: sel).id(sel)
-                        }
-                    }
-                    .withConnectionBanner()
+        TabView(selection: $model.tab) {
+            Tab("Home", systemImage: "house", value: AppTab.home) {
+                NavigationStack(path: $model.homePath) {
+                    HomeView().routes()
                 }
-        }
-        .onChange(of: model.path) { _, _ in model.pathChanged() }
-        .sheet(isPresented: $showSettings) { SettingsView() }
-        .onChange(of: model.debugPresent) { _, what in
-            if what == "settings" {
-                showSettings = true
-                model.debugPresent = nil
             }
+            .badge(model.totalWaiting)
+            Tab("Devices", systemImage: "laptopcomputer", value: AppTab.devices) {
+                NavigationStack(path: $model.devicesPath) {
+                    WindowsView().routes()
+                }
+            }
+            Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
+                SettingsView(inSheet: false)
+            }
+        }
+        .onChange(of: model.homePath) { _, _ in model.pathChanged() }
+        .onChange(of: model.devicesPath) { _, _ in model.pathChanged() }
+        .onChange(of: model.tab) { _, _ in model.pathChanged() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            withAnimation(.snappy) { model.keyboardShown = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(.snappy) { model.keyboardShown = false }
         }
     }
 }
 
 extension View {
+    /// The screens a stack can push, each with the connection banner.
+    func routes() -> some View {
+        withConnectionBanner()
+            .navigationDestination(for: Route.self) { route in
+                Group {
+                    switch route {
+                    case .window(let pid): WindowView(producerId: pid)
+                    case .workspace(let pid, let wid): WorkspaceView(producerId: pid, workspaceId: wid)
+                    case .session(let sel): ChatView(sel: sel).id(sel)
+                    }
+                }
+                .withConnectionBanner()
+            }
+    }
+
     /// Shows the connection banner under the navigation bar of each screen (an inset on the whole stack would sit
     /// under the bar's buttons).
     func withConnectionBanner() -> some View {
         safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
     }
+
+    /// On a screen's scroll view: the tab bar hides while the person scrolls and shows again at the end of the
+    /// list (a list that fits keeps it); the keyboard hides it too.
+    func tabBarOnScroll() -> some View { modifier(TabBarOnScroll()) }
+
+    /// [`tabBarOnScroll`] only when `on` (a screen also shown outside the tabs).
+    @ViewBuilder func tabBarOnScroll(when on: Bool) -> some View {
+        if on { tabBarOnScroll() } else { self }
+    }
+}
+
+struct TabBarOnScroll: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @State private var dragging = false
+    @State private var dragStart: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, phase in
+                dragging = phase == .interacting
+                if !dragging { dragStart = nil }
+            }
+            .onScrollGeometryChange(for: ScrollSpot.self) { g in
+                ScrollSpot(y: g.contentOffset.y, atEnd: g.visibleRect.maxY >= g.contentSize.height - 40)
+            } action: { _, spot in
+                if spot.atEnd {
+                    if model.scrollHidesTabBar { withAnimation(.snappy) { model.scrollHidesTabBar = false } }
+                } else if dragging {
+                    // Only the person's own drag hides it (not the bounce after the bar came back), and only once
+                    // it moved a little.
+                    let start = dragStart ?? spot.y
+                    dragStart = start
+                    if abs(spot.y - start) > 12 && !model.scrollHidesTabBar { withAnimation(.snappy) { model.scrollHidesTabBar = true } }
+                }
+            }
+            .toolbar(model.tabBarHidden ? .hidden : .visible, for: .tabBar)
+    }
+}
+
+struct ScrollSpot: Equatable {
+    var y: CGFloat
+    var atEnd: Bool
 }

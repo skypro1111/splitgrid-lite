@@ -10,7 +10,7 @@ import SplitGridKit
 /// Steps run one after another, 1.5 s apart, once the first snapshot arrived:
 /// `open:window`, `open:workspace[=name]`, `open:session=<state or title words>`, `back`, `prompt:<text>`,
 /// `resume` (the first earlier session), `interrupt`, `permission:<n>`, `answer:<pick>[,<pick>…]` (one pick per question), `other:<text>`,
-/// `spawn:<launcher>`, `present:<folder|rename|new|settings>`, `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
+/// `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
 @MainActor
 final class DebugScript {
     private var steps: [String]
@@ -51,11 +51,15 @@ final class DebugScript {
             try? await Task.sleep(for: .seconds(Double(arg) ?? 1))
         case "open":
             if arg == "window", let e = env {
+                m.tab = .devices
                 m.path = [.window(e.producer.producerId)]
             } else if arg.hasPrefix("workspace"), let e = env {
                 let name = arg.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init)
                 let w = e.workspaces.first { w in name.map { w.name.localizedCaseInsensitiveContains($0) } ?? !w.panes.isEmpty }
-                if let w { m.path = [.window(e.producer.producerId), .workspace(producerId: e.producer.producerId, workspaceId: w.id)] }
+                if let w {
+                    m.tab = .devices
+                    m.path = [.window(e.producer.producerId), .workspace(producerId: e.producer.producerId, workspaceId: w.id)]
+                }
             } else if arg.hasPrefix("session=") {
                 let want = String(arg.dropFirst("session=".count))
                 for e in envs {
@@ -91,7 +95,7 @@ final class DebugScript {
                 m.spawn(producerId: pid, workspaceId: wid, launcher: arg)
             }
         case "present":
-            m.debugPresent = arg
+            if arg == "settings" { m.tab = .settings } else { m.debugPresent = arg }
         case "wsActivate":
             if case .workspace(let pid, let wid)? = m.path.last { _ = m.track(.wsActivate(workspaceId: wid), producerId: pid) }
         case "wsCreate":

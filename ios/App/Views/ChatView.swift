@@ -104,6 +104,7 @@ struct ChatBody: View {
                 .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom)
+            .tabBarOnScroll()
             .scrollDismissesKeyboard(.interactively)
             // A tap on the chat puts the keyboard away (a drag down does too); buttons in it still work.
             .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })

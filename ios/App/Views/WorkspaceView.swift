@@ -47,6 +47,7 @@ struct WorkspaceView: View {
                 PaneSection(producerId: producerId, pane: pane, now: model.now.timeIntervalSince1970 * 1000)
             }
         }
+        .tabBarOnScroll()
         .navigationTitle(label)
         .toolbar {
             if !launchers.isEmpty {

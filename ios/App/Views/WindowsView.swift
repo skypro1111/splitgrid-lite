@@ -1,24 +1,13 @@
 import SplitGridKit
 import SwiftUI
 
-/// The home screen: the windows (producers) by Mac.
+/// Devices: the windows (producers) by Mac.
 struct WindowsView: View {
     @Environment(AppModel.self) private var model
-    @Binding var showSettings: Bool
 
     var body: some View {
         let devices = model.devices
-        let recent = recentSessions(model.view.producers)
         List {
-            if !recent.isEmpty {
-                Section("Recent") {
-                    ForEach(recent) { r in
-                        NavigationLink(value: Route.session(Selection(producerId: r.producerId, sessionId: r.session.id))) {
-                            RecentRow(r: r, now: model.now.timeIntervalSince1970 * 1000)
-                        }
-                    }
-                }
-            }
             ForEach(devices) { d in
                 Section {
                     ForEach(d.envs) { env in
@@ -45,15 +34,8 @@ struct WindowsView: View {
                 ProgressView("Connecting to the relay…")
             }
         }
-        .navigationTitle("SplitGrid")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Settings", systemImage: "gearshape") { showSettings = true }
-            }
-            if model.authPhase == .dev {
-                ToolbarItem(placement: .topBarLeading) { Tag(text: "DEV", color: .purple).dynamicTypeSize(...DynamicTypeSize.large) }
-            }
-        }
+        .tabBarOnScroll()
+        .navigationTitle("Devices")
     }
 }
 

@@ -4,6 +4,8 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    /// Shown as a sheet (from the sign-in screen) rather than as a tab: it has Close, and Save closes it.
+    var inSheet = true
     @State private var relayURL = ""
     @State private var devMode = false
     @State private var confirmSignOut = false
@@ -59,15 +61,18 @@ struct SettingsView: View {
                     LabeledContent("Protocol", value: "v1")
                 }
             }
+            .tabBarOnScroll(when: !inSheet)
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(inSheet ? .inline : .large)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                if inSheet {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         Task {
                             await model.applySettings(relayURL: relayURL.trimmingCharacters(in: .whitespacesAndNewlines), devMode: devMode)
-                            dismiss()
+                            if inSheet { dismiss() }
                         }
                     }
                     .disabled(!changed || urlError != nil)
@@ -77,7 +82,7 @@ struct SettingsView: View {
                 Button("Sign out", role: .destructive) {
                     Task {
                         await model.signOut()
-                        dismiss()
+                        if inSheet { dismiss() }
                     }
                 }
             }

@@ -10,6 +10,11 @@ enum Route: Hashable {
     case session(Selection)
 }
 
+/// The tabs at the bottom of the screen.
+enum AppTab: Hashable {
+    case home, devices, settings
+}
+
 enum AuthPhase: Equatable {
     /// Reading the Keychain.
     case unknown
@@ -29,7 +34,32 @@ final class AppModel {
     let notifier: Notifier
 
     private(set) var view = ViewState()
-    var path: [Route] = []
+    var tab: AppTab = .home
+    /// Each tab's navigation stack (Settings has none).
+    var homePath: [Route] = []
+    var devicesPath: [Route] = []
+    /// The shown tab's stack.
+    var path: [Route] {
+        get {
+            switch tab {
+            case .home: homePath
+            case .devices: devicesPath
+            case .settings: []
+            }
+        }
+        set {
+            switch tab {
+            case .home: homePath = newValue
+            case .devices: devicesPath = newValue
+            case .settings: break
+            }
+        }
+    }
+    /// The tab bar steps aside while a list is scrolled (it comes back at the end of the list) and while the
+    /// keyboard is up.
+    var scrollHidesTabBar = false
+    var keyboardShown = false
+    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown }
     private(set) var authPhase: AuthPhase = .unknown
     /// Why connecting failed last (nil once connected).
     private(set) var problem: String?
@@ -161,14 +191,14 @@ final class AppModel {
 
     func signOut() async {
         await auth.signOut()
-        path = []
+        resetPaths()
         await reconfigure()
     }
 
     func applySettings(relayURL: String, devMode: Bool) async {
         settings.relayURL = relayURL
         settings.devMode = devMode
-        path = []
+        resetPaths()
         await reconfigure()
     }
 
@@ -245,19 +275,24 @@ final class AppModel {
         }
     }
 
-    /// Opens a session with the window and workspace under it, as from a notification.
+    /// Opens a session on Home, as from a notification: Back goes to the recent sessions.
     func openFromNotification(_ sel: Selection) {
-        guard let p = view.producers[sel.producerId], let s = p.sessions.first(where: { $0.id == sel.sessionId }) else { return }
-        var stack: [Route] = [.window(sel.producerId)]
-        if p.workspaces.contains(where: { $0.id == s.workspaceId }) {
-            stack.append(.workspace(producerId: sel.producerId, workspaceId: s.workspaceId))
-        }
-        stack.append(.session(sel))
-        path = stack
+        guard view.producers[sel.producerId]?.sessions.contains(where: { $0.id == sel.sessionId }) == true else { return }
+        tab = .home
+        homePath = [.session(sel)]
         afterChange()
     }
 
-    func pathChanged() { afterChange() }
+    /// Another screen or tab: its list starts with the tab bar shown.
+    func pathChanged() {
+        scrollHidesTabBar = false
+        afterChange()
+    }
+
+    private func resetPaths() {
+        homePath = []
+        devicesPath = []
+    }
 
     // ── Derived state ───────────────────────────────────────────────────────
 
