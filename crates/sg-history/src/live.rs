@@ -60,6 +60,9 @@ pub struct Record {
     /// The title the user gave the session (Claude's `custom-title`, written by `/rename`). The generated
     /// `ai-title` is not read: a session is named by the user, or by its pane.
     pub title: Option<String>,
+    /// The model the session uses from here on: a reply's `message.model` (an id such as `claude-opus-5-5`; not
+    /// `<synthetic>`), or the name `/model` reports in its output ("Set model to `Sonnet 5.5` …").
+    pub model: Option<String>,
 }
 
 /// "[Bash] npm test" (the history's tool marker) → "Bash: npm test".
@@ -103,8 +106,14 @@ pub fn claude_line(line: &[u8]) -> Record {
     let ts = parse_ts(record.get("timestamp"));
     let mut out = Record { id, ..Record::default() };
     match str_field(&record, "type") {
-        Some("user") => claude_user(&record, ts, &mut out.entries),
-        Some("assistant") => claude_assistant(&record, ts, &mut out.entries),
+        Some("user") => {
+            claude_user(&record, ts, &mut out.entries);
+            out.model = model_switched(&record);
+        }
+        Some("assistant") => {
+            claude_assistant(&record, ts, &mut out.entries);
+            out.model = record.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.is_empty() && *m != "<synthetic>").map(str::to_owned);
+        }
         Some("attachment") => claude_attachment(&record, ts, &mut out.entries),
         Some("system") if str_field(&record, "subtype") == Some("compact_boundary") => {
             out.entries.push(Entry::text(EntryKind::Notice, ts, "Conversation compacted".into()));
@@ -115,6 +124,19 @@ pub fn claude_line(line: &[u8]) -> Record {
         _ => {}
     }
     out
+}
+
+/// The model a `/model` command's output names: "Set model to `Sonnet 5.5`" (with or without the backticks).
+fn model_switched(record: &Value) -> Option<String> {
+    let text = user_texts(record.get("message").and_then(|m| m.get("content"))).join("\n");
+    let rest = text.split("<local-command-stdout>").nth(1)?.split("</local-command-stdout>").next()?;
+    let rest = js_trim(rest).strip_prefix("Set model to ")?;
+    let name = match rest.strip_prefix('`') {
+        Some(quoted) => quoted.split('`').next()?,
+        None => rest.split(" and ").next()?,
+    };
+    let name = js_trim(name);
+    (!name.is_empty() && name.len() <= 100).then(|| name.to_owned())
 }
 
 fn claude_user(record: &Value, ts: i64, out: &mut Vec<Entry>) {
@@ -288,7 +310,7 @@ pub fn antigravity_line(line: &[u8]) -> Record {
         }
         _ => {}
     }
-    Record { id, entries, title: None }
+    Record { id, entries, ..Record::default() }
 }
 
 #[cfg(test)]

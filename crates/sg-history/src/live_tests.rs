@@ -39,6 +39,22 @@ fn a_claude_prompt_reply_tool_call_and_result() {
 }
 
 #[test]
+fn claude_model_from_replies_and_the_model_command() {
+    let reply = claude_line(&line(json!({ "type": "assistant", "message": { "model": "claude-opus-5-5", "content": "Done." } })));
+    assert_eq!(reply.model.as_deref(), Some("claude-opus-5-5"));
+    let synthetic = claude_line(&line(json!({ "type": "assistant", "message": { "model": "<synthetic>", "content": "x" } })));
+    assert_eq!(synthetic.model, None);
+    let set = "<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>";
+    assert_eq!(claude_line(&line(json!({ "type": "user", "message": { "content": set } }))).model.as_deref(), Some("Sonnet 5.5"));
+    let plain = "<local-command-stdout>Set model to Haiku 5.5</local-command-stdout>";
+    assert_eq!(claude_line(&line(json!({ "type": "user", "message": { "content": plain } }))).model.as_deref(), Some("Haiku 5.5"));
+    let kept = "<local-command-stdout>Kept model as Opus 5.5</local-command-stdout>";
+    assert_eq!(claude_line(&line(json!({ "type": "user", "message": { "content": kept } }))).model, None);
+    let typed = claude_line(&line(json!({ "type": "user", "message": { "content": "Set model to `Fable` please" } })));
+    assert_eq!(typed.model, None, "a prompt that merely says it");
+}
+
+#[test]
 fn claude_noise_commands_titles_and_skipped_records() {
     let cmd = claude_line(&line(json!({ "type": "user", "message": { "content": "<command-name>/clear</command-name><command-args></command-args>" } })));
     assert_eq!(cmd.entries[0].text.as_deref(), Some("/clear"));

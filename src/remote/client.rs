@@ -401,6 +401,10 @@ impl Producer {
     /// else the first prompt.
     fn with_title(&self, id: &str, s: &mut Value) {
         let Some(tail) = self.tails.get(id) else { return };
+        // The model the transcript last named (Claude Code); the window's session object never has one.
+        if let Some(m) = tail.model() {
+            s["model"] = messages::model_label(m).into();
+        }
         let t = match tail.title() {
             Some(t) => t,
             None if s.get("title").is_none() => match tail.first_prompt() {
@@ -569,7 +573,7 @@ impl Producer {
             self.tails.insert(id.clone(), Tail::new(&id, &agent, path.clone()));
         }
         let tail = self.tails.get_mut(&id).expect("present");
-        let had_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some());
+        let had_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some(), tail.model().map(str::to_owned));
         let announced = self.sessions.contains_key(&id);
         let mut out = match tail.read() {
             // Items only follow their session; until then they wait in the backlog.
@@ -587,11 +591,11 @@ impl Producer {
             tail.tasks_mut().settle(now_ms());
         }
         let tasks_changed = tail.tasks_mut().take_changed();
-        let has_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some());
+        let has_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some(), tail.model().map(str::to_owned));
         // Subagents are read whenever their parent is (their hooks carry its session id).
         let (more_gone, child_items, children_changed) = if agent == "claude" { self.read_children(&id, &path) } else { Default::default() };
         gone.extend(more_gone);
-        // A title just learnt, or the tasks or the subagents streamed changed: the session again, with them.
+        // A title or model just learnt, or the tasks or the subagents streamed changed: the session again, with them.
         if let Some(mut s) = self.sessions.get(&id).cloned() {
             let new_title = had_title != has_title;
             if new_title || tasks_changed || children_changed {
@@ -821,6 +825,30 @@ mod tests {
         let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
         assert_eq!(frames[0]["session"]["title"], "Reconnect", "a /rename is sent at once");
         assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "API pane" })), "Reconnect", "and wins over the pane");
+    }
+
+    /// The session carries the model its transcript last named, and is sent again when `/model` changes it.
+    #[test]
+    fn the_session_carries_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let line = |v: Value| v.to_string() + "\n";
+        std::fs::write(&path, line(json!({ "type": "assistant", "uuid": "a1", "message": { "model": "claude-opus-5-5", "content": "Hi" } }))).unwrap();
+        let mut tail = Tail::new("s1", "claude", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
+        assert_eq!(frames[0]["session"]["model"], "Opus 5.5");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let out = "<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>";
+        std::io::Write::write_all(&mut f, line(json!({ "type": "user", "uuid": "u2", "message": { "content": out } })).as_bytes()).unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        assert_eq!((frames[0]["t"].as_str(), frames[0]["session"]["model"].as_str()), (Some("session"), Some("Sonnet 5.5")), "sent at once");
     }
 
     /// A working session's transcript is read between hooks once it grows; others are left alone.

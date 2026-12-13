@@ -248,6 +248,12 @@ struct ChatHeader: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text(agentLabel(session.agent)).font(.subheadline.weight(.semibold))
+                if let m = session.model, !m.isEmpty {
+                    Text(m).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(.quaternary, in: Capsule())
+                        .accessibilityLabel("Model \(m)")
+                }
                 StateBadge(state: session.state)
                 Spacer()
             }

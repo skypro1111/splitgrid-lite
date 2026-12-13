@@ -602,6 +602,8 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
   const submit = () => {
     const text = draft.trim();
     if (!text || !canControl) return;
+    // A bare `/model` opens Claude Code's picker dialog in the pane, which the web can't drive.
+    if (text === '/model') return;
     if (onPrompt(text)) {
       setDraft('');
       stick.current = true;
@@ -736,6 +738,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
         <div className="chat-sub">
           <span>{agentLabel(session.agent)}</span>
           {session.cwd && <span className="mono" title={session.cwd}>{session.cwd}</span>}
+          {session.model && <span title="Model">{session.model}</span>}
           {session.detail && <span className="chat-detail">{session.detail}</span>}
         </div>
         {isSub && (

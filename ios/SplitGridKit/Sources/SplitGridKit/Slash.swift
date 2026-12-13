@@ -78,6 +78,53 @@ public func filterResumable(_ list: [Resumable], _ query: String) -> [Resumable]
 /// The prompt that opens `r`.
 public func resumePrompt(_ r: Resumable) -> String { "/resume \(r.id)" }
 
+// ── /model: the second-level list of models (PROTOCOL.md `commands`) ──
+
+/// Claude Code's `/model`; offered for Claude Code sessions even when an older producer's list lacks it.
+public let modelCommand = SlashCommand(
+    name: "model", description: "Switch the model (also the default for new sessions)", source: "builtin",
+    args: "[default|opus|fable|sonnet|haiku]")
+
+/// `commands`, with `/model` added (in name order) for a Claude Code session whose commands lack it.
+public func withModel(_ commands: [SlashCommand], agent: String) -> [SlashCommand] {
+    guard agent == "claude", !commands.isEmpty, !commands.contains(where: { $0.name == modelCommand.name }) else { return commands }
+    var out = commands
+    if let i = commands.firstIndex(where: { utf16Less(modelCommand.name, $0.name) }) {
+        out.insert(modelCommand, at: i)
+    } else {
+        out.append(modelCommand)
+    }
+    return out
+}
+
+/// The names a `/model` command offers: its argument hint `[a|b|c]` split, else the built-in list.
+public func modelChoices(_ c: SlashCommand?) -> [String] {
+    let hint = jsTrim(c?.args ?? "")
+    let inner = hint.hasPrefix("[") && hint.hasSuffix("]") ? String(hint.dropFirst().dropLast()) : ""
+    let names = inner.split(separator: "|").map { jsTrim(String($0)) }.filter { !$0.isEmpty && !$0.contains(where: \.isWhitespace) }
+    return names.isEmpty ? modelChoices(modelCommand) : names
+}
+
+/// The filter typed after `/model ` (trimmed; "" right after the space), else nil.
+public func modelQuery(_ draft: String) -> String? {
+    guard draft.hasPrefix("/model") else { return nil }
+    let rest = draft.dropFirst("/model".count)
+    guard let first = rest.first, first.isWhitespace else { return nil }
+    return jsTrim(String(rest.dropFirst()))
+}
+
+/// Choices starting with `query` (case-insensitive), list order.
+public func filterModels(_ list: [String], _ query: String) -> [String] {
+    let q = query.lowercased()
+    return q.isEmpty ? list : list.filter { $0.lowercased().hasPrefix(q) }
+}
+
+/// Whether `choice` names the model a session reports ("opus" for "Opus 5.5"); "default" never does.
+public func modelMatches(_ choice: String, current: String?) -> Bool {
+    guard let current, choice != "default" else { return false }
+    return current.lowercased().split(separator: " ").first.map(String.init) == choice.lowercased()
+}
+
 /// "just now", "5 min ago", "3 h ago" (today), "yesterday", "4 days ago", then "Mar 5" / "Mar 5, 2024". Local time.
 public func relativeTime(_ ts: Double, now: Double, calendar: Calendar = .current) -> String {
     let diff = now - ts

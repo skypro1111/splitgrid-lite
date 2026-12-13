@@ -28,6 +28,9 @@ const HEAD_MAX: u64 = 16 * 1024;
 const DEPTH_MAX: usize = 5;
 const ENTRIES_MAX: usize = 2000;
 
+/// `/model`'s argument hint: the aliases Claude Code 2.1 offers, which viewers list as choices.
+pub const MODEL_ARGS: &str = "[default|opus|fable|sonnet|haiku]";
+
 /// Claude Code's built-ins that work without an interactive dialog: (name, description, argument hint).
 pub const CLAUDE_BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("clear", "Clear the conversation history and free up context", None),
@@ -35,6 +38,9 @@ pub const CLAUDE_BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("context", "Show the current context usage", None),
     ("code-review", "Review the current diff for correctness bugs", Some("[level] [target]")),
     ("init", "Initialize a new CLAUDE.md file with codebase documentation", None),
+    // With a name it switches at once (and Claude Code saves it as the default for new sessions); bare, it opens a
+    // picker the remote can't drive. The hint lists the names viewers offer.
+    ("model", "Switch the model (also the default for new sessions)", Some(MODEL_ARGS)),
     ("resume", "Resume an earlier conversation", Some("[session]")),
     ("security-review", "Complete a security review of the pending changes on the current branch", None),
 ];

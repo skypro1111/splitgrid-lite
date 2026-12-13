@@ -48,6 +48,8 @@ pub struct Tail {
     seen: HashSet<String>,
     title: Option<String>,
     first_prompt: Option<String>,
+    /// The model last named in the transcript (a reply's model id, or what `/model` set).
+    model: Option<String>,
     /// The session's subagents and background shells, from every line read.
     tasks: Tasks,
     /// Read at least once.
@@ -66,6 +68,7 @@ impl Tail {
             seen: HashSet::new(),
             title: None,
             first_prompt: None,
+            model: None,
             tasks: Tasks::default(),
             started: false,
         }
@@ -88,6 +91,11 @@ impl Tail {
     /// The first line of the first prompt: the title of last resort.
     pub fn first_prompt(&self) -> Option<&str> {
         self.first_prompt.as_deref()
+    }
+
+    /// The model the session uses, as the transcript last named it.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     pub fn agent(&self) -> &str {
@@ -170,6 +178,9 @@ impl Tail {
         };
         if let Some(t) = record.title {
             self.title = Some(t);
+        }
+        if let Some(m) = record.model {
+            self.model = Some(m);
         }
         if self.agent == "claude"
             && let Some(id) = &record.id

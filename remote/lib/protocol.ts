@@ -86,6 +86,8 @@ export const SessionSchema = z.object({
   title: z.string().max(4096).optional(),
   state: z.string().max(32), // "working" | "waiting" | "done" | "ready" | "ended"; unknown states shown as is
   detail: z.string().max(4096).optional(),
+  // Claude Code: the model the transcript last named ("Opus 5.5"); absent: not known yet, or another agent.
+  model: z.string().max(200).optional(),
   startedAt: ms,
   updatedAt: ms,
   pending: PendingSchema.nullable(),

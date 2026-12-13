@@ -243,6 +243,31 @@ pub fn title(t: &str) -> String {
     redact(&activity::one_line(t, activity::DETAIL_MAX))
 }
 
+/// A model as sent (`session.model`): `claude-opus-5-5` → "Opus 5.5", `claude-sonnet-4-5-20250929` → "Sonnet 4.5",
+/// a `[1m]` suffix → " (1M)"; a name `/model` printed ("Sonnet 5.5") or any other id as is. One line, ≤64 chars.
+pub fn model_label(raw: &str) -> String {
+    let raw = raw.trim();
+    let (id, wide) = match raw.strip_suffix("[1m]") {
+        Some(id) => (id, " (1M)"),
+        None => (raw, ""),
+    };
+    let label = id
+        .strip_prefix("claude-")
+        .and_then(|rest| {
+            let mut parts = rest.split('-');
+            let family = parts.next().filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic()))?;
+            // Version numbers, up to a date stamp (8 digits).
+            let version: Vec<&str> = parts.take_while(|p| !p.is_empty() && p.len() < 8 && p.chars().all(|c| c.is_ascii_digit())).collect();
+            let mut name: String = family[..1].to_ascii_uppercase() + &family[1..];
+            if !version.is_empty() {
+                name = format!("{name} {}", version.join("."));
+            }
+            Some(name)
+        })
+        .unwrap_or_else(|| id.to_owned());
+    activity::one_line(&format!("{label}{wide}"), 64)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionInfo {
     pub id: String,

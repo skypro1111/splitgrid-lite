@@ -26,16 +26,19 @@ struct Composer: View {
     @FocusState private var focused: Bool
 
     private var resumable: [Resumable]? { producer.resumable?[session.id] }
-    private var commands: [SlashCommand] { withResume(producer.commands?[session.id] ?? [], resumable) }
+    private var commands: [SlashCommand] { withModel(withResume(producer.commands?[session.id] ?? [], resumable), agent: session.agent) }
 
     var body: some View {
         let commands = self.commands
         let hasResume = commands.contains { $0.name == resumeCommand.name }
         let rq = hasResume ? resumeQuery(draft) : nil
         let resumeOpen = canControl && rq != nil && dismissed != draft
+        let modelCmd = commands.first { $0.name == modelCommand.name }
+        let mq = modelCmd != nil ? modelQuery(draft) : nil
+        let modelOpen = canControl && !resumeOpen && mq != nil && dismissed != draft
         let query = slashQuery(draft) ?? (forced ? "" : nil)
         let matches = query.map { filterCommands(commands, $0) } ?? []
-        let menuOpen = canControl && !resumeOpen && !matches.isEmpty && dismissed != draft
+        let menuOpen = canControl && !resumeOpen && !modelOpen && !matches.isEmpty && dismissed != draft
         let lastPrompt = model.lastCmd(for: sel)
         let sending = lastPrompt?.state.state == .pending && lastPrompt?.state.action == .prompt
 
@@ -44,6 +47,8 @@ struct Composer: View {
                 SlashMenu(items: matches) { pick($0) }
             } else if resumeOpen {
                 ResumeMenu(items: filterResumable(resumable ?? [], rq ?? ""), total: resumable?.count, query: rq ?? "") { pickResume($0) }
+            } else if modelOpen {
+                ModelMenu(items: filterModels(modelChoices(modelCmd), mq ?? ""), current: session.model) { pickModel($0) }
             }
             VStack(alignment: .leading, spacing: 6) {
                 if let why { Label(why, systemImage: "eye").font(.footnote).foregroundStyle(.secondary) }
@@ -53,7 +58,7 @@ struct Composer: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     if !commands.isEmpty {
                         Button {
-                            if menuOpen || resumeOpen {
+                            if menuOpen || resumeOpen || modelOpen {
                                 dismissed = draft
                             } else {
                                 if draft.isEmpty { draft = "/" } else if !draft.hasPrefix("/") { forced = true }
@@ -62,7 +67,7 @@ struct Composer: View {
                             }
                         } label: {
                             Text("/").font(.title3.monospaced().weight(.semibold)).frame(width: 36, height: 36)
-                                .background(Circle().fill(menuOpen || resumeOpen ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15)))
+                                .background(Circle().fill(menuOpen || resumeOpen || modelOpen ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15)))
                         }
                         .buttonStyle(.plain)
                         .disabled(!canControl)
@@ -130,6 +135,8 @@ struct Composer: View {
         guard !text.isEmpty, canControl else { return }
         // A bare `/resume` would open Claude Code's picker dialog in the pane, which can't be driven from here.
         if text == "/resume" && commands.contains(where: { $0.name == resumeCommand.name }) { return }
+        // So would a bare `/model`: its menu lists the names instead.
+        if text == "/model" && commands.contains(where: { $0.name == modelCommand.name }) { return }
         if model.sendFromChat(.prompt(text: text), sel) != nil {
             draft = ""
             dismissed = nil
@@ -137,14 +144,23 @@ struct Composer: View {
     }
 
     private func pick(_ c: SlashCommand) {
-        // `/resume` goes on to its list of sessions instead of closing the menu.
-        let resume = c.name == resumeCommand.name
+        // `/resume` and `/model` go on to their lists instead of closing the menu.
+        let resume = c.name == resumeCommand.name || c.name == modelCommand.name
         var next = pickCommand(draft, c)
         if resume && !next.contains(where: \.isWhitespace) { next += " " }
         draft = next
         dismissed = resume ? nil : next
         forced = false
         focused = true
+    }
+
+    private func pickModel(_ name: String) {
+        guard canControl else { return }
+        if model.sendFromChat(.prompt(text: "/model \(name)"), sel) != nil {
+            draft = ""
+            dismissed = nil
+            focused = false
+        }
     }
 
     private func pickResume(_ r: Resumable) {
@@ -259,5 +275,59 @@ struct ResumeMenu: View {
         .background(.regularMaterial)
         .overlay(alignment: .top) { Divider() }
         .accessibilityLabel("Earlier sessions")
+    }
+}
+
+/// `/model`'s second level: the names Claude Code takes, the session's current one ticked. Picking one sends
+/// `/model <name>`, which switches at once and also becomes the default for new sessions.
+struct ModelMenu: View {
+    let items: [String]
+    let current: String?
+    let onPick: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("/model").font(.callout.monospaced().weight(.semibold))
+                    if let current { Text("now \(current)").font(.caption).foregroundStyle(.secondary) }
+                }
+                Text("Also becomes the default for new sessions").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            Divider()
+            if items.isEmpty {
+                Text("No model matches; Send passes the name as typed").font(.footnote).foregroundStyle(.secondary).padding(14)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(items, id: \.self) { name in
+                        Button {
+                            onPick(name)
+                        } label: {
+                            HStack {
+                                Text(name).font(.callout.monospaced())
+                                Spacer()
+                                if modelMatches(name, current: current) {
+                                    Image(systemName: "checkmark").font(.callout.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(modelMatches(name, current: current) ? "\(name), current" : name)
+                        Divider().padding(.leading, 14)
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: 300)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityLabel("Models")
     }
 }

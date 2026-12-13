@@ -629,3 +629,12 @@ fn cmd_result_carries_data() {
     assert_eq!(gate_workspace(true, false), Err("unknown_workspace"));
     assert_eq!(gate_workspace(true, true), Ok(()));
 }
+
+#[test]
+fn model_labels() {
+    assert_eq!(model_label("claude-opus-5-5"), "Opus 5.5");
+    assert_eq!(model_label("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
+    assert_eq!(model_label("claude-fable-5-2[1m]"), "Fable 5.2 (1M)");
+    assert_eq!(model_label("Sonnet 5.5"), "Sonnet 5.5");
+    assert_eq!(model_label("gemini-3-pro"), "gemini-3-pro");
+}

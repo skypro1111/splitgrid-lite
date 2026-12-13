@@ -130,6 +130,18 @@ describe('snapshot and forwarding', () => {
     expect(v.conn.take()).toHaveLength(1);
   });
 
+  it("keeps a session's model; sessions without one stay valid", () => {
+    const { relay } = setup();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1', { model: 'Opus 5.5' }) });
+    p.send({ t: 'session', session: session('s2') });
+    const v = connectViewer(relay);
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
+    expect([byId.s1.model, byId.s2.model]).toEqual(['Opus 5.5', undefined]);
+  });
+
   it('a malformed task list is dropped, not the session or the socket', () => {
     const { relay } = setup();
     const p = connectProducer(relay);

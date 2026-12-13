@@ -205,6 +205,8 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
     /// "working" | "waiting" | "done" | "ready" | "ended"; unknown states are shown as is.
     public var state: String
     public var detail: String?
+    /// Claude Code: the model the transcript last named ("Opus 5.5").
+    public var model: String?
     public var startedAt: Double
     public var updatedAt: Double
     public var pending: Pending?
@@ -217,7 +219,7 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
     public init(
         id: String, paneId: String, workspaceId: String, agent: String = "claude", cwd: String? = nil, title: String? = nil,
         state: String = "working", detail: String? = nil, startedAt: Double = 1, updatedAt: Double = 1, pending: Pending? = nil,
-        tasks: [AgentTask]? = nil, parentId: String? = nil, taskId: String? = nil
+        tasks: [AgentTask]? = nil, parentId: String? = nil, taskId: String? = nil, model: String? = nil
     ) {
         self.id = id
         self.paneId = paneId
@@ -233,10 +235,11 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
         self.tasks = tasks
         self.parentId = parentId
         self.taskId = taskId
+        self.model = model
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, paneId, workspaceId, agent, cwd, title, state, detail, startedAt, updatedAt, pending, tasks, parentId, taskId
+        case id, paneId, workspaceId, agent, cwd, title, state, detail, model, startedAt, updatedAt, pending, tasks, parentId, taskId
     }
 
     public init(from decoder: Decoder) throws {
@@ -249,6 +252,7 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
         title = c.lenient(String.self, .title)
         state = c.lenient(String.self, .state) ?? ""
         detail = c.lenient(String.self, .detail)
+        model = c.lenient(String.self, .model)
         startedAt = c.lenient(Double.self, .startedAt) ?? 0
         updatedAt = c.lenient(Double.self, .updatedAt) ?? startedAt
         pending = c.lenient(Pending.self, .pending)

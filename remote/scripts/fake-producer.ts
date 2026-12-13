@@ -41,6 +41,7 @@ const CLAUDE_COMMANDS: SlashCommand[] = [
   { name: 'deploy-demo', description: 'Build and deploy the demo service to the staging box (synthetic)', source: 'project', args: '[env]' },
   { name: 'explain', description: 'Explain a file or symbol in plain words', source: 'user', args: '<path or symbol>' },
   { name: 'init', description: 'Write a CLAUDE.md with notes about this codebase', source: 'builtin' },
+  { name: 'model', description: 'Switch the model (also the default for new sessions)', source: 'builtin', args: '[default|opus|fable|sonnet|haiku]' },
   { name: 'pr-summary', description: 'Summarize the current branch as a pull request description', source: 'user' },
   { name: 'resume', description: 'Resume a conversation', source: 'builtin', args: '[session]' },
   { name: 'review', description: 'Review a pull request', source: 'builtin', args: '[pr number]' },
@@ -352,6 +353,13 @@ class FakeWindow {
     }
     const resume = /^\/resume\s+(\S+)\s*$/.exec(cmd.text);
     if (resume && this.resumable.has(s.id)) return void this.resume(s.id, cmd.text, resume[1]);
+    // Claude Code's `/model <name>`: the command shows as a prompt and the session reports the new model.
+    const model = /^\/model\s+(\S+)\s*$/.exec(cmd.text);
+    if (model && s.agent === 'claude') {
+      const names: Record<string, string> = { opus: 'Opus 5.5', fable: 'Fable 5.2', sonnet: 'Sonnet 5.5', haiku: 'Haiku 5.5', default: 'Opus 5.5' };
+      this.add(s.id, { kind: 'user', text: cmd.text });
+      return void this.patch(s.id, { model: names[model[1]] ?? model[1] });
+    }
     void this.reply(s.id, cmd.text);
   }
 
@@ -582,7 +590,7 @@ function seed() {
   main.add(S_CODEX, { kind: 'tool_result', callId: c.callId, text: 'Patched src/server.ts' });
   main.add(S_CODEX, { kind: 'assistant', text: 'Added `GET /healthz`:\n\n```ts\napp.get("/healthz", () => ({ ok: true }));\n```' });
 
-  main.upsert({ id: S_CLAUDE, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Fix the flaky retry test', state: 'ready', startedAt: now - 60e3, updatedAt: now - 60e3, pending: null });
+  main.upsert({ id: S_CLAUDE, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Fix the flaky retry test', model: 'Opus 5.5', state: 'ready', startedAt: now - 60e3, updatedAt: now - 60e3, pending: null });
 
   side.workspaces = [{ id: ws2, name: 'demo-site', cwd: `${HOME}/projects/demo-site`, active: true, panes: [{ id: 'pane-c', title: 'agy', sessionIds: [S_AGY] }] }];
   const q: Pending = {

@@ -79,6 +79,8 @@ type Session = {
   cwd?: string; title?: string;                                // title: first prompt line or agent summary
   state: "working" | "waiting" | "done" | "ready" | "ended";
   detail?: string;                                             // the one-line status Lite shows in the header
+  model?: string;                                              // Claude Code: the model last named in the transcript
+                                                               // (a reply's model, "Opus 5.5", or what `/model` set)
   startedAt: number; updatedAt: number;                        // unix ms
   pending: Pending | null;                                     // what the agent is waiting on, if anything
   tasks?: Task[];                                              // subagents and background shells; absent: none known
@@ -242,7 +244,10 @@ dialog (`compact`, `clear`, `context`, `init`, `review`, `security-review`, ...)
 (`<cwd>/.claude`) `commands/*.md` and `skills/*/SKILL.md` (name, `description` and `argument-hint` from the
 front matter), and enabled plugins' skills and commands as `plugin:name`. The relay keeps the latest list per
 session (dropped with the session) and gives it to viewers in the snapshot and as `fwd`. A slash command is sent
-from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and submits like any prompt.
+from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and submits like any prompt. `model`
+(Claude Code) carries the aliases viewers offer as its argument hint, `[default|opus|fable|sonnet|haiku]`: with a
+name Claude Code switches at once and also saves it as the default for new sessions, while a bare `/model` opens a
+picker dialog, so viewers don't send it bare (nor a bare `/resume`).
 
 `resumable` (Claude Code only): the other main-session transcripts of the session's project folder
 (`~/.claude/projects/<slug>/*.jsonl`, the folder of its transcript; not subagents, not the session itself, not
