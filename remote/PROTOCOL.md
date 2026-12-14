@@ -351,8 +351,12 @@ only navigates.
   went from `working` to `done`. Not while any of the user's viewers said `focus active:true` in the last 70 s: the
   app repeats it every 25 s while in front, says `active:false` on leaving, and shows its own notification
   meanwhile (in the background it leaves that to Bark, once Bark is on). At most 30 pushes a minute per user.
-- **What.** The title, the window name and one line of text, as in the app; `group` is the window name, `id` one
-  per session (a newer push replaces the older), `level` `timeSensitive` for a permission or a question.
+- **What.** Title: the agent and what happened (`Claude Code · Permission needed`); subtitle: `window › workspace`;
+  body: the session's title, then the command asked for, the question with its options, or (waiting, finished)
+  the agent's last message as plain text, up to 1200 characters. Sent 2 s after the `session` frame, so that
+  message has arrived, and not at all if the session left that state meanwhile (the person answered). `group` is
+  the window name, `id` one per session (a newer push replaces the older), `level` `timeSensitive` for a
+  permission or a question. The app's own notifications are laid out the same way.
 - **Settings** (`/api/push`, native viewers only: a bearer token, as for files). `GET` → `{bark: {keyHint,
   encrypted} | null}` (never the keys); `PUT {key, encryptionKey?}` sets it (the key, or the URL Bark shows;
   only Bark's own server); `DELETE` removes it; `POST /api/push/test` sends a test push (502 with Bark's answer

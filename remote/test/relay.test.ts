@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item, Session, ToViewer } from '../lib/protocol';
-import { CLOSE, Relay, type Conn, type FileSink } from '../lib/relay';
+import { CLOSE, Relay, type AlertEvent, type Conn, type FileSink } from '../lib/relay';
 
 class FakeConn implements Conn {
   sent: unknown[] = [];
@@ -1405,6 +1405,21 @@ describe('alerts', () => {
     connectViewer(relay, 'user_b').send({ t: 'focus', active: true });
     flip();
     expect(alerts).toHaveLength(3);
+  });
+
+  it('the context, read later, has the workspace and the last reply, or nothing once the person answered', () => {
+    const events: AlertEvent[] = [];
+    const { relay } = setup({ onAlert: (_u, a) => events.push(a) });
+    const p = connectProducer(relay);
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'splitgrid-rs', panes: [] }] });
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(2, { kind: 'user', text: 'thanks' }), item(3, { text: 'All green.' })] });
+    expect(events[0].context()).toMatchObject({ windowName: 'Main', workspaceName: 'splitgrid-rs', lastText: 'All green.' });
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1') }) });
+    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+    expect(events[1].context()).toBeNull();
+    expect(events[0].context()).toBeNull();
   });
 
   it('a viewer that closes no longer holds pushes back', () => {

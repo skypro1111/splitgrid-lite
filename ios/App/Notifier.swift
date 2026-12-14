@@ -16,24 +16,33 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().delegate = self
     }
 
-    func post(_ alert: SessionAlert, session: Session, windowName: String, selection: Selection) {
+    /// Laid out like the relay's Bark pushes: the agent and what happened, then window › workspace, then the
+    /// session's title and what it is about.
+    func post(_ alert: SessionAlert, session: Session, windowName: String, workspaceName: String, selection: Selection) {
         let content = UNMutableNotificationContent()
-        let name = session.title.flatMap { $0.isEmpty ? nil : $0 } ?? "\(agentLabel(session.agent)) session"
+        let agent = agentLabel(session.agent)
+        var what = ""
         switch alert {
         case .permission(let tool, let summary):
-            content.title = "Permission needed"
-            content.body = summary.isEmpty ? "\(name): \(tool)" : "\(name): \(summary)"
+            content.title = "\(agent) · Permission needed"
+            what = summary.isEmpty ? tool : "\(tool): \(summary)"
         case .question(let q):
-            content.title = "Question from \(agentLabel(session.agent))"
-            content.body = q.isEmpty ? name : "\(name): \(q)"
+            content.title = "\(agent) · Question"
+            if case .question(_, let qs)? = session.pending, !qs.isEmpty {
+                what = qs.map { q in ([q.question] + q.options.enumerated().map { "\($0.offset + 1). \($0.element.label)" }).joined(separator: "\n") }
+                    .joined(separator: "\n\n")
+            } else {
+                what = q
+            }
         case .waiting:
-            content.title = "Waiting for you"
-            content.body = name
+            content.title = "\(agent) · Waiting for you"
         case .finished:
-            content.title = "Finished"
-            content.body = name
+            content.title = "\(agent) · Finished"
         }
-        if !windowName.isEmpty { content.subtitle = windowName }
+        let head = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = [head, what].filter { !$0.isEmpty }.joined(separator: "\n")
+        content.body = body.isEmpty ? "\(agent) session" : body
+        content.subtitle = [windowName, workspaceName].filter { !$0.isEmpty }.joined(separator: " › ")
         content.sound = .default
         content.threadIdentifier = selection.key
         content.userInfo = ["producerId": selection.producerId, "sessionId": selection.sessionId]

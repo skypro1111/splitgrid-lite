@@ -55,7 +55,7 @@ export function parseBarkConfig(body: unknown): { ok: true; config: BarkConfig }
 
 /** The JSON body of `POST /push`. With an encryption key the content goes as `ciphertext` (Bark's AES-256-CBC). */
 export function barkRequest(c: BarkConfig, t: AlertText, iconUrl: string | null, iv: string = randomIv()): Record<string, string> {
-  const content: Record<string, string> = { title: t.title, body: t.body, group: t.subtitle || 'SplitGrid', level: t.urgent ? 'timeSensitive' : 'active' };
+  const content: Record<string, string> = { title: t.title, body: t.body, group: t.group, level: t.urgent ? 'timeSensitive' : 'active' };
   if (t.subtitle) content.subtitle = t.subtitle;
   if (iconUrl) content.icon = iconUrl;
   // The link and the thread also travel in the clear (they hold only ids): Bark's server reads `id`, and the

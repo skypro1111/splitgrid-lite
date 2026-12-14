@@ -1,7 +1,7 @@
 // Relay state machine for SplitGrid Remote (PROTOCOL.md). Transport-free: sockets are passed in as `Conn`s and
 // the clock is injectable, so the whole thing is unit tested without a network.
 import { randomUUID } from 'node:crypto';
-import { sessionAlert, type SessionAlert } from './alerts';
+import { sessionAlert, type AlertContext, type SessionAlert } from './alerts';
 import { mergeItems } from './items';
 import {
   BACKLOG_CAP,
@@ -53,7 +53,13 @@ export interface AlertEvent {
   windowName: string;
   session: Session;
   alert: SessionAlert;
+  /**
+   * What the push says, read when it is sent (a moment later, so the agent's last message has arrived too): null if
+   * the session is gone or no longer in the state that raised the alert (the person answered meanwhile).
+   */
+  context: () => AlertContext | null;
 }
+
 
 /** Where a file pulled from a window goes (an HTTP response in server.ts). */
 export interface FileSink {
@@ -335,7 +341,21 @@ export class Relay {
     const now = this.now();
     for (const v of room.viewers) if (v.focusUntil > now) return;
     try {
-      this.onAlert(room.userId, { producerId: rec.hello.producerId, windowName: rec.hello.envName, session: next, alert });
+      const context = (): AlertContext | null => {
+        const now = rec.sessions.get(next.id);
+        if (!now || now.state !== next.state || (now.pending?.key ?? null) !== (next.pending?.key ?? null)) return null;
+        const items = rec.items.get(next.id) ?? [];
+        let lastText = '';
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].kind === 'assistant' && items[i].text?.trim()) {
+            lastText = items[i].text!;
+            break;
+          }
+        }
+        const workspaceName = rec.workspaces.find((w) => w.id === now.workspaceId)?.name ?? '';
+        return { windowName: rec.hello.envName, workspaceName, session: now, lastText };
+      };
+      this.onAlert(room.userId, { producerId: rec.hello.producerId, windowName: rec.hello.envName, session: next, alert, context });
     } catch (e) {
       this.log(`alert failed: ${(e as Error).message}`);
     }

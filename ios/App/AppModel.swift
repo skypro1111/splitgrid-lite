@@ -334,7 +334,9 @@ final class AppModel {
                 let sel = Selection(producerId: pid, sessionId: s.id)
                 // In the background the relay's Bark push says it instead, if set up.
                 if !(appActive && selection == sel) && settings.notify && (appActive || !settings.barkOn) {
-                    notifier.post(alert, session: s, windowName: view.producers[pid]?.envName ?? "", selection: sel)
+                    let p = view.producers[pid]
+                    let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
+                    notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)
                 }
             }
             if case .snapshot = m { debugScript?.snapshotArrived(self) }

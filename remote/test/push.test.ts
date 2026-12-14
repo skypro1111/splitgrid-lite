@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { alertText, sessionAlert, sessionLink } from '../lib/alerts';
+import { alertText, BODY_MAX, sessionAlert, sessionLink } from '../lib/alerts';
 import type { Session } from '../lib/protocol';
 import { barkInfo, barkRequest, parseBarkConfig, parseBarkKey, PushStore, Pusher } from '../lib/push';
 
@@ -39,17 +39,33 @@ describe('sessionAlert (the same cases as SplitGridKit)', () => {
   });
 });
 
+const ctx = (over: Partial<Session> = {}, lastText = '') => ({ windowName: 'Main', workspaceName: 'splitgrid-rs', session: sess(over), lastText });
+
 describe('alertText', () => {
-  it('says what the app says, links the session and keeps one thread per session', () => {
-    const t = alertText({ kind: 'permission', tool: 'Bash', summary: 'rm -rf build' }, sess({ title: 'Fix CI' }), 'dev:env 1', 'Main');
-    expect(t).toMatchObject({ title: 'Permission needed', subtitle: 'Main', body: 'Fix CI: rm -rf build', urgent: true });
+  it('names the agent, the window and the workspace, and says what is asked', () => {
+    const t = alertText({ kind: 'permission', tool: 'Bash', summary: 'rm -rf build' }, ctx({ title: 'Fix CI' }), 'dev:env 1');
+    expect(t).toMatchObject({ title: 'Claude Code · Permission needed', subtitle: 'Main › splitgrid-rs', body: 'Fix CI\nBash: rm -rf build', urgent: true, group: 'Main' });
     expect(t.url).toBe('splitgrid://session?producer=dev%3Aenv%201&session=s1');
     expect(t.thread).toMatch(/^[0-9a-f]{32}$/);
-    const done = alertText({ kind: 'finished' }, sess({ agent: 'codex' }), 'dev:env 1', '');
-    expect(done).toMatchObject({ title: 'Finished', body: 'Codex session', urgent: false, thread: t.thread });
-    const long = alertText({ kind: 'question', question: 'x'.repeat(1000) }, sess(), 'p', 'W');
-    expect(long.body.length).toBeLessThanOrEqual(400);
     expect(sessionLink('a&b', 'c')).toBe('splitgrid://session?producer=a%26b&session=c');
+  });
+
+  it('shows a question with its options', () => {
+    const pending = { kind: 'question' as const, key: 'q', questions: [{ question: 'Which CSS?', options: [{ label: 'Modules' }, { label: 'Tailwind' }] }] };
+    const t = alertText({ kind: 'question', question: 'Which CSS?' }, ctx({ agent: 'codex', state: 'waiting', pending }), 'p');
+    expect(t.title).toBe('Codex · Question');
+    expect(t.body).toBe('Which CSS?\n1. Modules\n2. Tailwind');
+  });
+
+  it('shows the agent\'s last message as plain text when it finishes, clipped', () => {
+    const md = '## Done\n\nFixed **two** tests in `retry.rs`, see [the PR](https://x/1).\n\n```sh\ncargo test\n```';
+    const t = alertText({ kind: 'finished' }, ctx({ title: 'Fix CI' }, md), 'p');
+    expect(t).toMatchObject({ title: 'Claude Code · Finished', urgent: false });
+    expect(t.body).toBe('Fix CI\nDone\n\nFixed two tests in retry.rs, see the PR.\n\ncargo test');
+    const long = alertText({ kind: 'finished' }, ctx({}, 'x'.repeat(5000)), 'p');
+    expect(long.body.length).toBeLessThanOrEqual(BODY_MAX);
+    const bare = alertText({ kind: 'waiting' }, { ...ctx({ agent: 'antigravity' }), windowName: '', workspaceName: '' }, 'p');
+    expect(bare).toMatchObject({ body: 'Antigravity session', subtitle: '', group: 'SplitGrid' });
   });
 });
 
@@ -90,10 +106,10 @@ describe('Bark settings', () => {
 });
 
 describe('barkRequest', () => {
-  const t = alertText({ kind: 'question', question: 'Which?' }, sess(), 'dev:env', 'Main');
+  const t = alertText({ kind: 'question', question: 'Which?' }, ctx(), 'dev:env');
   it('sends the content in the clear without an encryption key', () => {
     const r = barkRequest({ key: KEY }, t, 'https://relay/notify-icon.png');
-    expect(r).toMatchObject({ device_key: KEY, title: 'Question from Claude Code', subtitle: 'Main', group: 'Main', level: 'timeSensitive', icon: 'https://relay/notify-icon.png' });
+    expect(r).toMatchObject({ device_key: KEY, title: 'Claude Code · Question', subtitle: 'Main › splitgrid-rs', group: 'Main', level: 'timeSensitive', icon: 'https://relay/notify-icon.png' });
     expect(r.url).toBe(t.url);
     expect(r.id).toBe(t.thread);
   });
@@ -106,12 +122,12 @@ describe('barkRequest', () => {
     expect(JSON.stringify(r)).not.toContain('Which?');
     const d = createDecipheriv('aes-256-cbc', Buffer.from(enc), Buffer.from(iv));
     const plain = JSON.parse(Buffer.concat([d.update(Buffer.from(r.ciphertext, 'base64')), d.final()]).toString('utf8'));
-    expect(plain).toMatchObject({ title: 'Question from Claude Code', body: 'Claude Code session: Which?', url: t.url, id: t.thread });
+    expect(plain).toMatchObject({ title: 'Claude Code · Question', body: 'Which?', url: t.url, id: t.thread });
   });
 });
 
 describe('Pusher', () => {
-  const t = alertText({ kind: 'finished' }, sess(), 'p', 'Main');
+  const t = alertText({ kind: 'finished' }, ctx(), 'p');
   function pusher(answer: () => Response | Promise<Response>, rateLimit = { count: 2, windowMs: 1000 }) {
     let now = 0;
     const calls: { url: string; body: Record<string, string> }[] = [];

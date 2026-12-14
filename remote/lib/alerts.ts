@@ -35,6 +35,15 @@ export function sessionLink(producerId: string, sessionId: string): string {
   return `splitgrid://session?producer=${encodeURIComponent(producerId)}&session=${encodeURIComponent(sessionId)}`;
 }
 
+/** What a push says besides the alert itself, read when it is sent. */
+export interface AlertContext {
+  windowName: string;
+  workspaceName: string;
+  session: Session;
+  /** The newest assistant message of the session, if the relay has one. */
+  lastText: string;
+}
+
 export interface AlertText {
   title: string;
   subtitle: string;
@@ -45,40 +54,71 @@ export interface AlertText {
   url: string;
   /** The same for every alert of one session, so a newer one replaces the older. */
   thread: string;
+  /** Pushes are grouped by window. */
+  group: string;
 }
 
-const BODY_MAX = 400;
-const clip = (s: string) => (s.length > BODY_MAX ? `${s.slice(0, BODY_MAX - 1)}…` : s);
+/** Most characters of a push's text: APNs takes 4 KB, and the encrypted form is a third larger. */
+export const BODY_MAX = 1200;
 
-export function alertText(alert: SessionAlert, session: Session, producerId: string, windowName: string): AlertText {
-  const name = session.title || `${agentLabel(session.agent)} session`;
-  let title: string;
-  let body: string;
+/** Markdown as plain text for a notification: no fences, emphasis marks, heading marks or link targets. */
+export function plainText(md: string): string {
+  return md
+    .replace(/^\s*```[^\n]*$/gm, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
+
+/** What the alert is about, in a line or a few: the command asked for, the question and its options, or the reply. */
+function content(alert: SessionAlert, ctx: AlertContext): string {
+  const p = ctx.session.pending;
   switch (alert.kind) {
     case 'permission':
-      title = 'Permission needed';
-      body = `${name}: ${alert.summary || alert.tool}`;
-      break;
-    case 'question':
-      title = `Question from ${agentLabel(session.agent)}`;
-      body = alert.question ? `${name}: ${alert.question}` : name;
-      break;
+      return alert.summary ? `${alert.tool}: ${alert.summary}` : alert.tool;
+    case 'question': {
+      if (p?.kind !== 'question' || !p.questions.length) return alert.question;
+      return p.questions
+        .map((q) => [q.question, ...q.options.map((o, i) => `${i + 1}. ${o.label}`)].join('\n'))
+        .join('\n\n');
+    }
     case 'waiting':
-      title = 'Waiting for you';
-      body = name;
-      break;
     case 'finished':
-      title = 'Finished';
-      body = name;
-      break;
+      return plainText(ctx.lastText);
   }
-  const thread = createHash('sha256').update(`${producerId}\n${session.id}`).digest('hex').slice(0, 32);
+}
+
+const HEADLINE: Record<SessionAlert['kind'], string> = {
+  permission: 'Permission needed',
+  question: 'Question',
+  waiting: 'Waiting for you',
+  finished: 'Finished',
+};
+
+/**
+ * Title: the agent and what happened ("Claude Code · Permission needed"). Subtitle: where (window › workspace).
+ * Body: the session's title, then what it is about.
+ */
+export function alertText(alert: SessionAlert, ctx: AlertContext, producerId: string): AlertText {
+  const s = ctx.session;
+  const where = [ctx.windowName, ctx.workspaceName].filter(Boolean).join(' › ');
+  const head = s.title?.trim() ?? '';
+  const what = content(alert, ctx).trim();
+  const body = [head, what].filter(Boolean).join('\n') || `${agentLabel(s.agent)} session`;
+  const thread = createHash('sha256').update(`${producerId}\n${s.id}`).digest('hex').slice(0, 32);
   return {
-    title,
-    subtitle: windowName,
-    body: clip(body),
+    title: `${agentLabel(s.agent)} · ${HEADLINE[alert.kind]}`,
+    subtitle: where,
+    body: clip(body, BODY_MAX),
     urgent: alert.kind === 'permission' || alert.kind === 'question',
-    url: sessionLink(producerId, session.id),
+    url: sessionLink(producerId, s.id),
     thread,
+    group: ctx.windowName || 'SplitGrid',
   };
 }
