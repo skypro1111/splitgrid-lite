@@ -714,7 +714,11 @@ impl AppView {
         let (label, tip) = match &state {
             None => (
                 "⇢ Claude",
-                "Continue this Antigravity conversation in Claude Code: Claude Sonnet writes a hand-over from it (about a minute), then Claude Code starts beside this pane and reads it".to_owned(),
+                concat!(
+                    "Continue this Antigravity conversation in Claude Code: Claude Sonnet writes a hand-over from it ",
+                    "(about a minute), then Claude Code starts beside this pane, reads it and waits for you"
+                )
+                .to_owned(),
             ),
             Some(Handoff::Running) => ("Handing over…", "Claude Sonnet is writing the hand-over".to_owned()),
             Some(Handoff::Failed(e)) => ("Hand-over failed", format!("{e}\n\nClick to try again")),

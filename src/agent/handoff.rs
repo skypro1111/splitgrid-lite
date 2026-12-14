@@ -19,9 +19,14 @@ pub enum Handoff {
     Failed(String),
 }
 
-/// The first prompt of the new Claude Code session.
+/// The first prompt of the new Claude Code session. It only reads and reports: the session may run without
+/// permission prompts (`ccc`), and the hand-over's next steps are a summary's, not the user's go-ahead.
 pub fn first_prompt(handoff: &Path) -> String {
-    format!("Continue the work from an Antigravity session. Read the hand-over first: {}", handoff.display())
+    format!(
+        "We are continuing work started in an Antigravity session. Read the hand-over {}, then tell me briefly where \
+         things stand and what you would do next, and wait for my go-ahead before changing anything.",
+        handoff.display()
+    )
 }
 
 /// The line typed into the new terminal: `<launcher> '<prompt>'`.
@@ -29,7 +34,7 @@ pub fn launch_line(launcher: &str, handoff: &Path) -> String {
     format!("{launcher} {}", shell_quote(&first_prompt(handoff)))
 }
 
-/// The wrapper Claude Code was last started through in this window's panes (`ccc`), else `claude`.
+/// A wrapper this window's panes started Claude Code through (`ccc`; the first one saved), else `claude`.
 pub fn claude_launcher(saved: &[(String, String)]) -> String {
     saved.iter().find(|(agent, _)| agent == "claude").map_or_else(|| "claude".to_owned(), |(_, l)| l.clone())
 }
@@ -98,7 +103,11 @@ impl crate::app::AppView {
         if self.handoffs.get(pane) == Some(&Handoff::Running) {
             return;
         }
-        let Some(session) = self.agy_session(pane) else { return };
+        let Some(mut session) = self.agy_session(pane) else { return };
+        // Antigravity's hooks carry no folder: the one the pane is in now.
+        if session.cwd.is_none() {
+            session.cwd = self.panes.get(pane).and_then(|p| p.process.as_ref()?.cwd.clone());
+        }
         let home = std::env::home_dir().unwrap_or_default();
         let data = self.store.dir().to_path_buf();
         let binary = crate::history::claude_binary(&self.store.app_settings());
@@ -138,21 +147,22 @@ impl crate::app::AppView {
     /// focused, that types `line` once its shell is ready.
     fn open_claude_beside(&mut self, pane: &str, cwd: Option<String>, line: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.container(pane).is_some()) else { return };
+        use crate::model::workspace::{Container, ContainerContent, new_id, now_ms};
         let cwd = cwd.filter(|c| Path::new(c).is_dir()).or_else(|| ws.working_directory.clone().filter(|c| !c.trim().is_empty()));
-        let id = crate::model::workspace::new_id("c");
+        let id = new_id("c");
         let direction = match self.pane_bounds.borrow().get(pane) {
             Some(b) if b.size.height > b.size.width => crate::model::layout::Direction::Vertical,
             _ => crate::model::layout::Direction::Horizontal,
         };
-        let placed = ws.layout_tree.as_mut().is_some_and(|t| t.split_leaf(pane, &id, direction));
-        if !placed {
-            // The pane is collapsed into another's header: beside the focused one instead.
-            ws.add_beside_focused(crate::model::workspace::Container { id: id.clone(), content: crate::model::workspace::ContainerContent::local_terminal(cwd.clone()) }, |_| direction);
+        let container = Container { id: id.clone(), content: ContainerContent::local_terminal(cwd.clone()) };
+        if ws.layout_tree.as_mut().is_some_and(|t| t.split_leaf(pane, &id, direction)) {
+            ws.containers.push(container);
         } else {
-            ws.containers.push(crate::model::workspace::Container { id: id.clone(), content: crate::model::workspace::ContainerContent::local_terminal(cwd.clone()) });
+            // The pane is collapsed into another's header: beside the focused one instead.
+            ws.add_beside_focused(container, |_| direction);
         }
         ws.focused_container_id = Some(id.clone());
-        ws.updated_at = crate::model::workspace::now_ms();
+        ws.updated_at = now_ms();
         match crate::terminal::view::TerminalView::spawn_local(&id, cwd.map(PathBuf::from), self.agent_env(&id), self.ptyd_meta(&id)) {
             Ok(spawned) => self.add_pane(id.clone(), spawned, None, window, cx),
             Err(e) => {
@@ -234,10 +244,8 @@ mod tests {
         assert_eq!(claude_launcher(&saved(&[("agy", "ggg"), ("claude", "ccc")])), "ccc");
         assert_eq!(claude_launcher(&saved(&[("agy", "ggg")])), "claude");
         let line = launch_line("ccc", Path::new("/Users/me/Library/Application Support/SplitGrid/handoffs/x/handoff.md"));
-        assert_eq!(
-            line,
-            "ccc 'Continue the work from an Antigravity session. Read the hand-over first: /Users/me/Library/Application Support/SplitGrid/handoffs/x/handoff.md'"
-        );
-        assert!(launch_line("claude", Path::new("/it's/handoff.md")).ends_with(r"/it'\''s/handoff.md'"));
+        assert!(line.starts_with("ccc 'We are continuing work started in an Antigravity session. Read the hand-over /Users/me/Library/"));
+        assert!(line.contains("Application Support/SplitGrid/handoffs/x/handoff.md, then") && line.ends_with("before changing anything.'"));
+        assert!(launch_line("claude", Path::new("/it's/handoff.md")).contains(r"/it'\''s/handoff.md, then"));
     }
 }
