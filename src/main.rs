@@ -8,6 +8,7 @@ mod assets;
 mod background;
 mod browser;
 mod chrome;
+mod code;
 mod collapsed;
 mod commands;
 mod grid;
