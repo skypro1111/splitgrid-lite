@@ -157,6 +157,7 @@ fn main() {
         ui::apply(level, cx);
         app::bind_keys(cx);
         ide::bind_keys(cx);
+        code::bind_keys(cx);
         sql_pane::bind_keys(cx);
         browser::bind_keys(cx);
         // The focus-mode shortcut the user picked (Settings → Shortcuts), over the default.

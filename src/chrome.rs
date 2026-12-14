@@ -91,6 +91,7 @@ impl AppView {
         let focused = ws.and_then(|w| w.focused_container_id.clone());
         let pane = focused.as_ref().and_then(|id| self.panes.get(id));
         let ide = focused.as_ref().and_then(|id| self.ide_panes.get(id)).map(|(p, _)| p.read(cx).status(cx));
+        let ide = ide.or_else(|| focused.as_ref().and_then(|id| self.code_panes.get(id)).map(|(p, _)| p.read(cx).status(cx)));
         let context = ide.or_else(|| {
             pane.and_then(|p| p.process.as_ref()).map(|p| match &p.cwd {
                 Some(cwd) => format!("{} · {}", p.name, tilde(cwd)),

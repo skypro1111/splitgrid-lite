@@ -563,6 +563,7 @@ impl AppView {
             (ContentType::SshConnect, _) => self.render_ssh_picker(id, false, window, cx),
             (ContentType::Ide, _) => match self.ide_panes.get(id) {
                 Some((pane, _)) => pane.clone().into_any_element(),
+                None if let Some((pane, _)) = self.code_panes.get(id) => pane.clone().into_any_element(),
                 None => div()
                     .size_full()
                     .flex()

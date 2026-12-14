@@ -318,6 +318,12 @@ impl AppView {
                 ide.update(cx, |v, cx| v.set_font_size(f.editor_size, cx));
             }
         }
+        let codes: Vec<_> = self.code_panes.iter().filter(|(id, _)| unzoomed(self, id)).map(|(_, (code, _))| code.clone()).collect();
+        for code in codes {
+            if code.read(cx).font_size() != f.editor_size {
+                code.update(cx, |v, cx| v.set_font_size(f.editor_size, cx));
+            }
+        }
         cx.notify();
     }
 }
