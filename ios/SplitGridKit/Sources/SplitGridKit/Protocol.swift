@@ -702,6 +702,8 @@ public enum CmdBody: Sendable, Equatable {
 public enum ViewerMsg: Sendable, Equatable {
     case open(producerId: String, sessionId: String)
     case cmd(id: String, producerId: String, sessionId: String, body: CmdBody)
+    /// Whether the app is in front: the relay holds Bark pushes back while it is (PROTOCOL.md, "Push").
+    case focus(active: Bool)
 
     /// A command; `sessionId` is sent only for session commands (empty otherwise, as the protocol wants).
     public static func command(id: String, producerId: String, sessionId: String?, body: CmdBody) -> ViewerMsg {
@@ -711,8 +713,9 @@ public enum ViewerMsg: Sendable, Equatable {
     private struct Wire: Encodable {
         var t: String
         var id: String?
-        var producerId: String
-        var sessionId: String
+        var producerId: String?
+        var sessionId: String?
+        var active: Bool?
         var action: CmdAction?
         var text: String?
         var key: String?
@@ -731,6 +734,8 @@ public enum ViewerMsg: Sendable, Equatable {
         switch self {
         case .open(let pid, let sid):
             wire = Wire(t: "open", producerId: pid, sessionId: sid)
+        case .focus(let active):
+            wire = Wire(t: "focus", active: active)
         case .cmd(let id, let pid, let sid, let body):
             var w = Wire(t: "cmd", id: id, producerId: pid, sessionId: sid, action: body.action)
             switch body {

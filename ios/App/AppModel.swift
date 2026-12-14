@@ -81,6 +81,11 @@ final class AppModel {
 
     /// Files the agents named, being fetched or shown (FileViews.swift).
     let files = FileFetcher()
+    /// The relay's Bark setting, once asked (Settings).
+    private(set) var bark: BarkInfo?
+    /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
+    @ObservationIgnored private var pendingLink: (sel: Selection, until: Date)?
+    @ObservationIgnored private var focusSentAt = Date.distantPast
 
     @ObservationIgnored private var relay: RelayClient?
     /// Where the socket goes, for `/api/file` on the same relay.
@@ -105,6 +110,11 @@ final class AppModel {
     /// or the sign-in can't give a token.
     func fileRequest(_ file: ItemFile, _ sel: Selection, forceRefresh: Bool = false) async -> URLRequest? {
         guard let target, let url = target.fileURL(producerId: sel.producerId, sessionId: sel.sessionId, path: file.path) else { return nil }
+        return await signed(url, forceRefresh: forceRefresh)
+    }
+
+    private func signed(_ url: URL, forceRefresh: Bool = false) async -> URLRequest? {
+        guard let target else { return nil }
         let token: String
         switch target {
         case .dev: token = RelayTarget.devToken
@@ -116,6 +126,73 @@ final class AppModel {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 60
         return req
+    }
+
+    // ── Bark ────────────────────────────────────────────────────────────────
+
+    /// One `/api/push` call; nil on success, else what went wrong in words.
+    private func pushCall(_ method: String, test: Bool = false, body: [String: String]? = nil) async -> String? {
+        guard let url = target?.pushURL(test: test) else { return "Not connected to a relay." }
+        for attempt in 0..<2 {
+            guard var req = await signed(url, forceRefresh: attempt > 0) else { return "Sign in again." }
+            req.httpMethod = method
+            req.timeoutInterval = 20
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONEncoder().encode(body)
+            }
+            let data: Data
+            let status: Int
+            do {
+                let (d, r) = try await URLSession.shared.data(for: req)
+                data = d
+                status = (r as? HTTPURLResponse)?.statusCode ?? 0
+            } catch {
+                return "Couldn't reach the relay: \(error.localizedDescription)"
+            }
+            if status == 401 && attempt == 0 { continue }
+            let answer = try? JSONDecoder().decode(PushAnswer.self, from: data)
+            guard (200..<300).contains(status) else {
+                if status == 404 { return "This relay doesn't send pushes yet." }
+                return answer?.error ?? "The relay answered HTTP \(status)."
+            }
+            if !test {
+                bark = answer?.bark
+                settings.barkOn = bark != nil
+            }
+            return nil
+        }
+        return "Sign in again."
+    }
+
+    func loadBark() async -> String? { await pushCall("GET") }
+    func saveBark(key: String, encryptionKey: String) async -> String? {
+        await pushCall("PUT", body: ["key": key, "encryptionKey": encryptionKey])
+    }
+    func removeBark() async -> String? { await pushCall("DELETE") }
+    func testBark() async -> String? { await pushCall("POST", test: true) }
+
+    /// Tells the relay whether the app is in front; repeated while it is, since the relay forgets it after a while.
+    private func sendFocus() {
+        if relay?.send(.focus(active: appActive)) == true { focusSentAt = Date() }
+    }
+
+    /// A `splitgrid://` link (from a Bark push): opens the session, now or once the relay shows it.
+    func openLink(_ url: URL) {
+        guard let sel = deepLinkSelection(url) else { return }
+        pendingLink = (sel, Date().addingTimeInterval(30))
+        openPendingLink()
+    }
+
+    private func openPendingLink() {
+        guard let p = pendingLink else { return }
+        if Date() > p.until {
+            pendingLink = nil
+            return
+        }
+        guard view.producers[p.sel.producerId]?.sessions.contains(where: { $0.id == p.sel.sessionId }) == true else { return }
+        pendingLink = nil
+        openFromNotification(p.sel)
     }
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
@@ -136,6 +213,7 @@ final class AppModel {
         relay?.stop()
         relay = nil
         target = nil
+        bark = nil
         view = ViewState()
         follower = PaneFollower()
         backlog = BacklogRequests()
@@ -185,6 +263,7 @@ final class AppModel {
     func scenePhaseChanged(active: Bool) {
         appActive = active
         notifier.appActive = active
+        sendFocus()
         if active {
             now = Date()
             relay?.resume()
@@ -241,6 +320,10 @@ final class AppModel {
                 loginError = "Your sign-in ended. Sign in again."
             }
             apply(.status(st))
+            if st == .open {
+                sendFocus()
+                Task { _ = await loadBark() }
+            }
         case .message(let m):
             var previous: Session?
             if case .fwd(let pid, .session(let s)) = m {
@@ -249,7 +332,8 @@ final class AppModel {
             apply(.msg(m))
             if case .fwd(let pid, .session(let s)) = m, let alert = sessionAlert(previous: previous, next: s) {
                 let sel = Selection(producerId: pid, sessionId: s.id)
-                if !(appActive && selection == sel) && settings.notify {
+                // In the background the relay's Bark push says it instead, if set up.
+                if !(appActive && selection == sel) && settings.notify && (appActive || !settings.barkOn) {
                     notifier.post(alert, session: s, windowName: view.producers[pid]?.envName ?? "", selection: sel)
                 }
             }
@@ -264,6 +348,7 @@ final class AppModel {
 
     /// The web's effects: follow the pane, open what a spawn started, ask for the selected session's backlog.
     private func afterChange() {
+        openPendingLink()
         if let moved = follower.settle(selection: selection, producers: view.producers) { setTop(moved, push: false) }
         let r = spawns.tick(now: Date().timeIntervalSince1970 * 1000, producers: view.producers, cmds: view.cmds)
         for sel in r.open {
@@ -277,6 +362,7 @@ final class AppModel {
 
     private func tick() {
         now = Date()
+        if appActive && now.timeIntervalSince(focusSentAt) >= 25 { sendFocus() }
         afterChange()
     }
 

@@ -1339,3 +1339,82 @@ describe('files', () => {
     expect(offline.failed?.[0]).toBe(503);
   });
 });
+
+describe('alerts', () => {
+  const perm = (key: string) => ({ kind: 'permission' as const, key, tool: 'Bash', summary: 'rm -rf build' });
+
+  function alerting(opts: ConstructorParameters<typeof Relay>[0] = {}) {
+    const alerts: { user: string; kind: string; session: string; window: string }[] = [];
+    const s = setup({ onAlert: (user, a) => alerts.push({ user, kind: a.alert.kind, session: a.session.id, window: a.windowName }), ...opts });
+    return { ...s, alerts };
+  }
+
+  it('alerts when a known session starts waiting or finishes, not when it first appears', () => {
+    const { relay, alerts } = alerting();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1') }) });
+    expect(alerts).toEqual([]);
+    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k2') }) });
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k2') }) });
+    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    expect(alerts).toEqual([
+      { user: 'user_a', kind: 'permission', session: 's1', window: 'Main' },
+      { user: 'user_a', kind: 'finished', session: 's1', window: 'Main' },
+    ]);
+  });
+
+  it('a window that reconnects re-announces its sessions without alerting', () => {
+    const { relay, alerts } = alerting();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+    const again = connectProducer(relay);
+    again.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    expect(alerts).toEqual([]);
+  });
+
+  it('subagent sessions never alert', () => {
+    const { relay, alerts } = alerting();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('sub', { parentId: 's1' }) });
+    p.send({ t: 'session', session: session('sub', { parentId: 's1', state: 'done' }) });
+    expect(alerts).toEqual([]);
+  });
+
+  it('waits while an app says it is in front, until it says otherwise or stops repeating it', () => {
+    const { relay, alerts, advance } = alerting({ focusTtlMs: 60_000 });
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    const flip = () => {
+      p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+      p.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    };
+    p.send({ t: 'session', session: session('s1') });
+    v.send({ t: 'focus', active: true });
+    flip();
+    expect(alerts).toHaveLength(0);
+    v.send({ t: 'focus', active: false });
+    flip();
+    expect(alerts).toHaveLength(1);
+    v.send({ t: 'focus', active: true });
+    advance(60_000);
+    flip();
+    expect(alerts).toHaveLength(2);
+    // Another user's app in front changes nothing here.
+    connectViewer(relay, 'user_b').send({ t: 'focus', active: true });
+    flip();
+    expect(alerts).toHaveLength(3);
+  });
+
+  it('a viewer that closes no longer holds pushes back', () => {
+    const { relay, alerts } = alerting();
+    const p = connectProducer(relay);
+    const v = connectViewer(relay);
+    p.send({ t: 'session', session: session('s1') });
+    v.send({ t: 'focus', active: true });
+    v.link.onClose();
+    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    expect(alerts).toHaveLength(1);
+  });
+});

@@ -87,6 +87,8 @@ location / {
 ```
 
 State is in memory (one process, one node): a restart drops it and Lite windows re-send everything on reconnect.
+The one exception is the Bark settings (PROTOCOL.md, "Push"), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a
+volume (`-v ~/splitgrid-remote/data:/data -e DATA_DIR=/data`) so they survive a redeploy.
 
 ## Layout
 

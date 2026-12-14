@@ -40,6 +40,11 @@ targets:
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        # splitgrid://session?producer=…&session=…, the link a Bark push opens (it only navigates).
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.splitgrid.remote
+            CFBundleURLSchemes:
+              - splitgrid
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

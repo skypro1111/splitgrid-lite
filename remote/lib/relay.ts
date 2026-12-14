@@ -1,6 +1,7 @@
 // Relay state machine for SplitGrid Remote (PROTOCOL.md). Transport-free: sockets are passed in as `Conn`s and
 // the clock is injectable, so the whole thing is unit tested without a network.
 import { randomUUID } from 'node:crypto';
+import { sessionAlert, type SessionAlert } from './alerts';
 import { mergeItems } from './items';
 import {
   BACKLOG_CAP,
@@ -41,6 +42,17 @@ export interface RelayOptions {
   backlogFrameBytes?: number;
   /** Files being sent to viewers at once, per room. */
   maxPulls?: number;
+  /** A session started needing the person (or finished) while no app of theirs is in front: push it. */
+  onAlert?: (userId: string, alert: AlertEvent) => void;
+  /** How long an app's `focus` (active) counts without being repeated. */
+  focusTtlMs?: number;
+}
+
+export interface AlertEvent {
+  producerId: string;
+  windowName: string;
+  session: Session;
+  alert: SessionAlert;
 }
 
 /** Where a file pulled from a window goes (an HTTP response in server.ts). */
@@ -103,6 +115,7 @@ interface PendingCmd {
 }
 
 class Room {
+  constructor(readonly userId: string) {}
   readonly producers = new Map<string, ProducerRec>();
   readonly viewers = new Set<ViewerLink>();
   readonly pending = new Map<string, PendingCmd>();
@@ -138,6 +151,8 @@ export class ViewerLink {
   closed = false;
   readonly cmdTimes: number[] = [];
   readonly listDirTimes: number[] = [];
+  /** Until when the app said it is in front (0: it isn't, or never said). */
+  focusUntil = 0;
   constructor(
     private readonly relay: Relay,
     readonly room: Room,
@@ -166,6 +181,8 @@ export class Relay {
   private readonly listDirRate: { count: number; windowMs: number };
   private readonly backlogFrameBytes: number;
   private readonly maxPulls: number;
+  private readonly onAlert: ((userId: string, alert: AlertEvent) => void) | null;
+  private readonly focusTtlMs: number;
 
   constructor(opts: RelayOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -177,12 +194,14 @@ export class Relay {
     this.listDirRate = opts.listDirRateLimit ?? { count: 30, windowMs: 10_000 };
     this.backlogFrameBytes = opts.backlogFrameBytes ?? MAX_FRAME_BYTES - 64 * 1024;
     this.maxPulls = opts.maxPulls ?? 3;
+    this.onAlert = opts.onAlert ?? null;
+    this.focusTtlMs = opts.focusTtlMs ?? 70_000;
   }
 
   private room(userId: string): Room {
     let r = this.rooms.get(userId);
     if (!r) {
-      r = new Room();
+      r = new Room(userId);
       this.rooms.set(userId, r);
     }
     return r;
@@ -255,9 +274,12 @@ export class Relay {
       case 'tree':
         rec.workspaces = msg.workspaces;
         return this.fwd(room, pid, msg);
-      case 'session':
+      case 'session': {
+        const prev = rec.sessions.get(msg.session.id);
         rec.sessions.set(msg.session.id, msg.session);
-        return this.fwd(room, pid, msg);
+        this.fwd(room, pid, msg);
+        return this.maybeAlert(room, rec, prev, msg.session);
+      }
       case 'items': {
         // Items for a session the producer has not announced are dropped (Lite sends `session` first).
         if (!rec.sessions.has(msg.sessionId)) return;
@@ -302,6 +324,20 @@ export class Relay {
         if (msg.data !== undefined) out.data = msg.data;
         return this.sendTo(p.viewer, out);
       }
+    }
+  }
+
+  /** An app in front shows its own notification (or the session itself), so no push then. */
+  private maybeAlert(room: Room, rec: ProducerRec, prev: Session | undefined, next: Session) {
+    if (!this.onAlert) return;
+    const alert = sessionAlert(prev, next);
+    if (!alert) return;
+    const now = this.now();
+    for (const v of room.viewers) if (v.focusUntil > now) return;
+    try {
+      this.onAlert(room.userId, { producerId: rec.hello.producerId, windowName: rec.hello.envName, session: next, alert });
+    } catch (e) {
+      this.log(`alert failed: ${(e as Error).message}`);
     }
   }
 
@@ -387,6 +423,10 @@ export class Relay {
       return;
     }
     const msg = parsed.msg;
+    if (msg.t === 'focus') {
+      v.focusUntil = msg.active ? this.now() + this.focusTtlMs : 0;
+      return;
+    }
     if (msg.t === 'open') {
       const rec = v.room.producers.get(msg.producerId);
       if (!rec) return;

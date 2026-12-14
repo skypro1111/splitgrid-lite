@@ -1,5 +1,7 @@
 // SplitGrid Remote: one Node process serving the Next.js UI and both WebSockets (/ws/producer, /ws/viewer).
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import nextEnv from '@next/env';
 import next from 'next';
@@ -7,6 +9,8 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authenticateProducer, authenticateViewer, createWorkosVerifier, type AuthDeps } from './lib/auth';
 import { loadServerConfig } from './lib/config';
 import { MAX_FRAME_BYTES } from './lib/protocol';
+import { alertText, sessionLink } from './lib/alerts';
+import { barkInfo, parseBarkConfig, PushStore, Pusher } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -22,7 +26,17 @@ try {
 if (config.fakeAuth) console.warn('[remote] DEV_FAKE_AUTH=1: authentication is BYPASSED (development only)');
 
 const log = (msg: string) => console.log(`[remote] ${msg}`);
-const relay = new Relay({ log });
+const dataDir = process.env.DATA_DIR || null;
+if (!dataDir && !dev) console.warn('[remote] DATA_DIR is not set: Bark settings are kept in memory only');
+const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), {
+  log,
+  iconUrl: config.publicUrl && `${config.publicUrl}/notify-icon.png`,
+});
+const relay = new Relay({
+  log,
+  onAlert: (userId, a) => void pusher.notify(userId, alertText(a.alert, a.session, a.producerId, a.windowName)),
+});
+const notifyIcon = readFileSync(join(import.meta.dirname, 'assets', 'notify-icon.png'));
 const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };
 
 const app = next({ dev, hostname: config.host, port: config.port });
@@ -47,15 +61,8 @@ async function serveFile(req: IncomingMessage, res: ServerResponse) {
     res.end(JSON.stringify({ error }));
   };
   if (req.method !== 'GET') return answer(405, 'GET only');
-  if (req.headers.authorization === undefined) return answer(401, 'a bearer token is needed');
-  let userId: string;
-  try {
-    ({ userId } = await authenticateViewer(req, deps));
-  } catch (e) {
-    const kind = e instanceof AuthError ? e.kind : 'unavailable';
-    if (!(e instanceof AuthError)) console.error('[remote] auth error', e);
-    return answer(STATUS[kind][0], kind);
-  }
+  const userId = await bearerUser(req, answer);
+  if (!userId) return;
   const q = new URL(req.url ?? '', 'http://x').searchParams;
   const [producerId, sessionId, path] = [q.get('producer') ?? '', q.get('session') ?? '', q.get('path') ?? ''];
   if (!producerId || !sessionId || !path || producerId.length > 512 || sessionId.length > 512 || path.length > 4096) return answer(400, 'producer, session and path are needed');
@@ -102,8 +109,96 @@ async function serveFile(req: IncomingMessage, res: ServerResponse) {
   });
 }
 
+/** The signed-in user of a native viewer's request (a bearer token), or null after answering it. */
+async function bearerUser(req: IncomingMessage, answer: (status: number, error: string) => void): Promise<string | null> {
+  if (req.headers.authorization === undefined) return answer(401, 'a bearer token is needed'), null;
+  try {
+    return (await authenticateViewer(req, deps)).userId;
+  } catch (e) {
+    const kind = e instanceof AuthError ? e.kind : 'unavailable';
+    if (!(e instanceof AuthError)) console.error('[remote] auth error', e);
+    return answer(STATUS[kind][0], kind), null;
+  }
+}
+
+async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
+  let size = 0;
+  const parts: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new Error('too large');
+    parts.push(chunk as Buffer);
+  }
+  return JSON.parse(Buffer.concat(parts).toString('utf8') || 'null');
+}
+
+/**
+ * `/api/push` (PROTOCOL.md, "Push"): the user's Bark setting, from the iPhone app (a bearer token, like files).
+ * GET tells what is set (never the keys), PUT `{key, encryptionKey?}` sets it, DELETE removes it, and
+ * POST `/api/push/test` sends a test push now.
+ */
+async function servePush(req: IncomingMessage, res: ServerResponse, test: boolean) {
+  const send = (status: number, body: unknown) => {
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(body));
+  };
+  const answer = (status: number, error: string) => send(status, { error });
+  const userId = await bearerUser(req, answer);
+  if (!userId) return;
+  const store = pusher.store;
+  if (test) {
+    if (req.method !== 'POST') return answer(405, 'POST only');
+    const c = store.get(userId);
+    if (!c) return answer(409, 'Bark is not set up');
+    const r = await pusher.send(c, {
+      title: 'SplitGrid',
+      subtitle: '',
+      body: 'Bark works: notifications from your windows come here.',
+      urgent: false,
+      url: sessionLink('', ''),
+      thread: 'test',
+    });
+    return r.ok ? send(200, { ok: true }) : answer(502, r.error);
+  }
+  switch (req.method) {
+    case 'GET':
+      return send(200, { bark: barkInfo(store.get(userId)) });
+    case 'PUT': {
+      let body: unknown;
+      try {
+        body = await readJson(req);
+      } catch {
+        return answer(400, 'a JSON body is needed');
+      }
+      const r = parseBarkConfig(body);
+      if (!r.ok) return answer(400, r.error);
+      store.set(userId, r.config);
+      return send(200, { bark: barkInfo(r.config) });
+    }
+    case 'DELETE':
+      store.set(userId, null);
+      return send(200, { bark: null });
+    default:
+      return answer(405, 'GET, PUT or DELETE');
+  }
+}
+
 const server = createServer((req, res) => {
-  if ((req.url ?? '').split('?')[0] === '/api/file') {
+  const path = (req.url ?? '').split('?')[0];
+  if (path === '/api/push' || path === '/api/push/test') {
+    servePush(req, res, path === '/api/push/test').catch((e) => {
+      console.error('[remote] push settings failed', e);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    return;
+  }
+  if (path === '/notify-icon.png') {
+    res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(notifyIcon.length), 'cache-control': 'public, max-age=86400' });
+    res.end(notifyIcon);
+    return;
+  }
+  if (path === '/api/file') {
     serveFile(req, res).catch((e) => {
       console.error('[remote] file failed', e);
       res.destroy();

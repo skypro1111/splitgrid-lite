@@ -16,6 +16,7 @@ struct SplitGridApp: App {
                     #endif
                     model.start()
                 }
+                .onOpenURL { model.openLink($0) }
                 .onChange(of: scenePhase) { _, phase in model.scenePhaseChanged(active: phase == .active) }
                 .onChange(of: model.totalWaiting) { _, n in model.notifier.setBadge(n) }
         }

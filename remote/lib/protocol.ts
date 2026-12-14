@@ -234,7 +234,9 @@ export const ViewerCmdSchema = z.object({
   cwd: fsPath.optional(), // wsCreate, wsFolder: absolute or `~/…`
   path: fsPath.optional(), // listDir: absolute or `~/…`; default the home folder
 });
-const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema } as const;
+// The iPhone app says whether it is in front (and repeats it while it is): pushes wait while it is (see "Push").
+export const FocusSchema = z.object({ t: z.literal('focus'), active: z.boolean() });
+const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema, focus: FocusSchema } as const;
 
 export type Pane = z.infer<typeof PaneSchema>;
 export type Workspace = z.infer<typeof WorkspaceSchema>;
@@ -262,7 +264,8 @@ export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | C
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
 export type Open = z.infer<typeof OpenSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
-export type ViewerMsg = Open | ViewerCmd;
+export type Focus = z.infer<typeof FocusSchema>;
+export type ViewerMsg = Open | ViewerCmd | Focus;
 
 export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }

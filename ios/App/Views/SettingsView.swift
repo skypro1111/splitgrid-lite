@@ -54,8 +54,9 @@ struct SettingsView: View {
                 Section {
                     Toggle("Notify me", isOn: $settings.notify)
                 } footer: {
-                    Text("While the app runs, it notifies you when a session needs a permission or an answer, or finishes. There is no push while it is closed.")
+                    Text("While the app runs, it notifies you when a session needs a permission or an answer, or finishes. For notifications while it is closed, set up Bark below.")
                 }
+                BarkSection()
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
                     LabeledContent("Protocol", value: "v1")
@@ -90,6 +91,68 @@ struct SettingsView: View {
                 relayURL = model.settings.relayURL
                 devMode = model.settings.devMode
             }
+        }
+    }
+}
+
+/// Pushes through Bark while the app is closed (PROTOCOL.md, "Push"): the key is kept by the relay, not here.
+private struct BarkSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var key = ""
+    @State private var encryptionKey = ""
+    @State private var busy = false
+    @State private var message: (text: String, error: Bool)?
+
+    var body: some View {
+        Section {
+            if let bark = model.bark {
+                LabeledContent("Bark", value: "On, key \(bark.keyHint)" + (bark.encrypted ? ", encrypted" : ""))
+                Button("Send a test push") { run { await outcome(model.testBark(), "Sent. Tapping it opens SplitGrid.") } }
+                Button("Turn off", role: .destructive) { run { await outcome(model.removeBark(), "Off.") } }
+            } else {
+                TextField("Bark key or push URL", text: $key)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+                SecureField("Encryption key (optional)", text: $encryptionKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+                Button("Turn on") {
+                    let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let e = encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    run {
+                        if let error = await model.saveBark(key: k, encryptionKey: e) { return (error, true) }
+                        key = ""
+                        encryptionKey = ""
+                        // Saved: a refused test (a wrong key, say) still shows why.
+                        return await outcome(model.testBark(), "On. A test push is on its way.")
+                    }
+                }
+                .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+            }
+            if busy { ProgressView() }
+            if let m = message { Text(m.text).font(.footnote).foregroundStyle(m.error ? .red : .secondary) }
+        } header: {
+            Text("Push through Bark")
+        } footer: {
+            Text("Install Bark from the App Store and copy the push URL it shows (https://api.day.app/…). The relay then sends Bark a push when a session needs you or finishes while this app is closed; tapping it opens the session here. The text goes through Bark's server and Apple's push service; to hide it from them, set an AES-256 CBC key of 32 characters in Bark's encryption settings and enter the same key here.")
+        }
+        .task { if model.bark == nil { _ = await model.loadBark() } }
+    }
+
+    private func outcome(_ error: String?, _ success: String) -> (String, Bool) {
+        error.map { ($0, true) } ?? (success, false)
+    }
+
+    /// Runs one call and shows what came of it under the section.
+    private func run(_ call: @escaping () async -> (String, Bool)) {
+        busy = true
+        message = nil
+        Task {
+            let (text, error) = await call()
+            busy = false
+            message = (text, error)
         }
     }
 }

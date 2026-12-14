@@ -49,6 +49,9 @@ final class DebugScript {
         switch verb {
         case "wait":
             try? await Task.sleep(for: .seconds(Double(arg) ?? 1))
+        case "link":
+            // A `splitgrid://` link, as a Bark push opens it.
+            if let url = URL(string: arg) { m.openLink(url) }
         case "open":
             if arg == "window", let e = env {
                 m.tab = .devices

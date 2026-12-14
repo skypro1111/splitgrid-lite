@@ -326,6 +326,7 @@ type ViewerCmd = { t: "cmd"; id: string; producerId: string; sessionId: string;
                    text?: string; key?: string; option?: number; answers?: Answer[];
                    workspaceId?: string; launcher?: string; paneId?: string;
                    name?: string; cwd?: string; path?: string };   // spawn: sessionId is ""
+type Focus = { t: "focus"; active: boolean };   // the iPhone app: in front or not (see "Push")
 ```
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item
@@ -337,6 +338,28 @@ The relay keeps, per room: each producer's latest hello/tree/sessions and up to 
 when a session is `gone`, or a producer has been offline 24 h). Snapshots carry no items; the UI asks with `open`.
 A `cmd` is forwarded only to the producer named, only if it is online and its last `control` was true; otherwise
 the relay answers `cmdResult ok:false` itself. Commands are rate limited (10 per 10 s per viewer).
+
+## Push
+
+The iPhone app can't get pushes of its own (that needs a paid Apple team), so the relay sends them through Bark
+(https://bark.day.app), an iOS app that shows pushes sent to `https://api.day.app`. Tapping one opens
+`splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which shows that session in the app; the link
+only navigates.
+
+- **When.** On a `session` frame, with the same rules as the app's local notifications: a known main session (not
+  one first seen after a hello, never a subagent) started waiting for a permission, an answer or the person, or
+  went from `working` to `done`. Not while any of the user's viewers said `focus active:true` in the last 70 s: the
+  app repeats it every 25 s while in front, says `active:false` on leaving, and shows its own notification
+  meanwhile (in the background it leaves that to Bark, once Bark is on). At most 30 pushes a minute per user.
+- **What.** The title, the window name and one line of text, as in the app; `group` is the window name, `id` one
+  per session (a newer push replaces the older), `level` `timeSensitive` for a permission or a question.
+- **Settings** (`/api/push`, native viewers only: a bearer token, as for files). `GET` → `{bark: {keyHint,
+  encrypted} | null}` (never the keys); `PUT {key, encryptionKey?}` sets it (the key, or the URL Bark shows;
+  only Bark's own server); `DELETE` removes it; `POST /api/push/test` sends a test push (502 with Bark's answer
+  if it refused). Kept per user in `$DATA_DIR/push.json` (mode 600); without `DATA_DIR`, in memory only.
+- **Encryption.** With `encryptionKey` (32 characters; Bark's AES-256 CBC), everything but the device key, the link
+  and `id` is sent as `ciphertext` with a fresh `iv`, so Bark's server and Apple don't see the text.
+- The icon Bark shows is the relay's `/notify-icon.png` (served without sign-in).
 
 ## Grouping in the UI
 
