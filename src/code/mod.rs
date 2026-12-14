@@ -1,3 +1,4 @@
+mod editor;
 pub mod explorer;
 mod pane;
 
