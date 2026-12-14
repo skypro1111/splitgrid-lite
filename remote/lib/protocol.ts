@@ -98,6 +98,18 @@ export const SessionSchema = z.object({
   taskId: id.optional(),
 });
 
+/** The largest file a viewer may open (`/api/file`), and the most bytes of one `file` chunk Lite sends. */
+export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const FILE_CHUNK_BYTES = 256 * 1024;
+// A media file an item's text names that Lite found on disk (it serves only these).
+export const ItemFileSchema = z.object({
+  path: z.string().min(1).max(4096),
+  name: z.string().max(1024),
+  size: z.number().int().min(0),
+  kind: z.string().max(32), // "image" | "audio" | "video" | "document"
+});
+export const MAX_ITEM_FILES = 20;
+
 export const ItemSchema = z.object({
   id,
   seq: z.number().finite(),
@@ -107,6 +119,8 @@ export const ItemSchema = z.object({
   tool: z.object({ name: z.string().max(256), summary: z.string().max(16384), input: z.unknown().optional() }).optional(),
   callId: z.string().max(512).optional(),
   isError: z.boolean().optional(),
+  // A malformed list is dropped (no file to open), not the item.
+  files: z.array(ItemFileSchema).max(MAX_ITEM_FILES).optional().catch(undefined),
 });
 
 // What `spawn` may start in a window: a command name only (arguments are never taken from the web).
@@ -127,6 +141,8 @@ export const HelloSchema = z.object({
   control: z.boolean(),
   // A malformed list is dropped (the window can't spawn), not the hello: a bad hello would close the socket.
   launchers: z.array(LauncherSchema).max(MAX_LAUNCHERS).optional().catch(undefined),
+  // The window lets viewers open the files items list (`/api/file`). Anything but `true` reads as off.
+  files: z.literal(true).optional().catch(undefined),
 });
 export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
 export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
@@ -173,7 +189,13 @@ export const DirListingSchema = z.object({
   dirs: z.array(z.string().max(1024)).max(MAX_DIRS),
   truncated: z.literal(true).optional(),
 });
-export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id })]);
+// One chunk of a file (`file`), base64: the relay's own, never forwarded to viewers.
+export const FileChunkSchema = z.object({
+  size: z.number().int().min(0),
+  offset: z.number().int().min(0),
+  data: z.string().max(Math.ceil(FILE_CHUNK_BYTES / 3) * 4),
+});
+export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id }), FileChunkSchema]);
 export const CmdResultSchema = z.object({
   t: z.literal('cmdResult'),
   id,
@@ -234,6 +256,8 @@ export type Control = z.infer<typeof ControlSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
 export type DirListing = z.infer<typeof DirListingSchema>;
 export type CmdData = z.infer<typeof CmdDataSchema>;
+export type FileChunk = z.infer<typeof FileChunkSchema>;
+export type ItemFile = z.infer<typeof ItemFileSchema>;
 export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult;
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
 export type Open = z.infer<typeof OpenSchema>;
@@ -252,7 +276,8 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsFolder'; workspaceId: string; cwd: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsClose'; workspaceId: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsActivate'; workspaceId: string }
-  | { t: 'cmd'; id: string; sessionId: ''; action: 'listDir'; path?: string };
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'listDir'; path?: string }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'file'; path: string; offset: number };
 
 export type ProducerState = {
   producerId: string;
@@ -270,6 +295,8 @@ export type ProducerState = {
   commands?: Record<string, SlashCommand[]>;
   /** Earlier sessions `/resume` can open, by session id; only for sessions whose `commands` frame carried a list. */
   resumable?: Record<string, Resumable[]>;
+  /** The window lets viewers open the files items list (`/api/file`). */
+  files?: true;
 };
 
 export type ToViewer =

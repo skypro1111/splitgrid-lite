@@ -572,7 +572,9 @@ impl Producer {
             gone = self.drop_children(&id);
             self.tails.insert(id.clone(), Tail::new(&id, &agent, path.clone()));
         }
+        let cwd = self.sessions.get(&id).and_then(|s| s.get("cwd")).and_then(Value::as_str).map(PathBuf::from);
         let tail = self.tails.get_mut(&id).expect("present");
+        tail.set_media(self.home.clone(), cwd);
         let had_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some(), tail.model().map(str::to_owned));
         let announced = self.sessions.contains_key(&id);
         let mut out = match tail.read() {
@@ -728,6 +730,12 @@ impl Producer {
         if v.get("t").and_then(Value::as_str) != Some("cmd") {
             return;
         }
+        // A chunk of a media file: read here, off the UI thread, past this window's gate.
+        if v.get("action").and_then(Value::as_str) == Some("file") {
+            let Some(id) = v.get("id").and_then(Value::as_str) else { return };
+            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.file_chunk(&v)).to_string()));
+            return;
+        }
         match messages::parse_cmd(&v) {
             Ok(cmd) => {
                 let _ = self.events.unbounded_send(Event::Cmd { env: self.env.clone(), cmd });
@@ -737,6 +745,22 @@ impl Producer {
             }
             Err((None, _)) => {}
         }
+    }
+}
+
+impl Producer {
+    /// `cmd` `file`: a chunk of a file an item of a published main session listed, while the window lets the phone
+    /// open files (its hello says `files`).
+    fn file_chunk(&self, v: &Value) -> Result<Value, &'static str> {
+        if self.hello.as_ref().and_then(|h| h.get("files")).and_then(Value::as_bool) != Some(true) {
+            return Err("files_disabled");
+        }
+        let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let published = self.sessions.get(sid).is_some_and(|s| s.get("parentId").is_none());
+        let tail = self.tails.get(sid).filter(|_| published).ok_or("unknown_session")?;
+        let path = v.get("path").and_then(Value::as_str).ok_or("bad_command")?;
+        let offset = v.get("offset").and_then(Value::as_u64).ok_or("bad_command")?;
+        super::media::read_chunk(path, offset, tail.files())
     }
 }
 
@@ -849,6 +873,39 @@ mod tests {
         std::io::Write::write_all(&mut f, line(json!({ "type": "user", "uuid": "u2", "message": { "content": out } })).as_bytes()).unwrap();
         let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
         assert_eq!((frames[0]["t"].as_str(), frames[0]["session"]["model"].as_str()), (Some("session"), Some("Sonnet 5.5")), "sent at once");
+    }
+
+    #[test]
+    fn files_named_in_a_session_are_served_while_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        p.home = dir.path().join("home");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(cwd.join("out")).unwrap();
+        std::fs::write(cwd.join("out/plot.png"), b"PNG!").unwrap();
+        std::fs::write(cwd.join("out/other.png"), b"nope").unwrap();
+        let path = dir.path().join("s1.jsonl");
+        let text = "Done: `out/plot.png`";
+        std::fs::write(&path, json!({ "type": "assistant", "uuid": "a1", "message": { "content": text } }).to_string() + "\n").unwrap();
+        let mut hello = messages::hello("d", "Mac", "env-a", "Work", false, &[]);
+        p.apply(ToProducer::Hello(hello.clone()));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done", "cwd": cwd.to_string_lossy() })));
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        let items = frames.iter().find(|f| f["t"] == "items").expect("items");
+        let listed = items["items"][0]["files"][0]["path"].as_str().expect("the file is listed").to_owned();
+        assert!(listed.ends_with("out/plot.png"));
+
+        let ask = |path: &str, sid: &str| json!({ "t": "cmd", "id": "f1", "sessionId": sid, "action": "file", "path": path, "offset": 0 });
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")), Err("files_disabled"));
+        hello["files"] = true.into();
+        p.apply(ToProducer::Hello(hello));
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s2")), Err("unknown_session"));
+        let other = listed.replace("plot.png", "other.png");
+        assert_eq!(p.file_chunk(&ask(&other, "s1")), Err("unknown_file"), "never named");
     }
 
     /// A working session's transcript is read between hooks once it grows; others are left alone.

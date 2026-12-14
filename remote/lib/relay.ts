@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mergeItems } from './items';
 import {
   BACKLOG_CAP,
+  MAX_FILE_BYTES,
   MAX_FRAME_BYTES,
   parseProducerMsg,
   parseViewerMsg,
@@ -38,7 +39,39 @@ export interface RelayOptions {
   listDirRateLimit?: { count: number; windowMs: number };
   /** Byte budget of one outgoing backlog frame. */
   backlogFrameBytes?: number;
+  /** Files being sent to viewers at once, per room. */
+  maxPulls?: number;
 }
+
+/** Where a file pulled from a window goes (an HTTP response in server.ts). */
+export interface FileSink {
+  /** Before the first byte, once the size is known. */
+  start(size: number): void;
+  /** Resolves when the bytes are written out (or the sink closed): only then is the next chunk asked for. */
+  write(buf: Buffer): Promise<void>;
+  end(): void;
+  /** `status` is an HTTP status; after `start` the sink can only break off. */
+  fail(status: number, error: string): void;
+}
+
+export interface FileRequest {
+  producerId: string;
+  sessionId: string;
+  path: string;
+}
+
+interface FilePull extends FileRequest {
+  sink: FileSink;
+  offset: number;
+  size: number | null;
+  /** The chunk asked for and not answered yet (its relay id), if any. */
+  asking: string | null;
+  deadline: number;
+  done: boolean;
+}
+
+/** Lite's `file` refusals as HTTP statuses. */
+const FILE_STATUS: Record<string, number> = { unknown_file: 404, unknown_session: 404, files_disabled: 403, too_large: 413 };
 
 /** Close codes the relay uses on its sockets. */
 export const CLOSE = {
@@ -73,10 +106,13 @@ class Room {
   readonly producers = new Map<string, ProducerRec>();
   readonly viewers = new Set<ViewerLink>();
   readonly pending = new Map<string, PendingCmd>();
+  /** Files being pulled for viewers, by the relay id of the chunk each one waits for. */
+  readonly pulls = new Map<string, FilePull>();
+  readonly activePulls = new Set<FilePull>();
   /** Open producer sockets, counted before their hello so a sweep doesn't drop the room under them. */
   readonly producerLinks = new Set<ProducerLink>();
   get empty() {
-    return this.producers.size === 0 && this.viewers.size === 0 && this.producerLinks.size === 0;
+    return this.producers.size === 0 && this.viewers.size === 0 && this.producerLinks.size === 0 && this.activePulls.size === 0;
   }
 }
 
@@ -129,6 +165,7 @@ export class Relay {
   private readonly rate: { count: number; windowMs: number };
   private readonly listDirRate: { count: number; windowMs: number };
   private readonly backlogFrameBytes: number;
+  private readonly maxPulls: number;
 
   constructor(opts: RelayOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -139,6 +176,7 @@ export class Relay {
     this.rate = opts.rateLimit ?? { count: 10, windowMs: 10_000 };
     this.listDirRate = opts.listDirRateLimit ?? { count: 30, windowMs: 10_000 };
     this.backlogFrameBytes = opts.backlogFrameBytes ?? MAX_FRAME_BYTES - 64 * 1024;
+    this.maxPulls = opts.maxPulls ?? 3;
   }
 
   private room(userId: string): Room {
@@ -181,6 +219,7 @@ export class Relay {
           this.sendTo(p.viewer, { t: 'cmdResult', id: p.viewerCmdId, ok: false, error: 'no answer from the window' });
         }
       }
+      for (const pull of room.activePulls) if (now >= pull.deadline) this.endPull(room, pull, 504, 'no answer from the window');
       if (room.empty) this.rooms.delete(userId);
     }
   }
@@ -249,6 +288,11 @@ export class Relay {
         rec.control = msg.control;
         return this.fwd(room, pid, msg);
       case 'cmdResult': {
+        const pull = room.pulls.get(msg.id);
+        if (pull) {
+          if (pull.producerId !== pid) return;
+          return this.pullAnswer(room, pull, msg);
+        }
         const p = room.pending.get(msg.id);
         // Only the producer the command went to may answer it.
         if (!p || p.producerId !== pid) return;
@@ -322,6 +366,7 @@ export class Relay {
   }
 
   private failPending(room: Room, producerId: string, error: string) {
+    for (const pull of room.activePulls) if (pull.producerId === producerId) this.endPull(room, pull, 503, error);
     for (const [cid, p] of room.pending) {
       if (p.producerId !== producerId) continue;
       room.pending.delete(cid);
@@ -493,6 +538,96 @@ export class Relay {
     if (chunk.length || first) flush();
   }
 
+  // ── files ──────────────────────────────────────────────────────────────────
+
+  /**
+   * Sends `req.path` from the window to `sink`, a chunk at a time: the next is asked for only once the last is
+   * written out. Only a file an item of the session lists, from a window whose hello said `files`. Returns a
+   * function that stops it (the viewer went away).
+   */
+  pullFile(userId: string, req: FileRequest, sink: FileSink): () => void {
+    const room = this.room(userId);
+    const rec = room.producers.get(req.producerId);
+    const refuse = (status: number, error: string) => {
+      sink.fail(status, error);
+      return () => {};
+    };
+    if (!rec) return refuse(404, 'unknown window');
+    if (!rec.link) return refuse(503, 'the window is offline');
+    if (rec.hello.files !== true) return refuse(403, 'opening files is off in this window');
+    const sess = rec.sessions.get(req.sessionId);
+    if (!sess || sess.parentId !== undefined) return refuse(404, 'unknown session');
+    if (!rec.items.get(req.sessionId)?.some((i) => i.files?.some((f) => f.path === req.path))) return refuse(404, 'unknown_file');
+    if (room.activePulls.size >= this.maxPulls) return refuse(429, 'too many files at once, try again shortly');
+    const pull: FilePull = { ...req, sink, offset: 0, size: null, asking: null, deadline: 0, done: false };
+    room.activePulls.add(pull);
+    this.askChunk(room, pull);
+    return () => this.endPull(room, pull, 0, '');
+  }
+
+  private askChunk(room: Room, pull: FilePull) {
+    const link = room.producers.get(pull.producerId)?.link;
+    if (!link) return this.endPull(room, pull, 503, 'the window is offline');
+    const id = this.newId();
+    pull.asking = id;
+    pull.deadline = this.now() + this.cmdTimeoutMs;
+    room.pulls.set(id, pull);
+    const out: RelayCmd = { t: 'cmd', id, sessionId: pull.sessionId, action: 'file', path: pull.path, offset: pull.offset };
+    try {
+      link.conn.send(JSON.stringify(out));
+    } catch {
+      this.endPull(room, pull, 503, 'could not reach the window');
+    }
+  }
+
+  private pullAnswer(room: Room, pull: FilePull, msg: { ok: boolean; error?: string; data?: unknown }) {
+    room.pulls.delete(pull.asking ?? '');
+    pull.asking = null;
+    if (pull.done) return;
+    if (!msg.ok) return this.endPull(room, pull, FILE_STATUS[msg.error ?? ''] ?? 502, msg.error ?? 'refused');
+    const d = msg.data as { size?: unknown; offset?: unknown; data?: unknown } | undefined;
+    if (typeof d?.size !== 'number' || typeof d.offset !== 'number' || typeof d.data !== 'string') return this.endPull(room, pull, 502, 'bad chunk');
+    if (d.size > MAX_FILE_BYTES) return this.endPull(room, pull, 413, 'too_large');
+    if (pull.size === null) {
+      pull.size = d.size;
+      pull.sink.start(d.size);
+    } else if (d.size !== pull.size) {
+      return this.endPull(room, pull, 502, 'the file changed while it was sent');
+    }
+    const buf = Buffer.from(d.data, 'base64');
+    if (d.offset !== pull.offset || pull.offset + buf.length > pull.size || (buf.length === 0 && pull.offset < pull.size)) {
+      return this.endPull(room, pull, 502, 'bad chunk');
+    }
+    pull.offset += buf.length;
+    if (pull.offset === pull.size) {
+      void pull.sink.write(buf).then(() => {
+        if (pull.done) return;
+        pull.done = true;
+        room.activePulls.delete(pull);
+        pull.sink.end();
+      });
+      return;
+    }
+    // A deadline while the viewer drains: not the window's fault, so it waits as long as it takes.
+    pull.deadline = Number.POSITIVE_INFINITY;
+    void pull.sink.write(buf).then(() => {
+      if (!pull.done) this.askChunk(room, pull);
+    });
+  }
+
+  /** Stops a pull; `status` 0: the viewer left, nothing to tell it. */
+  private endPull(room: Room, pull: FilePull, status: number, error: string) {
+    if (pull.done) return;
+    pull.done = true;
+    room.activePulls.delete(pull);
+    if (pull.asking) room.pulls.delete(pull.asking);
+    pull.asking = null;
+    if (status) {
+      this.log(`file pull failed: ${status} ${error}`);
+      pull.sink.fail(status, error);
+    }
+  }
+
   // ── fan-out ───────────────────────────────────────────────────────────────
 
   private fwd(room: Room, producerId: string, msg: FwdMsg) {
@@ -549,6 +684,7 @@ function producerState(rec: ProducerRec): ProducerState {
     sessions: [...rec.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt),
   };
   if (h.launchers) out.launchers = h.launchers;
+  if (h.files) out.files = true;
   if (rec.commands.size) out.commands = Object.fromEntries(rec.commands);
   if (rec.resumable.size) out.resumable = Object.fromEntries(rec.resumable);
   return out;

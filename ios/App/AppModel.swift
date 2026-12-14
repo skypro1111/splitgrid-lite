@@ -79,7 +79,12 @@ final class AppModel {
     /// Debug: a sheet to present (`present:` step of `-SGSteps`): folder, rename, new, settings.
     var debugPresent: String?
 
+    /// Files the agents named, being fetched or shown (FileViews.swift).
+    let files = FileFetcher()
+
     @ObservationIgnored private var relay: RelayClient?
+    /// Where the socket goes, for `/api/file` on the same relay.
+    @ObservationIgnored private var target: RelayTarget?
     @ObservationIgnored private var follower = PaneFollower()
     @ObservationIgnored private var backlog = BacklogRequests()
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -92,6 +97,25 @@ final class AppModel {
         auth = AuthClient(store: store)
         notifier = Notifier()
         notifier.onOpen = { [weak self] sel in self?.openFromNotification(sel) }
+        files.model = self
+        FileFetcher.removeLeftovers()
+    }
+
+    /// A request for a file an item lists (`/api/file`), signed like the socket; nil when not connected to a relay
+    /// or the sign-in can't give a token.
+    func fileRequest(_ file: ItemFile, _ sel: Selection, forceRefresh: Bool = false) async -> URLRequest? {
+        guard let target, let url = target.fileURL(producerId: sel.producerId, sessionId: sel.sessionId, path: file.path) else { return nil }
+        let token: String
+        switch target {
+        case .dev: token = RelayTarget.devToken
+        case .authenticated:
+            guard let t = try? await auth.accessToken(force: forceRefresh) else { return nil }
+            token = t
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 60
+        return req
     }
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
@@ -111,6 +135,7 @@ final class AppModel {
     func reconfigure() async {
         relay?.stop()
         relay = nil
+        target = nil
         view = ViewState()
         follower = PaneFollower()
         backlog = BacklogRequests()
@@ -134,6 +159,7 @@ final class AppModel {
             }
             authPhase = .signedIn(await auth.user)
         }
+        self.target = target
         let auth = self.auth
         let client = RelayClient(
             credentials: { force in

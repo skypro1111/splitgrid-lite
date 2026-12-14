@@ -6,8 +6,12 @@
 //   RELAY_URL=ws://localhost:3100 npm run fake-producer
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import WebSocket from 'ws';
-import type { DirListing, Item, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
+import { FILE_CHUNK_BYTES, MAX_FILE_BYTES } from '../lib/protocol';
+import type { DirListing, Item, ItemFile, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -29,6 +33,83 @@ const LAUNCHERS: Launcher[] = [
   { cmd: 'old-wrapper', agent: 'claude' },
 ];
 const REFUSED_LAUNCHERS = new Set(['old-wrapper']);
+
+// Files the sessions name (`/api/file`): a made-up PNG and WAV, plus every file in FAKE_FILES_DIR (to try real
+// videos or PDFs in the apps), and a listed file over the cap. FAKE_FILES=0: the windows don't allow opening files.
+const FILES_ON = process.env.FAKE_FILES !== '0';
+const FILES = new Map<string, () => Buffer>();
+function crc32(b: Buffer) {
+  let c = ~0;
+  for (const x of b) {
+    c ^= x;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return ~c >>> 0;
+}
+function png(w: number, h: number): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    td.copy(out, 4);
+    out.writeUInt32BE(crc32(td), 8 + data.length);
+    return out;
+  };
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const o = y * (w * 3 + 1) + 1 + x * 3;
+      raw[o] = (x * 255) / w;
+      raw[o + 1] = (y * 255) / h;
+      raw[o + 2] = 160 + 90 * Math.sin((x + y) / 20);
+    }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+function wav(seconds: number): Buffer {
+  const rate = 22050;
+  const n = rate * seconds;
+  const b = Buffer.alloc(44 + n * 2);
+  b.write('RIFF', 0);
+  b.writeUInt32LE(36 + n * 2, 4);
+  b.write('WAVEfmt ', 8);
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * 2, 28);
+  b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34);
+  b.write('data', 36);
+  b.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
+  return b;
+}
+const DEMO_FILES: ItemFile[] = [];
+{
+  const add = (path: string, kind: string, bytes: () => Buffer, size?: number) => {
+    FILES.set(path, bytes);
+    DEMO_FILES.push({ path, name: path.split('/').pop() ?? path, size: size ?? bytes().length, kind });
+  };
+  const chart = png(1200, 800);
+  const beep = wav(3);
+  add('/tmp/demo-api/out/chart.png', 'image', () => chart);
+  add('/tmp/demo-api/out/beep.wav', 'audio', () => beep);
+  add('/tmp/demo-api/out/huge.mov', 'video', () => Buffer.alloc(0), MAX_FILE_BYTES + 1);
+  const dir = process.env.FAKE_FILES_DIR;
+  const kinds: Record<string, string> = { png: 'image', jpg: 'image', jpeg: 'image', heic: 'image', mp4: 'video', mov: 'video', m4v: 'video', mp3: 'audio', m4a: 'audio', wav: 'audio', pdf: 'document', docx: 'document' };
+  if (dir) {
+    for (const name of readdirSync(dir)) {
+      const kind = kinds[name.split('.').pop()?.toLowerCase() ?? ''];
+      const path = join(dir, name);
+      if (kind && statSync(path).isFile()) add(path, kind, () => readFileSync(path), statSync(path).size);
+    }
+  }
+}
 
 // A Claude Code session's slash commands: built-ins, the user's skills and commands, a project one and plugin ones.
 const CLAUDE_COMMANDS: SlashCommand[] = [
@@ -180,7 +261,7 @@ class FakeWindow {
   }
 
   sendAll() {
-    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS });
+    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS, ...(FILES_ON ? { files: true as const } : {}) });
     this.send({ t: 'tree', workspaces: this.workspaces });
     for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
     for (const sid of this.commands.keys()) this.sendCommands(sid);
@@ -313,6 +394,21 @@ class FakeWindow {
     this.send({ t: 'gone', sessionId });
   }
 
+  /** A chunk of a listed file, as Lite's producer thread answers it (src/remote/media.rs). */
+  fileChunk(cmd: Extract<RelayCmd, { action: 'file' }>) {
+    const fail = (error: string) => this.send({ t: 'cmdResult', id: cmd.id, ok: false, error });
+    if (!FILES_ON) return fail('files_disabled');
+    if (!this.sessions.has(cmd.sessionId)) return fail('unknown_session');
+    const listed = DEMO_FILES.find((f) => f.path === cmd.path);
+    const bytes = FILES.get(cmd.path);
+    if (!listed || !bytes) return fail('unknown_file');
+    if (listed.size > MAX_FILE_BYTES) return fail('too_large');
+    const all = bytes();
+    if (cmd.offset > all.length) return fail('bad_offset');
+    const data = all.subarray(cmd.offset, cmd.offset + FILE_CHUNK_BYTES).toString('base64');
+    this.send({ t: 'cmdResult', id: cmd.id, ok: true, data: { size: all.length, offset: cmd.offset, data } });
+  }
+
   setControl(c: boolean) {
     this.control = c;
     this.send({ t: 'control', control: c });
@@ -320,6 +416,7 @@ class FakeWindow {
 
   onCmd(cmd: RelayCmd) {
     if (cmd.t !== 'cmd') return;
+    if (cmd.action === 'file') return this.fileChunk(cmd);
     if (cmd.action === 'spawn') return this.spawn(cmd);
     if (cmd.action === 'close') return this.closePane(cmd.paneId, cmd.id);
     if (cmd.action === 'wsCreate' || cmd.action === 'wsRename' || cmd.action === 'wsFolder' || cmd.action === 'wsClose' || cmd.action === 'wsActivate' || cmd.action === 'listDir') {
@@ -589,6 +686,12 @@ function seed() {
   const c = main.add(S_CODEX, { kind: 'tool_call', callId: 'cx1', tool: { name: 'apply_patch', summary: 'src/server.ts (+6)', input: { file: 'src/server.ts' } } });
   main.add(S_CODEX, { kind: 'tool_result', callId: c.callId, text: 'Patched src/server.ts' });
   main.add(S_CODEX, { kind: 'assistant', text: 'Added `GET /healthz`:\n\n```ts\napp.get("/healthz", () => ({ ok: true }));\n```' });
+  main.add(S_CODEX, { kind: 'user', text: 'Plot the latency and render the alert sound.' });
+  main.add(S_CODEX, {
+    kind: 'assistant',
+    text: `Done:\n\n${DEMO_FILES.map((f) => `- \`${f.path}\``).join('\n')}`,
+    files: DEMO_FILES,
+  });
 
   main.upsert({ id: S_CLAUDE, paneId: 'pane-a', workspaceId: ws1, agent: 'claude', cwd: '/tmp/demo-api', title: 'Fix the flaky retry test', model: 'Opus 5.5', state: 'ready', startedAt: now - 60e3, updatedAt: now - 60e3, pending: null });
 

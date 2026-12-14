@@ -10,7 +10,7 @@ import SplitGridKit
 /// Steps run one after another, 1.5 s apart, once the first snapshot arrived:
 /// `open:window`, `open:workspace[=name]`, `open:session=<state or title words>`, `back`, `prompt:<text>`,
 /// `resume` (the first earlier session), `interrupt`, `permission:<n>`, `answer:<pick>[,<pick>…]` (one pick per question), `other:<text>`,
-/// `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
+/// `file:<name words>` (open a file a message names), `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
 @MainActor
 final class DebugScript {
     private var steps: [String]
@@ -70,6 +70,13 @@ final class DebugScript {
                         break
                     }
                 }
+            }
+        case "file":
+            // The first file named in the open session whose name contains `arg`.
+            if let sel = m.selection,
+                let f = (m.view.items[sel.key] ?? []).flatMap({ $0.files ?? [] }).first(where: { arg.isEmpty || $0.name.localizedCaseInsensitiveContains(arg) })
+            {
+                m.files.open(f, sel)
             }
         case "back":
             if !m.path.isEmpty { m.path.removeLast() }

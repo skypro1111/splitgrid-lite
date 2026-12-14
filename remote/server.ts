@@ -1,5 +1,5 @@
 // SplitGrid Remote: one Node process serving the Next.js UI and both WebSockets (/ws/producer, /ws/viewer).
-import { createServer, type IncomingMessage } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import nextEnv from '@next/env';
 import next from 'next';
@@ -35,7 +35,81 @@ const nextUpgrade = app.getUpgradeHandler();
 // In dev Next's own listener is what answers /_next/hmr, and fake auth doesn't await, so leave it there.
 if (!dev) (app as unknown as { didWebSocketSetup: boolean }).didWebSocketSetup = true;
 
+/**
+ * `GET /api/file?producer=&session=&path=`: a file an item lists, pulled from the window (PROTOCOL.md, "Files").
+ * Native viewers only (a bearer token): the web page's cookie is refused, so nothing an agent wrote is ever served
+ * to a browser from this origin. Always a download, never rendered here.
+ */
+async function serveFile(req: IncomingMessage, res: ServerResponse) {
+  const answer = (status: number, error: string) => {
+    if (res.headersSent) return void res.destroy();
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ error }));
+  };
+  if (req.method !== 'GET') return answer(405, 'GET only');
+  if (req.headers.authorization === undefined) return answer(401, 'a bearer token is needed');
+  let userId: string;
+  try {
+    ({ userId } = await authenticateViewer(req, deps));
+  } catch (e) {
+    const kind = e instanceof AuthError ? e.kind : 'unavailable';
+    if (!(e instanceof AuthError)) console.error('[remote] auth error', e);
+    return answer(STATUS[kind][0], kind);
+  }
+  const q = new URL(req.url ?? '', 'http://x').searchParams;
+  const [producerId, sessionId, path] = [q.get('producer') ?? '', q.get('session') ?? '', q.get('path') ?? ''];
+  if (!producerId || !sessionId || !path || producerId.length > 512 || sessionId.length > 512 || path.length > 4096) return answer(400, 'producer, session and path are needed');
+  let ended = false;
+  const cancel = relay.pullFile(
+    userId,
+    { producerId, sessionId, path },
+    {
+      start(size) {
+        const name = path.split('/').pop() || 'file';
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(size),
+          'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'no-store',
+        });
+      },
+      write(buf) {
+        return new Promise((resolve) => {
+          if (res.destroyed || res.write(buf)) return resolve();
+          const done = () => {
+            res.off('drain', done);
+            res.off('close', done);
+            resolve();
+          };
+          res.on('drain', done);
+          res.on('close', done);
+        });
+      },
+      end() {
+        ended = true;
+        res.end();
+      },
+      fail(status, error) {
+        ended = true;
+        // After the headers a short body is the only signal: the client sees fewer bytes than Content-Length.
+        answer(status, error);
+      },
+    },
+  );
+  res.on('close', () => {
+    if (!ended) cancel();
+  });
+}
+
 const server = createServer((req, res) => {
+  if ((req.url ?? '').split('?')[0] === '/api/file') {
+    serveFile(req, res).catch((e) => {
+      console.error('[remote] file failed', e);
+      res.destroy();
+    });
+    return;
+  }
   if (req.url === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: true, ...relay.stats() }));

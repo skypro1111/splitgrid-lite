@@ -16,6 +16,7 @@
 pub mod auth;
 pub mod client;
 pub mod launch;
+pub mod media;
 pub mod messages;
 pub mod resume;
 pub mod slash;
@@ -328,7 +329,11 @@ impl AppView {
         let device = self.remote.device.clone();
         let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
         let control = self.remote.cfg.env(&self.env_id).control;
-        let hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
+        let mut hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
+        if self.remote.cfg.env(&self.env_id).files {
+            // The phone may open the media files the agents named (super::media); the producer checks it per chunk.
+            hello["files"] = true.into();
+        }
         let tree = messages::tree(&self.remote_workspaces(cx));
         let sessions = self.remote_sessions(cx);
         self.remote.typed.retain(|id, key| sessions.get(id).and_then(|s| s["pending"].get("key")).and_then(Value::as_str) == Some(key.as_str()));

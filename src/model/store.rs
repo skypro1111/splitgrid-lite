@@ -82,6 +82,9 @@ pub struct RemoteEnv {
     pub stream: bool,
     #[serde(default)]
     pub control: bool,
+    /// Lets the phone open media files the agents named (images, audio, video, documents), read from this Mac.
+    #[serde(default)]
+    pub files: bool,
 }
 
 impl RemoteSettings {
@@ -535,14 +538,14 @@ mod tests {
         assert_eq!(store.settings().remote.env("env-a"), RemoteEnv::default(), "off by default");
         store.update_remote(|r| {
             r.relay_url = "wss://relay.example".into();
-            r.envs.insert("env-a".into(), RemoteEnv { stream: true, control: false });
+            r.envs.insert("env-a".into(), RemoteEnv { stream: true, control: false, files: false });
             r.envs.insert("env-b".into(), RemoteEnv::default());
         })
         .unwrap();
         let s = store.settings();
         assert_eq!(s.enabled_plugins, ["forma"]);
         assert_eq!(s.remote.relay_url, "wss://relay.example");
-        assert_eq!(s.remote.env("env-a"), RemoteEnv { stream: true, control: false });
+        assert_eq!(s.remote.env("env-a"), RemoteEnv { stream: true, control: false, files: false });
         assert!(!s.remote.envs.contains_key("env-b"), "an all-off env is not kept");
         let id = store.remote_device_id();
         assert_eq!((id.len(), id.as_bytes()[14]), (36, b'4'));

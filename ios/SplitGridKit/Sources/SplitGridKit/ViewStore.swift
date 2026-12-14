@@ -117,6 +117,7 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
             producerId: pid, deviceId: h.deviceId, deviceName: h.deviceName, envId: h.envId, envName: h.envName, online: true,
             control: h.control, workspaces: fresh ? [] : prev!.workspaces, sessions: fresh ? [] : prev!.sessions)
         p.launchers = h.launchers
+        p.files = h.files
         if !fresh {
             p.commands = prev!.commands
             p.resumable = prev!.resumable

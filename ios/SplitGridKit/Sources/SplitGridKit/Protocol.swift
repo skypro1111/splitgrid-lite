@@ -284,6 +284,30 @@ public struct ItemTool: Sendable, Equatable, Codable {
     }
 }
 
+/// A media file an item's text names, found on the Mac; the app opens it through the relay (`/api/file`).
+public struct ItemFile: Sendable, Equatable, Codable, Hashable {
+    public var path: String
+    public var name: String
+    public var size: Double
+    /// "image" | "audio" | "video" | "document"
+    public var kind: String
+    public init(path: String, name: String, size: Double, kind: String) {
+        self.path = path
+        self.name = name
+        self.size = size
+        self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey { case path, name, size, kind }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        name = c.lenient(String.self, .name) ?? (path as NSString).lastPathComponent
+        size = c.lenient(Double.self, .size) ?? 0
+        kind = c.lenient(String.self, .kind) ?? ""
+    }
+}
+
 public struct Item: Sendable, Equatable, Codable, Identifiable {
     public var id: String
     /// Position in the transcript, increasing.
@@ -295,10 +319,12 @@ public struct Item: Sendable, Equatable, Codable, Identifiable {
     public var tool: ItemTool?
     public var callId: String?
     public var isError: Bool?
+    /// Media files the text names (user and assistant messages).
+    public var files: [ItemFile]?
 
     public init(
         id: String, seq: Double, ts: Double? = nil, kind: String, text: String? = nil, tool: ItemTool? = nil, callId: String? = nil,
-        isError: Bool? = nil
+        isError: Bool? = nil, files: [ItemFile]? = nil
     ) {
         self.id = id
         self.seq = seq
@@ -308,9 +334,10 @@ public struct Item: Sendable, Equatable, Codable, Identifiable {
         self.tool = tool
         self.callId = callId
         self.isError = isError
+        self.files = files
     }
 
-    enum CodingKeys: String, CodingKey { case id, seq, ts, kind, text, tool, callId, isError }
+    enum CodingKeys: String, CodingKey { case id, seq, ts, kind, text, tool, callId, isError, files }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -321,6 +348,7 @@ public struct Item: Sendable, Equatable, Codable, Identifiable {
         tool = c.lenient(ItemTool.self, .tool)
         callId = c.lenient(String.self, .callId)
         isError = c.lenient(Bool.self, .isError)
+        files = c.lenient([Lossy<ItemFile>].self, .files).map { $0.compactMap(\.value) }.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -434,9 +462,12 @@ public struct Hello: Sendable, Equatable {
     public var envName: String
     public var control: Bool
     public var launchers: [Launcher]?
+    /// The window lets viewers open the files items list.
+    public var files: Bool
 
     public init(
-        producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil
+        producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil,
+        files: Bool = false
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -445,6 +476,7 @@ public struct Hello: Sendable, Equatable {
         self.envName = envName
         self.control = control
         self.launchers = launchers
+        self.files = files
     }
 }
 
@@ -476,6 +508,8 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
     public var commands: [String: [SlashCommand]]?
     /// Earlier sessions `/resume` can open, by session id.
     public var resumable: [String: [Resumable]]?
+    /// The window lets viewers open the files items list.
+    public var files: Bool = false
     public var id: String { producerId }
 
     public init(
@@ -498,7 +532,7 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable
+        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files
     }
 
     public init(from decoder: Decoder) throws {
@@ -515,6 +549,7 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
         launchers = c.lenient([Lossy<Launcher>].self, .launchers).map { $0.compactMap(\.value) }
         commands = c.lenient([String: [Lossy<SlashCommand>]].self, .commands)?.mapValues { $0.compactMap(\.value) }
         resumable = c.lenient([String: [Lossy<Resumable>]].self, .resumable)?.mapValues { $0.compactMap(\.value) }
+        files = c.lenient(Bool.self, .files) == true
     }
 }
 
@@ -532,7 +567,7 @@ public enum ToViewer: Sendable, Equatable {
 extension ToViewer {
     private enum K: String, CodingKey {
         case t, producers, producerId, sessionId, items, append, msg, id, ok, error, data
-        case v, deviceId, deviceName, envId, envName, control, launchers, workspaces, session, reset, commands, resumable
+        case v, deviceId, deviceName, envId, envName, control, launchers, workspaces, session, reset, commands, resumable, files
     }
 
     /// One frame from the relay; nil for an unknown `t`, an unknown forwarded message or a malformed frame.
@@ -582,7 +617,7 @@ extension ToViewer {
                         producerId: pid, deviceId: try c.decode(String.self, forKey: .deviceId),
                         deviceName: c.lenient(String.self, .deviceName) ?? "", envId: try c.decode(String.self, forKey: .envId),
                         envName: c.lenient(String.self, .envName) ?? "", control: c.lenient(Bool.self, .control) == true,
-                        launchers: c.strictListOrNil(Launcher.self, .launchers)))
+                        launchers: c.strictListOrNil(Launcher.self, .launchers), files: c.lenient(Bool.self, .files) == true))
             case "tree":
                 msg = .tree(c.lossyList(Workspace.self, .workspaces))
             case "session":

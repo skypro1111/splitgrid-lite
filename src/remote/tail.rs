@@ -54,6 +54,10 @@ pub struct Tail {
     tasks: Tasks,
     /// Read at least once.
     started: bool,
+    /// For the media files items name (super::media): the home folder and the session's folder; None: not looked for.
+    media: Option<(PathBuf, Option<PathBuf>)>,
+    /// The files items listed, the only ones the phone may open.
+    files: HashSet<PathBuf>,
 }
 
 impl Tail {
@@ -71,7 +75,19 @@ impl Tail {
             model: None,
             tasks: Tasks::default(),
             started: false,
+            media: None,
+            files: HashSet::new(),
         }
+    }
+
+    /// Look for media files in what is read from now on: `~/` under `home`, relative paths under `cwd`.
+    pub fn set_media(&mut self, home: PathBuf, cwd: Option<PathBuf>) {
+        self.media = Some((home, cwd));
+    }
+
+    /// The files the items listed (super::media::read_chunk's gate).
+    pub fn files(&self) -> &HashSet<PathBuf> {
+        &self.files
     }
 
     pub fn path(&self) -> &Path {
@@ -127,7 +143,9 @@ impl Tail {
         let len = file.metadata()?.len();
         let reset = !self.started || len < self.offset;
         if len < self.offset {
+            let media = self.media.take();
             *self = Tail::new(&self.session_id.clone(), &self.agent.clone(), self.path.clone());
+            self.media = media;
             // The old list is gone with the old file: send what the new one gives, even nothing.
             self.tasks.mark_changed();
         }
@@ -156,7 +174,12 @@ impl Tail {
                 fresh.pop_front();
             }
         }
-        let items: Vec<Value> = fresh.into_iter().map(|(id, seq, e)| messages::item(id, seq, &e)).collect();
+        let mut items: Vec<Value> = fresh.into_iter().map(|(id, seq, e)| messages::item(id, seq, &e)).collect();
+        if let Some((home, cwd)) = &self.media {
+            for item in &mut items {
+                super::media::attach(item, cwd.as_deref(), home, &mut self.files);
+            }
+        }
         for item in &items {
             self.backlog.push_back(item.clone());
             if self.backlog.len() > BACKLOG {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item, Session, ToViewer } from '../lib/protocol';
-import { CLOSE, Relay, type Conn } from '../lib/relay';
+import { CLOSE, Relay, type Conn, type FileSink } from '../lib/relay';
 
 class FakeConn implements Conn {
   sent: unknown[] = [];
@@ -1216,5 +1216,126 @@ describe('workspace management and listDir', () => {
     for (let i = 0; i < 3; i++) v.send(cmd(`l${i}`, 'listDir'));
     expect(p.conn.take()).toHaveLength(2);
     expect(v.conn.last()).toMatchObject({ id: 'l2', ok: false, error: expect.stringContaining('rate') });
+  });
+});
+
+describe('files', () => {
+  const FILE = { path: '/w/out/a.png', name: 'a.png', size: 5, kind: 'image' };
+  class Sink implements FileSink {
+    size: number | null = null;
+    chunks: Buffer[] = [];
+    ended = false;
+    failed: [number, string] | null = null;
+    release: (() => void) | null = null;
+    hold = false;
+    start(size: number) {
+      this.size = size;
+    }
+    write(buf: Buffer) {
+      this.chunks.push(buf);
+      if (!this.hold) return Promise.resolve();
+      return new Promise<void>((r) => (this.release = r));
+    }
+    end() {
+      this.ended = true;
+    }
+    fail(status: number, error: string) {
+      this.failed = [status, error];
+    }
+    get body() {
+      return Buffer.concat(this.chunks).toString();
+    }
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  function ready(files = true) {
+    const env = setup();
+    const p = connectProducer(env.relay);
+    if (files) p.send({ ...hello(), files: true });
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', items: [item(1, { files: [FILE] })] });
+    p.conn.take();
+    return { ...env, p };
+  }
+  const req = { producerId: 'dev1:env1', sessionId: 's1', path: FILE.path };
+  const chunk = (id: string, offset: number, data: string, size = 5) => ({ t: 'cmdResult', id, ok: true, data: { size, offset, data: Buffer.from(data).toString('base64') } });
+
+  it('pulls a listed file chunk by chunk, asking for the next once the last is written', async () => {
+    const { relay, p } = ready();
+    const sink = new Sink();
+    sink.hold = true;
+    relay.pullFile('user_a', req, sink);
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: 's1', action: 'file', path: FILE.path, offset: 0 }]);
+    p.send(chunk('r1', 0, 'abc'));
+    expect(sink.size).toBe(5);
+    await flush();
+    expect(p.conn.take()).toEqual([]);
+    sink.release?.();
+    await flush();
+    expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r2', sessionId: 's1', action: 'file', path: FILE.path, offset: 3 }]);
+    sink.hold = false;
+    p.send(chunk('r2', 3, 'de'));
+    await flush();
+    expect([sink.body, sink.ended, sink.failed]).toEqual(['abcde', true, null]);
+    expect(relay.stats().rooms).toBe(1);
+  });
+
+  it('only from a window that allows it, for a file an item lists', () => {
+    const off = ready(false);
+    const s1 = new Sink();
+    off.relay.pullFile('user_a', req, s1);
+    expect(s1.failed?.[0]).toBe(403);
+    const { relay, p } = ready();
+    const cases: [Partial<typeof req>, number][] = [[{ path: '/etc/passwd' }, 404], [{ sessionId: 'nope' }, 404], [{ producerId: 'x:y' }, 404]];
+    for (const [over, status] of cases) {
+      const s = new Sink();
+      relay.pullFile('user_a', { ...req, ...over }, s);
+      expect(s.failed?.[0]).toBe(status);
+    }
+    const other = new Sink();
+    relay.pullFile('user_b', req, other);
+    expect(other.failed?.[0]).toBe(404);
+    expect(p.conn.take()).toEqual([]);
+  });
+
+  it("maps the window's refusals and catches a file that changes or lies", async () => {
+    const { relay, p } = ready();
+    const refused = new Sink();
+    relay.pullFile('user_a', req, refused);
+    p.send({ t: 'cmdResult', id: 'r1', ok: false, error: 'too_large' });
+    expect(refused.failed).toEqual([413, 'too_large']);
+
+    const changed = new Sink();
+    relay.pullFile('user_a', req, changed);
+    p.send(chunk('r2', 0, 'abc'));
+    await flush();
+    p.send(chunk('r3', 3, 'de', 9));
+    expect(changed.failed?.[0]).toBe(502);
+
+    const long = new Sink();
+    relay.pullFile('user_a', req, long);
+    p.send(chunk('r4', 0, 'abcdefgh'));
+    expect(long.failed).toEqual([502, 'bad chunk']);
+  });
+
+  it('stops when the viewer leaves, the window goes offline or does not answer, and limits pulls at once', async () => {
+    const { relay, p, advance } = ready();
+    const left = new Sink();
+    const cancel = relay.pullFile('user_a', req, left);
+    cancel();
+    p.send(chunk('r1', 0, 'abc'));
+    await flush();
+    expect([left.chunks.length, left.failed, p.conn.take().length]).toEqual([0, null, 1]);
+
+    const sinks = [new Sink(), new Sink(), new Sink(), new Sink()];
+    for (const s of sinks) relay.pullFile('user_a', req, s);
+    expect(sinks[3].failed?.[0]).toBe(429);
+    advance(31_000);
+    relay.sweep();
+    expect(sinks[0].failed?.[0]).toBe(504);
+
+    const offline = new Sink();
+    relay.pullFile('user_a', req, offline);
+    p.link.onClose();
+    expect(offline.failed?.[0]).toBe(503);
   });
 });

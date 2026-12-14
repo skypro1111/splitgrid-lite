@@ -20,6 +20,7 @@ use crate::ui::px;
 pub struct RemoteDraft {
     pub stream: Option<bool>,
     pub control: Option<bool>,
+    pub files: Option<bool>,
     pub relay_url: Option<String>,
     pub(crate) relay_input: Option<Entity<InputState>>,
     _relay_sub: Option<Subscription>,
@@ -31,12 +32,12 @@ pub struct RemoteDraft {
 
 impl RemoteDraft {
     pub fn len(&self) -> usize {
-        [self.stream.is_some(), self.control.is_some(), self.relay_url.is_some(), self.launchers.is_some()].iter().filter(|b| **b).count()
+        [self.stream.is_some(), self.control.is_some(), self.files.is_some(), self.relay_url.is_some(), self.launchers.is_some()].iter().filter(|b| **b).count()
     }
 
     /// Drop the staged values (the field keeps its entity).
     pub fn clear(&mut self) {
-        (self.stream, self.control, self.relay_url, self.launchers) = (None, None, None, None);
+        (self.stream, self.control, self.files, self.relay_url, self.launchers) = (None, None, None, None, None);
     }
 }
 
@@ -57,6 +58,10 @@ impl AppView {
         let cfg = self.store.settings().remote;
         let env = cfg.env(&self.env_id);
         (env.stream, env.control, cfg.relay_url)
+    }
+
+    fn remote_saved_files(&self) -> bool {
+        self.store.settings().remote.env(&self.env_id).files
     }
 
     /// The saved launch commands (None: never set).
@@ -112,7 +117,7 @@ impl AppView {
         if d.len() == 0 {
             return;
         }
-        let (stream, control, url, launchers) = (d.stream.take(), d.control.take(), d.relay_url.take(), d.launchers.take());
+        let (stream, control, files, url, launchers) = (d.stream.take(), d.control.take(), d.files.take(), d.relay_url.take(), d.launchers.take());
         let env = self.env_id.clone();
         let saved = self.store.update_remote(|r| {
             if let Some(u) = url {
@@ -127,6 +132,9 @@ impl AppView {
             }
             if let Some(c) = control {
                 e.control = c;
+            }
+            if let Some(f) = files {
+                e.files = f;
             }
         });
         if let Err(e) = saved {
@@ -167,6 +175,8 @@ impl AppView {
         let d = &self.manager.remote;
         let stream = d.stream.unwrap_or(saved_stream);
         let control = d.control.unwrap_or(saved_control);
+        let saved_files = self.remote_saved_files();
+        let files = d.files.unwrap_or(saved_files);
         let url = d.relay_url.clone().unwrap_or(saved_url.clone());
         let r = &self.remote;
         let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
@@ -223,6 +233,18 @@ impl AppView {
             false,
             move |this, on, cx| {
                 stage_value(&mut this.manager.remote.control, on, &saved_control);
+                cx.notify();
+            },
+            cx,
+        )))
+        .child(div().mt(px(14.)).child(toggle(
+            "remote-files",
+            "Let the phone open files the agents name",
+            Some("Images, audio, video, PDF and office documents (up to 100 MB) whose path an agent wrote in a streamed session are sent to the phone when it asks. Nothing else on this Mac is read."),
+            files,
+            false,
+            move |this, on, cx| {
+                stage_value(&mut this.manager.remote.files, on, &saved_files);
                 cx.notify();
             },
             cx,

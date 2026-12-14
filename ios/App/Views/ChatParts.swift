@@ -59,6 +59,8 @@ struct MarkdownText: View {
 
 struct MessageRow: View, Equatable {
     let item: Item
+    /// The session the item is from, for opening the files it names.
+    var sel: Selection? = nil
 
     var body: some View {
         switch item.kind {
@@ -75,6 +77,7 @@ struct MessageRow: View, Equatable {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                files
                 time
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -82,9 +85,16 @@ struct MessageRow: View, Equatable {
         default:
             VStack(alignment: .leading, spacing: 3) {
                 MarkdownText(text: item.text ?? "")
+                files
                 time
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var files: some View {
+        if let f = item.files, !f.isEmpty {
+            FileChips(files: f, sel: sel).padding(.top, 4)
         }
     }
 

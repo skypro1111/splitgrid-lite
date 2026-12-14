@@ -64,7 +64,8 @@ Names (`envName`, workspace `name`, pane `title`) are display only; group by ids
 ```ts
 type Hello = { t: "hello"; v: 1; producerId: string; deviceId: string; deviceName: string;
                envId: string; envName: string; control: boolean /* window allows commands */;
-               launchers?: Launcher[] /* what `spawn` may start; absent: none */ };
+               launchers?: Launcher[] /* what `spawn` may start; absent: none */;
+               files?: true /* viewers may open the files items list (see Files) */ };
 type Launcher = { cmd: string; agent?: "claude" | "antigravity" | "codex" | string };  // e.g. { cmd: "ccc", agent: "claude" }
 
 type Tree = { t: "tree"; workspaces: Workspace[] };          // full snapshot; on connect and on any change
@@ -112,7 +113,9 @@ type Item = {
   tool?: { name: string; summary: string; input?: unknown };   // tool_call
   callId?: string;                                             // tool_call / tool_result pairing
   isError?: boolean;                                           // tool_result
+  files?: ItemFile[];                                          // user/assistant: media files the text names (≤20)
 };
+type ItemFile = { path: string /* canonical, on the Mac */; name: string; size: number; kind: "image" | "audio" | "video" | "document" | string };
 
 type Commands = { t: "commands"; sessionId: string; commands: SlashCommand[];   // the session's slash commands
                   resumable?: Resumable[] };                  // Claude Code: earlier sessions `/resume <id>` can open
@@ -124,7 +127,8 @@ type SlashCommand = { name: string;                            // without the sl
 type Gone = { t: "gone"; sessionId: string };                  // session no longer shown (pane closed, etc.)
 type Control = { t: "control"; control: boolean };             // the window's "allow control" switch changed
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
-                   data?: DirListing | { workspaceId: string } };  // listDir's listing; wsCreate's new workspace
+                   data?: DirListing | { workspaceId: string } | FileChunk };  // listDir's listing; wsCreate's new workspace; a file chunk
+type FileChunk = { size: number; offset: number; data: string /* base64, ≤256 KiB raw */ };
 type DirListing = { path: string; parent?: string; home: string; dirs: string[] /* names, sorted, ≤1000 */; truncated?: true };
 ```
 
@@ -185,7 +189,8 @@ type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: st
          | { t: "cmd"; id: string; sessionId: ""; action: "wsFolder"; workspaceId: string; cwd: string }
          | { t: "cmd"; id: string; sessionId: ""; action: "wsClose"; workspaceId: string }
          | { t: "cmd"; id: string; sessionId: ""; action: "wsActivate"; workspaceId: string }
-         | { t: "cmd"; id: string; sessionId: ""; action: "listDir"; path?: string };
+         | { t: "cmd"; id: string; sessionId: ""; action: "listDir"; path?: string }
+         | { t: "cmd"; id: string; sessionId: string; action: "file"; path: string; offset: number };  // relay's own, see Files
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
@@ -261,6 +266,32 @@ follows the resumed session from its hooks.
 
 Lite reads the permission options from the pane's screen (the numbered rows under "Do you want to proceed?");
 without them the web offers Yes (1) and No (Esc).
+
+## Files
+
+Viewers can open the media files an agent named (images, audio, video, PDF and office documents, up to 100 MB),
+read from the Mac on demand. Off unless the window's Settings → Remote "Let the phone open files the agents name"
+is on; then its `hello` says `files: true`.
+
+- **Listing (Lite).** When an item is made from a user or assistant message, Lite looks in its text for paths
+  (markdown link targets, code spans, bare words; `~/…`, `file://…` with `%` escapes, or relative to the session's
+  `cwd`), resolves them, and lists as `files` those that are existing regular files, not dotfiles, with one of
+  the extensions png jpg jpeg gif heic heif webp tif tiff bmp, mp3 m4a aac wav aif aiff caf flac, mp4 m4v mov 3gp,
+  pdf rtf doc docx xls xlsx ppt pptx key pages numbers usdz (judged after following links). Text, code, HTML, SVG
+  and extensionless files are never listed. Lite lists files whatever the switch says; it reads them only with it on.
+- **Fetching (viewer → relay).** `GET /api/file?producer=<producerId>&session=<sessionId>&path=<ItemFile.path>`
+  with `Authorization: Bearer <token>` (native viewers only; a request without the header is a 401, so the web
+  page's cookie never fetches files). The answer is the file as `application/octet-stream`, `attachment`, with
+  `Content-Length`; errors are JSON `{ error }` with 401, 403 (switch off), 404 (unknown window, session or file),
+  413 (over 100 MB), 429 (more than 3 files at once per user), 502/503/504 (the window refused, went offline or
+  didn't answer in 30 s). A failure after the headers ends the body short of `Content-Length`.
+- **Pulling (relay → Lite).** Only for a main session of a window whose hello said `files`, and a `path` that an
+  item the relay holds for that session lists. The relay sends `cmd` `file` with the next `offset` and asks for the
+  following chunk only once the last one is written to the viewer; Lite answers each with `cmdResult` carrying a
+  `FileChunk` (`size` the whole file's, the same in every chunk), or `ok:false` with `files_disabled`,
+  `unknown_session`, `unknown_file`, `too_large`, `bad_offset` or `unreadable`. Lite reads it on the producer
+  thread and checks every chunk again: the switch, a published main session, the path among those its items
+  listed, still the same canonical path, an allowed kind, at most 100 MB. These results never reach viewers.
 
 ## Viewer ↔ relay
 

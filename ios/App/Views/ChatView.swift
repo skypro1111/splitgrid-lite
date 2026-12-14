@@ -1,3 +1,4 @@
+import QuickLook
 import SplitGridKit
 import SwiftUI
 
@@ -18,6 +19,8 @@ struct ChatView: View {
         }
         // Inside a session the tabs give the screen to the chat and the composer (AppModel.tabBarHidden).
         .toolbar(model.tabBarHidden ? .hidden : .visible, for: .tabBar)
+        // A file a message names, once fetched (FileViews.swift).
+        .quickLookPreview(Bindable(model.files).preview)
     }
 }
 
@@ -75,7 +78,7 @@ struct ChatBody: View {
                     }
                     ForEach(rows) { row in
                         switch row {
-                        case .message(let it): MessageRow(item: it).equatable()
+                        case .message(let it): MessageRow(item: it, sel: sel).equatable()
                         case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
                         }
                     }
