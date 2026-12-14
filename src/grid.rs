@@ -539,6 +539,7 @@ impl AppView {
             .child(div().flex_1().min_w_0().truncate().text_size(px(10.)).text_color(TEXT_MUTED).child(subtitle))
             .children(self.render_collapsed_chips(ws, id, cx))
             .children(self.render_resume_button(content, process.as_ref(), &pid, cx))
+            .children(self.render_handoff_button(&pid, cx))
             .when(ssh, |d| {
                 let rid = pid.clone();
                 d.child(
@@ -698,6 +699,47 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.resume_agent_session(&id, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// "⇢ Claude" in an Antigravity terminal's header: continue its conversation in Claude Code (agent::handoff).
+    /// It reads "Handing over…" while Sonnet writes the hand-over, and "Hand-over failed" (the reason in its
+    /// tooltip, a click tries again) when that went wrong.
+    fn render_handoff_button(&self, pid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::agent::handoff::Handoff;
+        self.agy_session(pid)?;
+        let state = self.handoffs.get(pid).cloned();
+        let (label, tip) = match &state {
+            None => (
+                "⇢ Claude",
+                "Continue this Antigravity conversation in Claude Code: Claude Sonnet writes a hand-over from it (about a minute), then Claude Code starts beside this pane and reads it".to_owned(),
+            ),
+            Some(Handoff::Running) => ("Handing over…", "Claude Sonnet is writing the hand-over".to_owned()),
+            Some(Handoff::Failed(e)) => ("Hand-over failed", format!("{e}\n\nClick to try again")),
+        };
+        let running = state == Some(Handoff::Running);
+        let failed = matches!(state, Some(Handoff::Failed(_)));
+        let id = pid.to_owned();
+        Some(
+            div()
+                .id(SharedString::from(format!("handoff-{pid}")))
+                .flex_none()
+                .px(px(7.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border())
+                .text_size(px(10.))
+                .text_color(if failed { ACCENT_RED } else { TEXT_MUTED })
+                .when(!running, |d| d.cursor_pointer().hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY)))
+                .child(label)
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.handoff_to_claude(&id, window, cx);
                 }))
                 .into_any_element(),
         )

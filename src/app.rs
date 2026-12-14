@@ -247,6 +247,8 @@ pub struct AppView {
     pub(crate) renaming: Option<Renaming>,
     /// Agent sessions seen to be one-shot runs (`claude -p`), never offered for resume.
     pub(crate) one_shot_sessions: std::collections::HashSet<String>,
+    /// Antigravity conversations being handed over to Claude Code, or whose hand-over failed, by pane.
+    pub(crate) handoffs: HashMap<String, crate::agent::handoff::Handoff>,
     /// The notes text last pushed into the textarea, to tell its own edits from ours.
     notes_shown: String,
     _subscriptions: Vec<Subscription>,
@@ -449,6 +451,7 @@ impl AppView {
             rename_input,
             renaming: None,
             one_shot_sessions: Default::default(),
+            handoffs: Default::default(),
             notes_shown: String::new(),
             _subscriptions: subscriptions,
             _poll: poll,

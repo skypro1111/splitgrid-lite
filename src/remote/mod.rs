@@ -845,7 +845,7 @@ impl AppView {
     /// Type `launcher` and Enter into a new pane once its shell is ready: its screen shows something (the prompt)
     /// and stayed the same for one look, or [`SHELL_READY_WAIT`] passed. Typed as the Resume button types its
     /// line, so the pane learns the launcher (agentResume) from it. Stops if the pane closes first.
-    fn remote_type_launcher(&self, pane_id: String, launcher: String, cx: &mut Context<Self>) {
+    pub(crate) fn remote_type_launcher(&self, pane_id: String, launcher: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let mut last: Option<String> = None;

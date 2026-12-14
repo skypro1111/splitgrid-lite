@@ -479,12 +479,16 @@ fn env_strips_splitgrid_and_session_markers() {
         ("splitgrid_lower", "y"),
         ("CLAUDECODE", "1"),
         ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("CLAUDE_CODE_SESSION_ID", "s"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", "/s"),
+        ("CLAUDE_CODE_CHILD_SESSION", "1"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
     ]
     .map(|(k, v)| (k.to_string(), v.to_string()));
     let env: Vec<String> = distill_env(base).into_iter().map(|(k, _)| k).collect();
     assert_eq!(
         env,
-        vec!["PATH", "HOME", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"]
+        vec!["PATH", "HOME", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK"]
     );
 }
 

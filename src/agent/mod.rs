@@ -14,6 +14,7 @@ pub mod browser_cmd;
 pub mod ext_channel;
 pub mod ext_protocol;
 pub mod ext_route;
+pub mod handoff;
 pub mod history_cmd;
 pub mod install;
 pub mod limit;
