@@ -22,15 +22,16 @@ const MAX_PER_ITEM: usize = 20;
 /// Most files a session's list remembers.
 const MAX_KNOWN: usize = 10_000;
 
-/// The kind of a file the phone may open, by its extension; None: never sent. Plain text, code, HTML, SVG and
-/// anything without an extension stay out (a `.env` or a key file must not leave the Mac because a path was named).
+/// The kind of a file the phone may open, by its extension; None: never sent. Plain text, code, HTML, SVG, `.key`
+/// (Keynote, but also the usual name of a private key) and anything without an extension stay out: a `.env` or a
+/// key file must not leave the Mac because a path was named.
 pub fn kind_of(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "heic" | "heif" | "webp" | "tif" | "tiff" | "bmp" => "image",
         "mp3" | "m4a" | "aac" | "wav" | "aif" | "aiff" | "caf" | "flac" => "audio",
         "mp4" | "m4v" | "mov" | "3gp" => "video",
-        "pdf" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "key" | "pages" | "numbers" | "usdz" => "document",
+        "pdf" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pages" | "numbers" | "usdz" => "document",
         _ => return None,
     })
 }

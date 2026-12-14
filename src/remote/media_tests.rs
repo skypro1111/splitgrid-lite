@@ -17,7 +17,7 @@ fn kinds_by_extension() {
     assert_eq!(kind_of(Path::new("x.mov")), Some("video"));
     assert_eq!(kind_of(Path::new("x.m4a")), Some("audio"));
     assert_eq!(kind_of(Path::new("x.pdf")), Some("document"));
-    for no in ["x.txt", "x.svg", "x.html", ".env", "id_rsa", "x.json", "x.md"] {
+    for no in ["x.txt", "x.svg", "x.html", ".env", "id_rsa", "x.json", "x.md", "server.key"] {
         assert_eq!(kind_of(Path::new(no)), None, "{no}");
     }
 }

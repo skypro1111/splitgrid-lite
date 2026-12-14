@@ -277,8 +277,9 @@ is on; then its `hello` says `files: true`.
   (markdown link targets, code spans, bare words; `~/…`, `file://…` with `%` escapes, or relative to the session's
   `cwd`), resolves them, and lists as `files` those that are existing regular files, not dotfiles, with one of
   the extensions png jpg jpeg gif heic heif webp tif tiff bmp, mp3 m4a aac wav aif aiff caf flac, mp4 m4v mov 3gp,
-  pdf rtf doc docx xls xlsx ppt pptx key pages numbers usdz (judged after following links). Text, code, HTML, SVG
-  and extensionless files are never listed. Lite lists files whatever the switch says; it reads them only with it on.
+  pdf rtf doc docx xls xlsx ppt pptx pages numbers usdz (judged after following links). Text, code, HTML, SVG,
+  `.key` (also a private key's usual name) and extensionless files are never listed. Lite lists files
+  whatever the switch says; it reads them only with it on.
 - **Fetching (viewer → relay).** `GET /api/file?producer=<producerId>&session=<sessionId>&path=<ItemFile.path>`
   with `Authorization: Bearer <token>` (native viewers only; a request without the header is a 401, so the web
   page's cookie never fetches files). The answer is the file as `application/octet-stream`, `attachment`, with
