@@ -1,0 +1,13 @@
+[package]
+name = "sg-editor"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "The text-editor model of the Code pane: buffer, selections, edits, undo, movement, find, folding and display rows. No GPUI."
+
+[dependencies]
+# Exactly the ropey gpui-component's SyntaxHighlighter takes, with the same features, so the view can hand it our Rope.
+ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
+unicode-segmentation = "1"
+regex = "1"

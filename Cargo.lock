@@ -8441,6 +8441,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg-editor"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "ropey",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "sg-history"
 version = "0.1.0"
 dependencies = [
