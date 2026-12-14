@@ -63,6 +63,10 @@ describe('alertText', () => {
     expect(t).toMatchObject({ title: 'Claude Code · Finished', urgent: false });
     expect(t.body).toBe('Fix CI\nDone\n\nFixed two tests in retry.rs, see the PR.\n\ncargo test');
     const long = alertText({ kind: 'finished' }, ctx({}, 'x'.repeat(5000)), 'p');
+    // A huge reply full of unclosed marks is cut before any of it is parsed.
+    const t0 = performance.now();
+    alertText({ kind: 'finished' }, ctx({}, `${'**['.repeat(200_000)}${' \n'.repeat(100_000)}`), 'p');
+    expect(performance.now() - t0).toBeLessThan(200);
     expect(long.body.length).toBeLessThanOrEqual(BODY_MAX);
     const bare = alertText({ kind: 'waiting' }, { ...ctx({ agent: 'antigravity' }), windowName: '', workspaceName: '' }, 'p');
     expect(bare).toMatchObject({ body: 'Antigravity session', subtitle: '', group: 'SplitGrid' });

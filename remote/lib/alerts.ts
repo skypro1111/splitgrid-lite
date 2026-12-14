@@ -62,12 +62,17 @@ export interface AlertText {
 export const BODY_MAX = 1200;
 
 /** Markdown as plain text for a notification: no fences, emphasis marks, heading marks or link targets. */
+/** Only this much of a message is looked at (a push shows far less): bounds the work on a huge reply. */
+const SCAN_MAX = 4 * BODY_MAX;
+
 export function plainText(md: string): string {
   return md
-    .replace(/^\s*```[^\n]*$/gm, '')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .slice(0, SCAN_MAX)
+    .replace(/^[ \t]*```[^\n]*$/gm, '')
+    .replace(/^#{1,6}[ \t]+/gm, '')
+    .replace(/!?\[([^\]\n]{0,500})\]\([^)\n]{0,2000}\)/g, '$1')
+    .replace(/\*\*([^*\n]{1,500})\*\*/g, '$1')
+    .replace(/__([^_\n]{1,500})__/g, '$1')
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(/[ \t]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
