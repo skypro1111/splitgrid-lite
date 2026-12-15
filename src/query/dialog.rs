@@ -309,7 +309,7 @@ impl Render for ConnectionDialog {
                     .child(div().flex_1())
                     .child(ui::button("cancel", "Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Cancel))))
                     .child(ui::button("save", if self.editing.is_some() { "Save Changes" } else { "Save" }).on_click(cx.listener(|this, _, _, cx| this.save(false, cx))))
-                    .child(ui::primary(ui::button("connect", "Connect")).on_click(cx.listener(|this, _, _, cx| this.save(true, cx)))),
+                    .child(ui::primary_button("connect", "Connect").on_click(cx.listener(|this, _, _, cx| this.save(true, cx)))),
             )
     }
 }

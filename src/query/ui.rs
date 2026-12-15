@@ -22,6 +22,15 @@ pub fn lucide(name: &str, size: f32, color: Rgba) -> Svg {
 
 /// .sql-btn: a bordered text button, optionally with an icon; `primary` fills it with the accent.
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base_button(id, label).hover(|d| d.bg(bg_hover()))
+}
+
+/// A button filled with the accent. (Its own hover: an element takes one hover style, a second panics in debug.)
+pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base_button(id, label).bg(ACCENT).border_color(ACCENT).text_color(hex(0xffffff)).hover(|d| d.opacity(0.9))
+}
+
+fn base_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(24.))
@@ -37,12 +46,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
         .text_size(px(11.))
         .text_color(TEXT_PRIMARY)
         .cursor_pointer()
-        .hover(|d| d.bg(bg_hover()))
         .child(label.into())
-}
-
-pub fn primary(b: Stateful<Div>) -> Stateful<Div> {
-    b.bg(ACCENT).border_color(ACCENT).text_color(hex(0xffffff)).hover(|d| d.opacity(0.9))
 }
 
 pub fn disabled(b: Stateful<Div>, off: bool) -> Stateful<Div> {

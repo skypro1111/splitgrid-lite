@@ -53,7 +53,7 @@ impl SqlPane {
                 .flex_col()
                 .gap(px(8.))
                 .child(muted("No saved database connections yet."))
-                .child(div().flex().child(ui::primary(ui::button("sql-new-conn", "+ New connection")).on_click(cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)))))
+                .child(div().flex().child(ui::primary_button("sql-new-conn", "+ New connection").on_click(cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)))))
                 .into_any_element()
         } else if rows.is_empty() {
             div().p(px(10.)).child(muted("Nothing loaded matches (only opened databases are searched).")).into_any_element()
@@ -104,7 +104,7 @@ impl SqlPane {
                         .id("sql-tree-find-close")
                         .flex_none()
                         .cursor_pointer()
-                        .child(ui::lucide("x", 12., TEXT_MUTED))
+                        .child(svg().path(crate::assets::icon("light-close")).size(px(10.)).text_color(TEXT_MUTED))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_find(cx);
                             this.tree_focus.focus(window, cx);

@@ -667,7 +667,7 @@ impl SqlPane {
                         .child(ui::field(input, false, window, cx))
                         .child(actions(vec![
                             ui::button("sql-pw-cancel", "Cancel").on_click(Self::close_modal(cx)).into_any_element(),
-                            ui::primary(ui::button("sql-pw-ok", "Connect"))
+                            ui::primary_button("sql-pw-ok", "Connect")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let typed = input1.read(cx).value().to_string();
                                     this.submit_password(id1.clone(), db1.clone(), typed, window, cx)
@@ -708,7 +708,7 @@ impl SqlPane {
                     }))
                     .child(actions(vec![
                         ui::button("sql-params-cancel", "Cancel").on_click(Self::close_modal(cx)).into_any_element(),
-                        ui::primary(ui::button("sql-params-run", "Run")).on_click(cx.listener(|this, _, _, cx| this.submit_params(cx))).into_any_element(),
+                        ui::primary_button("sql-params-run", "Run").on_click(cx.listener(|this, _, _, cx| this.submit_params(cx))).into_any_element(),
                     ])),
             ),
             Modal::Preview { tab, sql } => {
@@ -743,7 +743,7 @@ impl SqlPane {
                                 })
                                 .into_any_element(),
                             ui::button("sql-preview-close", "Close").on_click(Self::close_modal(cx)).into_any_element(),
-                            ui::primary(ui::button("sql-preview-submit", "Submit")).on_click(cx.listener(move |this, _, _, cx| this.submit_edits(tab, cx))).into_any_element(),
+                            ui::primary_button("sql-preview-submit", "Submit").on_click(cx.listener(move |this, _, _, cx| this.submit_edits(tab, cx))).into_any_element(),
                         ])),
                 )
             }
@@ -761,7 +761,7 @@ impl SqlPane {
                         .child(actions(vec![
                             ui::button("sql-tx-cancel", "Cancel").on_click(cx.listener(move |this, _, window, cx| this.settle_tx(None, a1.clone(), window, cx))).into_any_element(),
                             ui::button("sql-tx-rollback", "Rollback").on_click(cx.listener(move |this, _, window, cx| this.settle_tx(Some(false), a2.clone(), window, cx))).into_any_element(),
-                            ui::primary(ui::button("sql-tx-commit", "Commit")).on_click(cx.listener(move |this, _, window, cx| this.settle_tx(Some(true), a3.clone(), window, cx))).into_any_element(),
+                            ui::primary_button("sql-tx-commit", "Commit").on_click(cx.listener(move |this, _, window, cx| this.settle_tx(Some(true), a3.clone(), window, cx))).into_any_element(),
                         ])),
                 )
             }
