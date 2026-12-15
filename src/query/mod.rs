@@ -802,7 +802,20 @@ impl SqlPane {
             _ => return,
         };
         let sql = running.job.sql.clone();
-        let grid = cx.new(|cx| ResultGrid::new(columns, cx));
+        let (dialect, pane) = (self.dialect(), cx.entity().downgrade());
+        let grid = cx.new(|cx| {
+            let mut g = ResultGrid::new(columns, cx);
+            g.set_dialect(dialect);
+            // ⇧↩, the menu, or ↩ on JSON / long text: show the value panel (it follows the selected cell).
+            g.on_open_value(move |_, cx| {
+                pane.update(cx, |p, cx| {
+                    p.value_panel = true;
+                    cx.notify();
+                })
+                .ok();
+            });
+            g
+        });
         let id = match purpose {
             Purpose::Browse { tab } => {
                 let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
