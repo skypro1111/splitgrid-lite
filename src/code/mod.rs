@@ -13,7 +13,7 @@ pub fn is_code(content: &crate::model::workspace::ContainerContent) -> bool {
     content.extra_str(ENGINE_KEY).as_deref() == Some(ENGINE)
 }
 
-/// Whether the pane picker offers "Code": only with `SPLITGRID_DEBUG_CODE_PANE=1` until the pane is finished.
+/// Whether the pane picker offers "Code" (beside the pane it is built next to): yes, unless `SPLITGRID_DEBUG_CODE_PANE=0`.
 pub fn offered() -> bool {
-    std::env::var("SPLITGRID_DEBUG_CODE_PANE").is_ok_and(|v| v == "1")
+    std::env::var("SPLITGRID_DEBUG_CODE_PANE").map_or(true, |v| v != "0")
 }

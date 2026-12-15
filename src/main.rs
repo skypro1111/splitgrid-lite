@@ -35,6 +35,7 @@ mod sftp_sync;
 mod sidebar;
 mod sidebar_sort;
 mod single_instance;
+mod query;
 mod sql_pane;
 mod ssh;
 mod ssh_prompt;
@@ -159,6 +160,7 @@ fn main() {
         ide::bind_keys(cx);
         code::bind_keys(cx);
         sql_pane::bind_keys(cx);
+        query::bind_keys(cx);
         browser::bind_keys(cx);
         // The focus-mode shortcut the user picked (Settings → Shortcuts), over the default.
         app_settings::apply_focus_hotkey(&store.app_settings(), cx);

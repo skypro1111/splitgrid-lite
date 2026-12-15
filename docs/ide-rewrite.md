@@ -26,8 +26,8 @@ work and multi-selection, inline create plus drag-and-drop, natural sort plus fi
   Closing a dirty tab saves it. Files changed on disk reload unless they have edits. The `IdeState` and
   `TabState` JSON stay as they are.
 - **Nothing in `src/ide/` changes**, nor do the other users of gpui-component's `Editor` (`sftp_pane.rs`
-  RemoteEditor, `sql_pane`). Until the new pane works end to end, its picker entry shows only with
-  `SPLITGRID_DEBUG_CODE_PANE=1`.
+  RemoteEditor, `sql_pane`). Its picker entry shows by default since 2026-12-15 (the user asked for a build to try);
+  `SPLITGRID_DEBUG_CODE_PANE=0` hides it.
 - Syntax highlighting reuses gpui-component's `SyntaxHighlighter`. It is incremental, takes `InputEdit`s and a
   parse timeout, and is driven with `gpui_kit::component::input::Rope` (ropey 2).
 - Hand-formatted at about 160 columns; never run `cargo fmt`.
