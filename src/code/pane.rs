@@ -92,23 +92,35 @@ fn load(path: &Path, parse: bool) -> Result<Loaded, String> {
 }
 
 /// Writes the buffer (with its line ending) through a temporary file renamed over the target, so a failed
-/// write never leaves half a file. A symlink is followed and the file's permissions are kept.
+/// write never leaves half a file. A symlink at the target is followed and the file's permissions are kept.
+/// The temporary file gets a random name and is created exclusively (never through a planted symlink or over
+/// an existing file), with the target's mode from the start (0600 for a new file).
 fn write_file(path: &Path, buf: &sg_editor::Buffer) -> std::io::Result<()> {
     use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target.parent().unwrap_or(Path::new("."));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.sg-save-{}", std::process::id()));
+    let mode = std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    let (tmp, file) = {
+        let mut attempt = 0;
+        loop {
+            let tmp = dir.join(format!(".{name}.sg-save-{:016x}", rand::random::<u64>()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&tmp) {
+                Ok(f) => break (tmp, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => attempt += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let res = (|| {
-        let file = std::fs::File::create(&tmp)?;
+        // The umask may have narrowed the mode at creation.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
         buf.write_to(&mut w)?;
         w.flush()?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
         std::fs::rename(&tmp, &target)
     })();
     if res.is_err() {
@@ -1664,7 +1676,7 @@ mod load_tests {
     use super::{Loaded, NO_WRAP_BYTES, NO_WRAP_LINE, READONLY_LINE, load, write_file};
 
     fn loaded(text: &str) -> Loaded {
-        let dir = std::env::temp_dir().join(format!("sg-ide-load-{}-{}", std::process::id(), text.len()));
+        let dir = std::env::temp_dir().join(format!("sg-code-load-{}-{}", std::process::id(), text.len()));
         std::fs::write(&dir, text).unwrap();
         let l = load(&dir, false).unwrap();
         let _ = std::fs::remove_file(&dir);
@@ -1686,6 +1698,29 @@ mod load_tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
+    }
+
+    #[test]
+    fn saving_creates_a_private_temp_file_that_follows_no_planted_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "keep me").unwrap();
+        let target = dir.path().join("notes.txt");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Links planted at the names the old scheme used, and a plain file in the way.
+        std::os::unix::fs::symlink(&secret, dir.path().join(format!(".notes.txt.sg-save-{}", std::process::id()))).unwrap();
+        std::fs::write(dir.path().join(".notes.txt.tmp"), "other").unwrap();
+        write_file(&target, &sg_editor::Buffer::new("new")).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep me", "the planted link was not followed");
+        assert_eq!(std::fs::read_to_string(dir.path().join(".notes.txt.tmp")).unwrap(), "other");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600, "a 0600 file stays 0600");
+        let fresh = dir.path().join("fresh.txt");
+        write_file(&fresh, &sg_editor::Buffer::new("x")).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600, "a new file is private");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5, "no temporary file is left");
     }
 
     #[test]
