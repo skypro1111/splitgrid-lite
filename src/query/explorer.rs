@@ -419,6 +419,8 @@ impl SqlPane {
         self.queue.clear();
         self.tx.open = false;
         self.agent_settle();
+        // A COMMIT / ROLLBACK being waited on won't be heard of any more.
+        self.abort_settle("the work on the session was stopped");
     }
 
     /// No active connection: the console waits for one.
@@ -501,6 +503,7 @@ impl SqlPane {
             self.running = None;
             self.tx.open = false;
             self.agent_settle();
+            self.abort_settle("the session changed");
             self.session = session.clone();
             if let Some(s) = &session {
                 self.completion.dialect.set(s.dialect);

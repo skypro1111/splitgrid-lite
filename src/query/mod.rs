@@ -132,6 +132,26 @@ struct Pending {
     mode: RunMode,
 }
 
+/// A COMMIT / ROLLBACK queued to settle the open transaction; what waits on it hears how it went.
+struct Settling {
+    batch: u64,
+    /// The session the transaction is open on (dropped when settling fails, so the server rolls it back).
+    session: Rc<Session>,
+    done: futures::channel::oneshot::Sender<Result<(), String>>,
+}
+
+impl Settling {
+    /// Whether a finished job is the settling statement.
+    fn is_settled_by<P>(&self, batch: u64, kind: &Kind<P>) -> bool {
+        settles(self.batch, batch, kind)
+    }
+}
+
+/// Whether a finished job (`batch`, `kind`) is the COMMIT / ROLLBACK queued as batch `settling`.
+fn settles<P>(settling: u64, batch: u64, kind: &Kind<P>) -> bool {
+    batch == settling && matches!(kind, Kind::Commit | Kind::Rollback)
+}
+
 /// What to do once the open transaction is settled.
 #[derive(Clone, Debug, PartialEq)]
 enum AfterTx {
@@ -302,6 +322,8 @@ pub struct SqlPane {
     /// Debounced persistence of SQL console edits so typing doesn't trigger
     /// root `AppView::changed()` + full tree rebuilds on every keystroke.
     persist_task: Option<Task<()>>,
+    /// The open transaction is being settled before an [`AfterTx`] runs.
+    settling: Option<Settling>,
     _subs: Vec<Subscription>,
 }
 
@@ -396,6 +418,7 @@ impl SqlPane {
             value_editor: None,
             agent_waits: HashMap::new(),
             persist_task: None,
+            settling: None,
             _subs: subs,
         };
         // Restored: reconnect the active connection (to the database it was on).
@@ -479,9 +502,78 @@ impl SqlPane {
             cx.notify();
             return;
         };
-        self.end_tx(commit, cx);
-        // Settled once the queue drains (the COMMIT is let through); closing drops the session either way.
-        self.tx.open = false;
+        let Some(session) = self.session.clone().filter(|_| self.tx.open) else {
+            // Nothing open (any more): nothing to settle.
+            self.after_tx(after, window, cx);
+            return;
+        };
+        // The action waits for the COMMIT / ROLLBACK to complete; `Tx` closes the transaction when it does.
+        if self.settling.is_some() {
+            // One is under way; its action runs when it completes.
+            cx.notify();
+            return;
+        }
+        let (done, outcome) = futures::channel::oneshot::channel();
+        let batch = self.queue.new_batch();
+        self.settling = Some(Settling { batch, session: session.clone(), done });
+        let (sql, kind) = if commit { (run::COMMIT, Kind::Commit) } else { (run::ROLLBACK, Kind::Rollback) };
+        self.queue.push(batch, sql, Vec::new(), kind);
+        self.pump(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome.await.unwrap_or_else(|_| Err("the transaction was not settled".into()));
+            let _ = this.update_in(cx, |this, window, cx| this.after_settle(result, &session, after, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The settling statement can no longer run (the session went, the queue was dropped): it failed.
+    pub(super) fn abort_settle(&mut self, why: &str) {
+        if let Some(s) = self.settling.take() {
+            let _ = s.done.send(Err(why.to_owned()));
+        }
+    }
+
+    /// The COMMIT / ROLLBACK completed (or not): on failure the session is dropped, so the server rolls the
+    /// transaction back instead of it being reused; then the waiting action runs.
+    fn after_settle(&mut self, result: Result<(), String>, session: &Rc<Session>, after: AfterTx, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(msg) = result {
+            log::warn!("sql: settling the transaction failed: {msg}");
+            self.log(
+                "Settling the transaction".into(),
+                Err(format!("{msg}. The session was closed, so the server rolls the transaction back; nothing of it was committed.")),
+                None,
+            );
+            self.active = None;
+            self.drop_session(session, cx);
+        }
+        if self.tx.open {
+            // Still open (the settle didn't close it): don't act as if it were settled.
+            cx.notify();
+            return;
+        }
+        self.after_tx(after, window, cx);
+    }
+
+    /// Drop the session a failed settle left a transaction open on (its database shows "Not connected").
+    fn drop_session(&mut self, session: &Rc<Session>, cx: &mut Context<Self>) {
+        let key = self.sessions.iter().find(|(_, s)| Rc::ptr_eq(s, session)).map(|(k, _)| k.clone());
+        if let Some((id, db)) = key {
+            self.sessions.remove(&(id.clone(), db.clone()));
+            if let Some(e) = self.forest.conn_mut(&id) {
+                e.dbs.remove(&db);
+            }
+        }
+        if self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, session)) {
+            self.queue.clear();
+            self.running = None;
+            self.session = None;
+            self.tx.open = false;
+        }
+        self.after_change(cx);
+    }
+
+    fn after_tx(&mut self, after: AfterTx, window: &mut Window, cx: &mut Context<Self>) {
         match after {
             AfterTx::ClosePane => cx.emit(SqlEvent::Close),
             AfterTx::Disconnect(id) => self.disconnect_conn(&id, cx),
@@ -646,9 +738,12 @@ impl SqlPane {
         let Some(session) = self.session.clone() else {
             self.queue.clear();
             self.agent_settle();
+            self.abort_settle("the session is gone");
             return;
         };
         let Some(job) = self.queue.next(&self.tx, session.dialect) else {
+            // Drained without the settling statement finishing: it was dropped.
+            self.abort_settle("the COMMIT / ROLLBACK did not run");
             self.running_mark.clear(cx);
             cx.notify();
             return;
@@ -782,6 +877,14 @@ impl SqlPane {
         let Job { batch, sql, kind, .. } = running.job;
         let tab = running.tab;
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let settled = self.settling.take_if(|s| s.is_settled_by(batch, &kind));
+        let settling_failed = settled.is_some() && error.is_some();
+        if let Some(s) = settled {
+            let outcome = error.clone().map_or(Ok(()), Err);
+            // A settle on a session that has since been replaced settled nothing here.
+            let outcome = if self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &s.session)) { outcome } else { Err("the session changed while settling".into()) };
+            let _ = s.done.send(outcome);
+        }
         self.agent_record(batch, &kind, &sql, tab, running.rows, running.affected, running.capped, ms, error, cx);
         match result {
             Ok(()) => {
@@ -844,7 +947,8 @@ impl SqlPane {
                     g.error = Some(msg.clone());
                 }
                 // A failed statement still runs inside an open transaction (Postgres aborts it).
-                if self.queue.fail(batch) && self.tx.open {
+                // (Not after a failed settle: its session is dropped instead.)
+                if self.queue.fail(batch) && self.tx.open && !settling_failed {
                     let b = self.queue.new_batch();
                     self.queue.push(b, run::ROLLBACK, Vec::new(), Kind::Rollback);
                 }
@@ -1281,6 +1385,15 @@ mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
     use super::{data_view_source, first_line, param_value, references, same_origin, value_text};
     use sql_core::{Catalog, ColumnInfo, ForeignKey, Schema, Table, TableRef, Value};
+
+    #[test]
+    fn only_the_settling_statement_settles() {
+        use super::{Kind, settles};
+        assert!(settles(7, 7, &Kind::<()>::Commit));
+        assert!(settles(7, 7, &Kind::<()>::Rollback));
+        assert!(!settles(7, 6, &Kind::<()>::Commit), "another batch's COMMIT");
+        assert!(!settles(7, 7, &Kind::Run(())), "a statement of the same batch");
+    }
 
     #[test]
     fn tabs_run_only_on_the_database_they_came_from() {
