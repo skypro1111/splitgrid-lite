@@ -1,6 +1,6 @@
-//! Drawing the database explorer (ConnectionTree.tsx): a header with New
-//! connection and Refresh, the filter field, and the virtual list of rows —
-//! plus the connection and database context menus.
+//! Drawing the database explorer in the Code pane's explorer style: a header with New connection and Refresh,
+//! the find field while finding, and the virtual list of rows (chevrons, indent guides, an icon per kind,
+//! matched characters marked) — plus the connection and database context menus.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -24,6 +24,10 @@ const COLUMN: Rgba = hex(0x9cdcfe);
 const INDEX: Rgba = hex(0xdcdcaa);
 const ROUTINE: Rgba = hex(0xc586c0);
 const DATABASE: Rgba = hex(0x6a9bd8);
+/// Row geometry, as the Code pane's explorer: the first chevron's left, the indent per level, the chevron's width.
+const INDENT_X: f32 = 4.;
+const INDENT: f32 = 17.;
+const CHEVRON_W: f32 = 18.;
 
 fn icon(name: &str, color: Rgba) -> AnyElement {
     svg().path(crate::assets::icon(name)).size(px(13.)).flex_none().text_color(color).into_any_element()
@@ -40,6 +44,7 @@ impl SqlPane {
         let active = self.active_pair();
         let rows = Rc::new(self.tree.rows(&self.forest, active.as_ref().map(|(c, d)| (c.as_str(), d.as_str()))));
         self.tree_rows = rows.clone();
+        let finding = self.tree.find.as_deref().is_some_and(|q| !q.is_empty());
         let focused = self.tree_focus.is_focused(window);
         let body: AnyElement = if self.forest.conns.is_empty() {
             div()
@@ -51,13 +56,13 @@ impl SqlPane {
                 .child(div().flex().child(ui::primary(ui::button("sql-new-conn", "+ New connection")).on_click(cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)))))
                 .into_any_element()
         } else if rows.is_empty() {
-            div().p(px(10.)).child(muted("Nothing matches the filter (only loaded databases are searched).")).into_any_element()
+            div().p(px(10.)).child(muted("Nothing loaded matches (only opened databases are searched).")).into_any_element()
         } else {
             let count = rows.len();
             uniform_list(
                 "sql-tree",
                 count,
-                cx.processor(move |this, range: Range<usize>, _, cx| range.map(|i| this.render_tree_row(&rows[i], focused, cx)).collect::<Vec<_>>()),
+                cx.processor(move |this, range: Range<usize>, _, cx| range.map(|i| this.render_tree_row(&rows[i], focused, finding, cx)).collect::<Vec<_>>()),
             )
             .track_scroll(&self.tree.scroll)
             .size_full()
@@ -74,14 +79,37 @@ impl SqlPane {
             .child(div().flex_1().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(TEXT_MUTED).child("DATABASE EXPLORER"))
             .child(ui::tool("sql-tree-new", "plus", TEXT_MUTED).on_click(cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx))))
             .child(ui::tool("sql-tree-refresh", "refresh-cw", TEXT_MUTED).on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))));
-        let filter = self.tree_filter.as_ref().map(|input| {
+        // The find field, while finding (typing in the tree opens it; Esc closes it).
+        let filter = self.tree.find.clone().map(|q| {
+            let none = !q.is_empty() && !self.tree_rows.iter().any(|r| r.hits.is_some());
             div()
                 .flex_none()
+                .mx(px(8.))
+                .mb(px(4.))
                 .px(px(6.))
-                .pb(px(6.))
+                .py(px(2.))
                 .flex()
                 .items_center()
-                .child(div().relative().w_full().child(ui::field(input, false, window, cx)))
+                .gap(px(6.))
+                .rounded(px(3.))
+                .bg(hex(0x1e1e1e))
+                .border_1()
+                .border_color(if none { c(ACCENT_RED) } else { c(ACCENT) })
+                .text_size(px(12.))
+                .child(div().flex_none().text_size(px(11.)).text_color(TEXT_MUTED).child("Find"))
+                .child(div().flex_1().min_w_0().truncate().child(if q.is_empty() { SharedString::from(" ") } else { q.into() }))
+                .when(none, |d| d.child(div().flex_none().text_color(TEXT_MUTED).child("No results")))
+                .child(
+                    div()
+                        .id("sql-tree-find-close")
+                        .flex_none()
+                        .cursor_pointer()
+                        .child(ui::lucide("x", 12., TEXT_MUTED))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_find(cx);
+                            this.tree_focus.focus(window, cx);
+                        })),
+                )
         });
         div()
             .id("sql-tree-panel")
@@ -112,8 +140,10 @@ impl SqlPane {
             .into_any_element()
     }
 
-    fn render_tree_row(&mut self, row: &TreeRow, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.tree.selected.as_deref() == Some(row.key.as_str());
+    fn render_tree_row(&mut self, row: &TreeRow, focused: bool, finding: bool, cx: &mut Context<Self>) -> AnyElement {
+        let is_focus = self.tree.focused.as_deref() == Some(row.key.as_str());
+        // As in the Code pane: selected rows, and the focused one in a focused tree, are highlighted.
+        let selected = self.tree.is_selected(&row.key) || (focused && is_focus);
         let key = row.key.clone();
         let id = SharedString::from(format!("sqlt-{}", key.replace('\u{1f}', "/")));
         let mut bold = false;
@@ -223,34 +253,48 @@ impl SqlPane {
         let (k_click, k_chevron, k_menu) = (key.clone(), key.clone(), key.clone());
         let (expandable, expanded) = (row.expandable, row.expanded);
         let is_message = matches!(row.node, Node::Message { .. });
+        let marks: Vec<(Range<usize>, HighlightStyle)> = row
+            .hits
+            .iter()
+            .flatten()
+            .filter(|r| r.end <= name.len())
+            .map(|r| (r.clone(), HighlightStyle { color: Some(c(ACCENT)), font_weight: Some(FontWeight::BOLD), ..Default::default() }))
+            .collect();
+        let dim = finding && row.hits.is_none();
+        // Indent guides: a line per level, through the middle of that level's chevron.
+        let guides = (0..row.depth).map(|d| div().absolute().top_0().bottom_0().left(px(INDENT_X + INDENT * d as f32 + CHEVRON_W / 2.)).w(px(1.)).bg(hexa(0x585858, 0.55)));
         div()
             .id(id.clone())
+            .relative()
             .h(px(TREE_ROW_H))
             .w_full()
-            .pl(px(4. + row.depth as f32 * 14.))
-            .pr(px(6.))
+            .pl(px(INDENT_X + row.depth as f32 * INDENT))
+            .pr(px(8.))
             .flex()
             .items_center()
-            .gap(px(5.))
-            .text_size(px(12.))
+            .gap(px(6.))
+            .text_size(px(12.5))
             .text_color(TEXT_PRIMARY)
             .cursor_pointer()
-            .when(selected && focused, |d| d.bg(hexa(0x228df2, 0.30)))
-            .when(selected && !focused, |d| d.bg(hexa(0xffffff, 0.08)))
-            .when(!selected, |d| d.hover(|d| d.bg(bg_hover())))
+            .when(selected, |d| d.bg(bg_hover()))
+            .hover(|d| d.bg(bg_hover()))
+            .children(guides)
+            // VS Code's focus outline on the keyboard's row.
+            .when(focused && is_focus, |d| d.child(div().absolute().inset_0().border_1().border_color(c(hexa(0x0078d4, 1.)))))
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-chev")))
-                    .size(px(14.))
+                    .w(px(CHEVRON_W))
+                    .h_full()
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(expandable, |d| d.child(ui::lucide(if expanded { "chevron-down" } else { "chevron-right" }, 12., TEXT_MUTED)))
+                    .when(expandable, |d| d.child(svg().path(crate::assets::icon(if expanded { "chevron-down" } else { "chevron-right" })).size(px(12.)).text_color(TEXT_MUTED)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.tree_focus.focus(window, cx);
-                        this.tree.selected = Some(k_chevron.clone());
+                        this.tree.focus_key(&k_chevron);
                         this.set_expanded(&k_chevron, !expanded, window, cx);
                     })),
             )
@@ -261,24 +305,33 @@ impl SqlPane {
                     .max_w(relative(if is_message { 0.9 } else { 0.75 }))
                     .truncate()
                     .text_color(name_color)
+                    .when(dim, |d| d.opacity(0.7))
                     .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(is_message, |d| d.text_size(px(11.)))
-                    .child(name),
+                    .child(StyledText::new(name).with_highlights(marks)),
             )
-            .child(div().flex_1().min_w_0().truncate().text_size(px(10.5)).text_color(TEXT_MUTED).children(detail))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(TEXT_MUTED).children(detail))
             .children(trailing)
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.tree_focus.focus(window, cx);
-                this.tree.selected = Some(k_click.clone());
-                if ev.click_count() >= 2 {
+                this.menu = None;
+                let m = ev.modifiers();
+                let rows = this.tree_rows.clone();
+                let plain = this.tree.click(&rows, &k_click, tree::Mods { cmd: m.platform, shift: m.shift });
+                if plain && ev.click_count() >= 2 {
+                    // Double-click: the default action (a click in find takes the tree back to the row first).
+                    if this.tree.find.is_some() {
+                        this.close_find(cx);
+                    }
                     this.activate_node(&k_click, window, cx);
                 }
                 cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.tree.selected = Some(k_menu.clone());
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.tree_focus.focus(window, cx);
+                    this.tree.context_click(&k_menu);
                     if let Some(m) = menu.clone() {
                         this.menu = Some((ev.position, m));
                     }

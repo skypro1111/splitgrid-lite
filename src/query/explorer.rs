@@ -595,29 +595,52 @@ impl SqlPane {
         self.after_change(cx);
     }
 
+    /// Focus and select a row alone, scrolled into view.
     pub(super) fn select_node(&mut self, key: String) {
-        if let Some(i) = self.tree_rows.iter().position(|r| r.key == key) {
-            self.tree.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        self.tree.focus_key(&key);
+        self.reveal_focused();
+    }
+
+    /// Scroll the focused row into view (in the rows drawn last).
+    pub(super) fn reveal_focused(&self) {
+        if let Some(i) = self.tree.focused.as_ref().and_then(|f| self.tree_rows.iter().position(|r| &r.key == f)) {
+            self.tree.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
-        self.tree.selected = Some(key);
+    }
+
+    /// The rows as they are now (the forest or the tree state may have changed since the last frame).
+    pub(super) fn fresh_rows(&mut self) -> Rc<Vec<tree::TreeRow>> {
+        let active = self.active_pair();
+        let rows = Rc::new(self.tree.rows(&self.forest, active.as_ref().map(|(c, d)| (c.as_str(), d.as_str()))));
+        self.tree_rows = rows.clone();
+        rows
     }
 
     pub(super) fn run_cmd(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
-            Cmd::Select(k) => {
-                self.select_node(k);
-                cx.notify();
-            }
+            Cmd::Moved => {}
             Cmd::Expand(k) => self.set_expanded(&k, true, window, cx),
             Cmd::Collapse(k) => self.set_expanded(&k, false, window, cx),
             Cmd::Activate(k) => self.activate_node(&k, window, cx),
+            Cmd::Copy(names) => {
+                if !names.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+                }
+            }
+            Cmd::FindStarted => {
+                let active = self.active_pair();
+                self.tree.focus_first_match(&self.forest, active.as_ref().map(|(c, d)| (c.as_str(), d.as_str())));
+            }
         }
+        self.fresh_rows();
+        self.reveal_focused();
+        cx.notify();
     }
 
     /// Enter / double-click: open a table's data, use a connection or database, toggle a folder.
     pub(super) fn activate_node(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.tree_rows.iter().find(|r| r.key == key).cloned() else { return };
-        self.tree.selected = Some(row.key.clone());
+        self.tree.focused = Some(row.key.clone());
         match row.node {
             Node::Conn { id, .. } => self.activate(&id, None, window, cx),
             Node::Database { scope, .. } => self.activate(&scope.conn, Some(scope.db), window, cx),
@@ -633,55 +656,46 @@ impl SqlPane {
         cx.notify();
     }
 
-    /// A tree key press: arrows, Enter, Space, type-to-search. True when handled.
+    /// A tree key press: find while it is open, else arrows (⇧ extends), Enter, Space, ⌘A, ⌘C, and typing to
+    /// start a find. True when handled.
     pub(super) fn tree_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
         let m = &k.modifiers;
-        if m.platform || m.control || m.alt {
+        if m.alt || m.control || m.function {
             return false;
         }
+        let mods = tree::Mods { cmd: m.platform, shift: m.shift };
+        let text = k.key_char.as_deref().or((k.key == "space").then_some(" "));
+        if self.tree.find.is_some() {
+            let active = self.active_pair();
+            let pair = active.as_ref().map(|(c, d)| (c.as_str(), d.as_str()));
+            if self.tree.find_key(&self.forest, pair, &k.key, text, mods) {
+                self.fresh_rows();
+                self.reveal_focused();
+                cx.notify();
+                return true;
+            }
+        }
         let rows = self.tree_rows.clone();
-        if let Some(nk) = tree::NavKey::parse(&k.key) {
-            // A blank space is a toggle, not a search, unless a search is being typed.
-            if nk == tree::NavKey::Space && self.type_ahead_active() {
-                return self.type_char(" ", window, cx);
-            }
-            let page = (crate::ui::unpx(self.body_bounds.get().size.height) / super::view::TREE_ROW_H) as usize;
-            if let Some(cmd) = tree::nav(&rows, self.tree.selected.as_deref(), nk, page.saturating_sub(3)) {
+        let page = ((crate::ui::unpx(self.body_bounds.get().size.height) / super::view::TREE_ROW_H) as usize).saturating_sub(3).max(1);
+        // Space toggles (it starts no find).
+        let text = text.filter(|t| *t != " ");
+        match self.tree.key(&rows, &k.key, text, mods, page) {
+            Some(cmd) => {
                 self.run_cmd(cmd, window, cx);
+                true
             }
-            return true;
-        }
-        if k.key == "escape" && !self.tree.filter.is_empty() {
-            self.set_filter(String::new(), window, cx);
-            return true;
-        }
-        match k.key_char.as_deref().filter(|ch| !ch.chars().any(char::is_control)) {
-            Some(ch) => self.type_char(ch, window, cx),
             None => false,
         }
     }
 
-    fn type_ahead_active(&self) -> bool {
-        self.tree.type_ahead.active(std::time::Instant::now())
-    }
-
-    fn type_char(&mut self, ch: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
-        let rows = self.tree_rows.clone();
-        if let Some(k) = self.tree.type_ahead.push(ch, std::time::Instant::now(), &rows, self.tree.selected.as_deref()) {
-            self.select_node(k);
-            cx.notify();
-        }
-        true
-    }
-
-    pub(super) fn set_filter(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree.filter = text.clone();
-        if text.is_empty()
-            && let Some(input) = &self.tree_filter
-        {
-            input.update(cx, |i, cx| i.set_value("", window, cx));
-        }
+    /// Close find (the tree goes back to its expanded state).
+    pub(super) fn close_find(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_pair();
+        let pair = active.as_ref().map(|(c, d)| (c.as_str(), d.as_str()));
+        self.tree.find_key(&self.forest, pair, "escape", None, tree::Mods::default());
+        self.fresh_rows();
+        self.reveal_focused();
         cx.notify();
     }
 
@@ -696,9 +710,10 @@ impl SqlPane {
                 // The dialog may have changed the password, or the server the id stands for: what was typed
                 // and the tabs made on the old one don't carry over.
                 this.passwords.remove(id);
+                this.drop_tabs_of(id);
                 this.sync_connections(cx);
                 this.reopen(id, window, cx);
-                this.tree.selected = Some(tree::conn_key(id));
+                this.tree.focus_key(&tree::conn_key(id));
                 if *connect {
                     this.activate(id, None, window, cx);
                 }
@@ -710,7 +725,14 @@ impl SqlPane {
         cx.notify();
     }
 
-                this.drop_tabs_of(id);
+    /// Close the result tabs made on connection `id`.
+    fn drop_tabs_of(&mut self, id: &str) {
+        self.tabs.retain(|t| t.origin.as_ref().is_none_or(|(c, _)| c != id));
+        if self.active.is_some_and(|a| !self.tabs.iter().any(|t| t.id == a)) {
+            self.active = self.tabs.last().map(|t| t.id);
+        }
+    }
+
     pub(super) fn duplicate_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         self.menu = None;
         let new_id = crate::model::workspace::new_id("sql");
@@ -725,14 +747,7 @@ impl SqlPane {
     pub(super) fn delete_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         self.modal = None;
         self.passwords.remove(id);
-    /// Close the result tabs made on connection `id`.
-    fn drop_tabs_of(&mut self, id: &str) {
-        self.tabs.retain(|t| t.origin.as_ref().is_none_or(|(c, _)| c != id));
-        if self.active.is_some_and(|a| !self.tabs.iter().any(|t| t.id == a)) {
-            self.active = self.tabs.last().map(|t| t.id);
-        }
-    }
-
+        self.drop_tabs_of(id);
         if self.conn.as_ref().is_some_and(|c| c.id == id) {
             self.clear_active(cx);
         }
@@ -747,14 +762,13 @@ impl SqlPane {
         let session = match scope {
             Some(s) => self.sessions.get(&(s.conn.clone(), s.db.clone())).cloned(),
             None => self.session.clone(),
-        self.drop_tabs_of(id);
         };
         if let Some(session) = session {
             self.show_ddl(session, table, window, cx);
         }
     }
 
-    /// Development aid: SPLITGRID_DEBUG_SQL_TREE=down,right,enter,type:or,filter:user,wait…
+    /// Development aid: SPLITGRID_DEBUG_SQL_TREE=down,right,enter,find:or,escape,wait…
     /// presses tree keys (one step every 700 ms) and logs the rows after each.
     fn debug_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(spec) = std::env::var("SPLITGRID_DEBUG_SQL_TREE") else { return };
@@ -763,17 +777,18 @@ impl SqlPane {
             for step in steps.into_iter().chain(["wait".to_owned()]) {
                 cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
                 let ok = this.update_in(cx, |this, window, cx| {
+                    let pair = this.active_pair();
                     match step.split_once(':') {
-                        Some(("type", text)) => {
+                        // Typing into find.
+                        Some(("find", text)) => {
+                            this.tree.find.get_or_insert_default();
                             for ch in text.chars() {
-                                this.type_char(&ch.to_string(), window, cx);
+                                this.tree.find_key(&this.forest, pair.as_ref().map(|(c, d)| (c.as_str(), d.as_str())), "", Some(&ch.to_string()), tree::Mods::default());
                             }
                         }
-                        Some(("filter", text)) => this.set_filter(text.to_owned(), window, cx),
                         _ => {
-                            if let Some(nk) = tree::NavKey::parse(&step)
-                                && let Some(cmd) = tree::nav(&this.tree_rows.clone(), this.tree.selected.as_deref(), nk, 10)
-                            {
+                            let rows = this.tree_rows.clone();
+                            if let Some(cmd) = this.tree.key(&rows, &step, None, tree::Mods::default(), 10) {
                                 this.run_cmd(cmd, window, cx);
                             }
                         }
@@ -781,9 +796,9 @@ impl SqlPane {
                     let active = this.active_pair();
                     let rows = this.tree.rows(&this.forest, active.as_ref().map(|(c, d)| (c.as_str(), d.as_str())));
                     this.tree_rows = Rc::new(rows.clone());
-                    let sel = this.tree.selected.clone().unwrap_or_default().replace('\u{1f}', "/");
+                    let sel = this.tree.focused.clone().unwrap_or_default().replace('\u{1f}', "/");
                     log::info!("sql tree [{step}] selected={sel} active={active:?} phase={:?} rows={} tabs={:?}", this.phase, rows.len(), this.tabs.iter().map(|t| t.title.clone()).collect::<Vec<_>>());
-                    let at = rows.iter().position(|r| Some(&r.key) == this.tree.selected.as_ref()).unwrap_or(0);
+                    let at = rows.iter().position(|r| Some(&r.key) == this.tree.focused.as_ref()).unwrap_or(0);
                     for r in rows.iter().take(8).chain(rows.iter().skip(at.saturating_sub(4).max(8)).take(9)) {
                         let mark = if r.expandable { if r.expanded { "v" } else { ">" } } else { " " };
                         let extra = match &r.node {

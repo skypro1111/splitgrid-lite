@@ -289,7 +289,6 @@ pub struct SqlPane {
     passwords: HashMap<String, String>,
     tree: tree::TreeState,
     tree_focus: FocusHandle,
-    tree_filter: Option<Entity<InputState>>,
     /// The rows drawn last (what the keyboard moves through).
     tree_rows: Rc<Vec<tree::TreeRow>>,
     debug_done: bool,
@@ -360,26 +359,6 @@ impl SqlPane {
         let saved = state::saved_connection_id(&state);
         let database = state.get("database").and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let tree = tree::TreeState { expanded: state::tree_expanded(&state).into_iter().collect(), ..Default::default() };
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables"));
-        let filter_sub = cx.subscribe_in(&filter, window, |this, input, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Change => {
-                this.tree.filter = input.read(cx).value().to_string();
-                cx.notify();
-            }
-            // Enter goes on to the tree, to walk the matches.
-            InputEvent::PressEnter { .. } => {
-                this.tree_focus.focus(window, cx);
-                if this.tree.selected.is_none()
-                    && let Some(first) = this.tree_rows.iter().find(|r| matches!(r.node, tree::Node::Table { .. })).map(|r| r.key.clone())
-                {
-                    this.select_node(first);
-                }
-                cx.notify();
-            }
-            _ => {}
-        });
-        let mut subs = subs;
-        subs.push(filter_sub);
         let mut pane = Self {
             focus: cx.focus_handle(),
             state,
@@ -394,7 +373,6 @@ impl SqlPane {
             passwords: HashMap::new(),
             tree,
             tree_focus: cx.focus_handle(),
-            tree_filter: Some(filter),
             tree_rows: Rc::new(Vec::new()),
             debug_done: false,
             editor,
@@ -858,7 +836,6 @@ impl SqlPane {
     /// False once the cap is reached.
     fn append_rows(&mut self, mut rows: Vec<Row>, cx: &mut Context<Self>) -> bool {
         let Some(r) = self.running.as_mut() else { return false };
-        let was_settle = settled.is_some();
         let Some(grid) = r.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).and_then(ResultTab::grid).and_then(|g| g.grid.clone()) else {
             return true;
         };
@@ -881,6 +858,7 @@ impl SqlPane {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let settled = self.settling.take_if(|s| s.is_settled_by(batch, &kind));
         let settling_failed = settled.is_some() && error.is_some();
+        let was_settle = settled.is_some();
         if let Some(s) = settled {
             // A settle on a session that has since been replaced settled nothing here.
             let same = self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &s.session));
@@ -943,10 +921,6 @@ impl SqlPane {
                 if let Some(t) = tab.and_then(|id| self.tabs.iter_mut().find(|t| t.id == id)) {
                     t.status = TabStatus::Failed(msg.clone());
                 }
-        if was_settle {
-            // A failed settle dropped the session: the tree and the phase say so.
-            self.sync_active(cx);
-        }
                 if let Kind::Run(Purpose::Browse { tab }) = &kind
                     && let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab)
                 {
@@ -968,6 +942,10 @@ impl SqlPane {
                 }
                 self.log(first_line(&sql, 100), Err(msg), Some(ms));
             }
+        }
+        if was_settle {
+            // A failed settle dropped the session: the tree and the phase say so.
+            self.sync_active(cx);
         }
         cx.notify();
         self.pump(cx);
@@ -1033,13 +1011,6 @@ impl SqlPane {
             g.editable = source.clone();
         }
         grid.update(cx, |g, cx| g.set_edit_source(source, refs, cx));
-                // A reference from a tab of another database would open the wrong table.
-                if let Err(msg) = self.check_tab_origin(tab) {
-                    self.log(format!("Open {}", table.name), Err(msg), None);
-                    self.active = None;
-                    cx.notify();
-                    return;
-                }
     }
 
     fn show_plan(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1062,6 +1033,13 @@ impl SqlPane {
                 }
             }
             GridEvent::OpenReference { table, filter } => {
+                // A reference from a tab of another database would open the wrong table.
+                if let Err(msg) = self.check_tab_origin(tab) {
+                    self.log(format!("Open {}", table.name), Err(msg), None);
+                    self.active = None;
+                    cx.notify();
+                    return;
+                }
                 let d = self.dialect();
                 let clause = filter
                     .iter()
