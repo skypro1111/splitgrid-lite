@@ -252,7 +252,8 @@ impl CodePane {
             sidebar_collapsed: self.sidebar_collapsed,
             editor_font_size: self.font_size,
             explorer: ExplorerState {
-                expanded_items: self.tree.expanded.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+                // Folders only: the Electron app reads each as a directory to load (an open parent file isn't kept).
+                expanded_items: self.tree.expanded.iter().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect(),
                 selected_items: self.tree.selected.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
                 focused_item: self.tree.focused.as_ref().map(|p| p.to_string_lossy().into_owned()),
             },
@@ -592,9 +593,8 @@ impl CodePane {
         for e in &errors {
             log::error!("explorer: {e}");
         }
-        if !errors.is_empty() {
-            self.error = Some(errors.join(" · "));
-        }
+        // An action that went through clears the last one's error.
+        self.error = (!errors.is_empty()).then(|| errors.join(" · "));
     }
 
     fn click_node(&mut self, path: PathBuf, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,7 +607,7 @@ impl CodePane {
             ClickAction::Open(p) => {
                 // While finding, a click on a match takes the tree back to where it is.
                 if self.find.take().is_some() {
-                    self.tree.reveal(&self.tree.folder_for(Some(&p)));
+                    self.tree.reveal_path(&p);
                 }
                 self.open(p, false, true, window, cx);
                 self.changed(cx);
@@ -672,7 +672,7 @@ impl CodePane {
                 // Back to the tree, opened down to the focused row; a file opens.
                 self.find = None;
                 if let Some(p) = self.tree.focused.clone() {
-                    self.tree.reveal(&self.tree.folder_for(Some(&p)));
+                    self.tree.reveal_path(&p);
                     if p.is_file() {
                         self.open(p, false, true, window, cx);
                     }
@@ -764,9 +764,8 @@ impl CodePane {
         }
         self.tree.load(&parent);
         self.tree.refresh(&parent);
-        if parent != self.tree.root {
-            self.tree.expanded.insert(parent);
-        }
+        self.tree.reveal_path(&target);
+        self.report(Vec::new());
         self.tree.selected = [target.clone()].into();
         self.tree.anchor = Some(target.clone());
         self.tree.focused = Some(target.clone());
@@ -836,9 +835,8 @@ impl CodePane {
         }
         self.retarget_tabs(&o.done);
         if let Some((_, last)) = o.done.last() {
-            let dir = self.tree.folder_for(Some(last));
-            if dir != self.tree.root {
-                self.tree.reveal(&dir);
+            for (_, to) in &o.done {
+                self.tree.reveal_path(to);
             }
             self.tree.selected = o.done.iter().map(|(_, to)| to.clone()).collect();
             self.tree.anchor = o.done.first().map(|(_, to)| to.clone());
@@ -1145,6 +1143,8 @@ impl CodePane {
         };
         let inline_folder = matches!(self.inline, Some(Inline::NewFolder(_)));
         let focused_tree = self.tree_focus.is_focused(window);
+        // What dragging a selected row drags (once per frame, not per row).
+        let drag_sel = Rc::new(keys::outermost(self.tree.selected.iter().cloned().collect()));
         let count = view.len() + usize::from(inline_at.0 != usize::MAX);
         let rows_for_list = view.clone();
         let tree_list = uniform_list(
@@ -1157,7 +1157,7 @@ impl CodePane {
                             return this.render_inline_row(inline_at.1, inline_folder, row_h, cx);
                         }
                         let r = &rows_for_list[if i > inline_at.0 { i - 1 } else { i }];
-                        this.render_tree_row(&r.row, r.hits.as_deref(), row_h, focused_tree, cx)
+                        this.render_tree_row(&r.row, r.hits.as_deref(), &drag_sel, row_h, focused_tree, cx)
                     })
                     .collect::<Vec<_>>()
             }),
@@ -1254,7 +1254,15 @@ impl CodePane {
             .into_any_element()
     }
 
-    fn render_tree_row(&self, row: &Row, hits: Option<&[Range<usize>]>, row_h: f32, focused_tree: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tree_row(
+        &self,
+        row: &Row,
+        hits: Option<&[Range<usize>]>,
+        drag_sel: &Rc<Vec<PathBuf>>,
+        row_h: f32,
+        focused_tree: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let node = &row.node;
         let selected = self.tree.selected.contains(&node.path) || (focused_tree && self.tree.focused.as_ref() == Some(&node.path));
         let renaming = self.inline == Some(Inline::Rename(node.path.clone()));
@@ -1270,7 +1278,7 @@ impl CodePane {
         };
         // Dragging a selected row drags the selection.
         let dragged = if self.tree.selected.contains(&node.path) {
-            DraggedRows { paths: keys::outermost(self.tree.selected.iter().cloned().collect()) }
+            DraggedRows { paths: drag_sel.as_ref().clone() }
         } else {
             DraggedRows { paths: vec![node.path.clone()] }
         };
@@ -1320,7 +1328,8 @@ impl CodePane {
                 }
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), ev, window, cx)))
-            .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+            // Not while renaming: selecting the name's text would pick the row up.
+            .when(!renaming, |d| d.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone())))
             .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
                 let over = ev.bounds.contains(&ev.event.position);
                 if !over && this.drag_hover.as_ref() != Some(&row_move.node.path) {

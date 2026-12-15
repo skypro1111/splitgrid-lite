@@ -233,6 +233,22 @@ impl FileTree {
         }
     }
 
+    /// The parent file `path` is nested under, if it is a nested file of a loaded folder.
+    pub fn nest_parent_of(&self, path: &Path) -> Option<PathBuf> {
+        let dir = path.parent()?;
+        self.children.get(dir)?.iter().find(|n| self.nested.get(&n.path).is_some_and(|c| c.iter().any(|c| c.path == path))).map(|n| n.path.clone())
+    }
+
+    /// Make the row of `path` show: its folders expanded, and its parent file if it is nested.
+    pub fn reveal_path(&mut self, path: &Path) {
+        if let Some(dir) = path.parent().filter(|d| *d != self.root) {
+            self.reveal(dir);
+        }
+        if let Some(parent) = self.nest_parent_of(path) {
+            self.expanded.insert(parent);
+        }
+    }
+
     /// The folder a new file, or a paste, goes into for this row: a folder itself, else the file's folder (the root
     /// when nothing is focused).
     pub fn folder_for(&self, path: Option<&Path>) -> PathBuf {
@@ -369,6 +385,21 @@ pub(super) mod tests {
         t.refresh(d.path());
         assert_eq!(flat(&t), ["yarn.lock"]);
         assert!(t.nested(&d.path().join("package.json")).is_none());
+    }
+
+    #[test]
+    fn revealing_a_nested_file_opens_its_folders_and_parent_file() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["w/Cargo.toml", "w/Cargo.lock"] {
+            touch(d.path(), f);
+        }
+        let mut t = FileTree::new(d.path().to_owned());
+        let lock = d.path().join("w/Cargo.lock");
+        assert!(!t.rows().iter().any(|r| r.node.path == lock));
+        t.reveal_path(&lock);
+        assert_eq!(t.nest_parent_of(&lock), Some(d.path().join("w/Cargo.toml")));
+        assert!(t.rows().iter().any(|r| r.node.path == lock));
+        assert_eq!(t.nest_parent_of(&d.path().join("w/Cargo.toml")), None);
     }
 
     #[test]
