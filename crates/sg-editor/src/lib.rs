@@ -12,11 +12,23 @@
 #![forbid(unsafe_code)]
 
 pub mod buffer;
+pub mod comment;
+pub mod find;
 pub mod history;
+pub mod lines;
+pub mod movement;
 pub mod selection;
+pub mod settings;
 pub mod transaction;
+pub mod typing;
+
+#[cfg(test)]
+mod test_util;
 
 pub use buffer::{Buffer, ChangeEdit, Edit, LineEnding, Point};
+pub use find::{CancelToken, Count, Query, SearchError, Searcher};
 pub use history::{EditKind, History};
+pub use movement::{LineLayout, Movement, PlainLayout};
 pub use selection::{Selection, Selections};
+pub use settings::{Indentation, Settings, detect_indentation};
 pub use transaction::{Bias, EditBatch, map_offset};
