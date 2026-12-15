@@ -144,6 +144,11 @@ impl GridModel {
         self.base.len() + self.inserted.len()
     }
 
+    /// Rows from the server; new rows follow them.
+    pub fn base_count(&self) -> usize {
+        self.base.len()
+    }
+
     /// The current value; `None` out of range or for a new row's DEFAULT cell.
     pub fn cell(&self, row: usize, col: usize) -> Option<&Value> {
         match row.checked_sub(self.base.len()) {
@@ -167,6 +172,11 @@ impl GridModel {
         }
     }
 
+    /// Any base cell has a staged value.
+    pub fn has_staged(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
     pub fn is_modified(&self, row: usize, col: usize) -> bool {
         self.staged.contains_key(&(row, col))
     }
@@ -182,6 +192,11 @@ impl GridModel {
 
     pub fn editable(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// The table edits go to, when the result is editable.
+    pub fn source_table(&self) -> Option<&TableRef> {
+        self.source.as_ref().map(|s| &s.table)
     }
 
     /// Mapped to a table column (computed columns are read-only).
@@ -345,24 +360,6 @@ impl GridModel {
             .collect::<Option<Vec<_>>>()?;
         Some((fk.references.clone(), filter))
     }
-
-    /// The selection as TSV, spreadsheet-quoted; NULL copies as an empty field.
-    pub fn tsv(&self, sel: &Selection, headers: bool) -> String {
-        let cols = sel.cols();
-        let mut lines = Vec::with_capacity(sel.rows().end() - sel.rows().start() + 2);
-        if headers {
-            lines.push(cols.clone().filter_map(|c| self.columns.get(c)).map(|c| tsv_field(&c.name)).collect::<Vec<_>>().join("\t"));
-        }
-        for r in sel.rows().filter(|&r| r < self.row_count()) {
-            let fields: Vec<String> = cols.clone().map(|c| self.cell(r, c).map(|v| if v.is_null() { String::new() } else { tsv_field(&v.display()) }).unwrap_or_default()).collect();
-            lines.push(fields.join("\t"));
-        }
-        lines.join("\n")
-    }
-}
-
-fn tsv_field(s: &str) -> String {
-    if s.contains(['\t', '\n', '\r', '"']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_owned() }
 }
 
 /// A cell's text: one line (newlines as ⏎), capped in length.
@@ -465,6 +462,19 @@ pub fn edit_text(v: Option<&Value>) -> Option<String> {
         None | Some(Value::Null) => Some(String::new()),
         Some(Value::Bytes(b)) if b.len() > 64 => None,
         Some(v) => Some(v.display()).filter(|s| !s.contains(['\n', '\r'])),
+    }
+}
+
+/// Text longer than this opens in the value panel rather than inline.
+pub const LONG_VALUE: usize = 200;
+
+/// Shown and edited in the value panel rather than inline: JSON, multi-line or long text, long binary.
+pub fn wants_panel(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Json(_)) => true,
+        Some(Value::Text(s) | Value::Other(s)) => s.len() > LONG_VALUE || s.contains(['\n', '\r']),
+        Some(Value::Bytes(b)) => b.len() > 64,
+        _ => false,
     }
 }
 
@@ -767,21 +777,22 @@ mod tests {
     }
 
     #[test]
+    fn json_and_long_text_go_to_the_panel() {
+        assert!(wants_panel(Some(&Value::Json(serde_json::json!(1)))));
+        assert!(wants_panel(Some(&text("a\nb"))));
+        assert!(wants_panel(Some(&text(&"x".repeat(LONG_VALUE + 1)))));
+        assert!(!wants_panel(Some(&text("short"))));
+        assert!(!wants_panel(Some(&Value::Int(1))));
+        assert!(!wants_panel(None));
+        assert!(!wants_panel(Some(&Value::Null)));
+    }
+
+    #[test]
     fn cell_text_is_one_capped_line() {
         assert_eq!(cell_text(&text("a\r\nb\tc")), "a⏎b c");
         assert_eq!(cell_text(&Value::Json(serde_json::json!({"a": [1, 2]}))), r#"{"a":[1,2]}"#);
         assert_eq!(cell_text(&text(&"x".repeat(10_000))).len(), MAX_CELL_CHARS);
         assert_eq!(cell_text(&Value::Bool(true)), "true");
-    }
-
-    #[test]
-    fn tsv_quotes_special_fields_and_blanks_nulls() {
-        let mut m = users();
-        m.set(0, 1, text("say \"hi\"\tthere"));
-        let all = Selection { anchor: (0, 0), active: (1, 2) };
-        assert_eq!(m.tsv(&all, false), "1\t\"say \"\"hi\"\"\tthere\"\ta@x\n2\tbob\t");
-        let one = Selection { anchor: (2, 1), active: (2, 0) };
-        assert_eq!(m.tsv(&one, true), "id\tname\n3\tcy");
     }
 
     #[test]

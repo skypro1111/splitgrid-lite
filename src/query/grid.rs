@@ -1,17 +1,26 @@
-//! The result grid of the SQL pane: the Electron DataGrid's look, DataGrip's
-//! data-editor behaviour. Virtualized both ways by hand — only the rows and
-//! columns inside the viewport become elements, positioned from our own
-//! scroll offsets, so the header and the row-number gutter stay put for free.
-//! Hit-testing is arithmetic on one listener per layer instead of a listener
-//! per cell. The data, staging and math live in `model` (window-free, tested).
+//! The result grid of the Query pane, VS Code / DataGrip-like: painted as one element
+//! (`element`), virtualized both ways, with a sticky header and row-number gutter, resizable and
+//! auto-fitted columns, cell / range / multi-range selection, copy in several formats, client-side
+//! sort, and inline edits staged on top of the server's rows. The data and staging live in
+//! `model`; hit testing, selection, sorting and copy formats are plain tested functions in
+//! `geom`, `select`, `sort` and `export`.
+//!
+//! Two index spaces: selection, hit testing and painting use display rows (after a sort); the
+//! model, staging and this type's public API (`cell`, `set_cell`, `selected`, events) use model
+//! rows, so the pane's value panel and agents never see the sort.
 
+mod element;
+mod export;
+mod geom;
 mod model;
+mod select;
+mod sort;
 
 pub use model::parse_input;
 
-use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -19,30 +28,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 // Zoom-aware: scales with the whole-window UI zoom (crate::ui).
 use crate::ui::px;
-use sql_core::{Column, ForeignKey, Row, TableRef, Value};
+use sql_core::{Column, Dialect, ForeignKey, Row, TableRef, Value};
 use sql_lang::{EditSource, RowEdit};
 
-use crate::assets::icon;
 use crate::theme::*;
+use element::{FONT_SIZE, GridElement, ICON, TYPE_FONT_SIZE, TextCache};
+pub use export::Format as CopyFormat;
+use geom::{Geom, HEADER_H, Hit, LINK_ZONE, SORT_ZONE};
 use model::{GridModel, Kind, ROW_H, RowState, Selection};
+use select::{Nav, Ranges};
+use sort::{Dir, SortBy};
 
-const HEADER_H: f32 = 26.;
-const FONT_SIZE: f32 = 12.;
-const TYPE_FONT_SIZE: f32 = 10.5;
-const ICON: f32 = 11.;
-const SCROLLBAR: f32 = 8.;
-/// Grab width of a header's resize edge.
-const RESIZE_GRAB: f32 = 6.;
-
-const ZEBRA: Rgba = hexa(0xffffff, 0.022);
-const SELECTED: Rgba = hexa(0x228df2, 0.28);
-const GUTTER_SELECTED: Rgba = hexa(0x228df2, 0.4);
-const MODIFIED: Rgba = hexa(0xe0a23a, 0.22);
-const INSERTED: Rgba = hexa(0x15ac91, 0.12);
-const DELETED: Rgba = hexa(0xf14c4c, 0.14);
-const THUMB: Rgba = hexa(0xffffff, 0.18);
-
-actions!(query_grid, [SelectAll, CopyCells, CopyWithHeaders, AddRow, DeleteRows, SetNull]);
+actions!(query_grid, [SelectAll, CopyCells, CopyWithHeaders, AddRow, DeleteRows, SetNull, OpenValue]);
 
 /// Bound once, on the first grid: the grid's context beats the app's global
 /// ⌘N / ⇧⌘N, so these need bindings rather than key-down handling.
@@ -63,7 +60,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-backspace", DeleteRows, CTX),
         KeyBinding::new("cmd-delete", DeleteRows, CTX),
         KeyBinding::new("cmd-shift-n", SetNull, CTX),
+        KeyBinding::new("shift-enter", OpenValue, CTX),
     ]);
+}
+
+/// `SPLITGRID_DEBUG_GRID_PERF=1` prints each prepaint's visible cells and time to stderr.
+fn perf_debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPLITGRID_DEBUG_GRID_PERF").is_some_and(|v| v != "0"))
 }
 
 pub enum GridEvent {
@@ -71,7 +75,7 @@ pub enum GridEvent {
     EditsChanged(usize),
     /// The user clicked the → on a foreign-key cell: open `table` filtered by these column values.
     OpenReference { table: TableRef, filter: Vec<(String, Value)> },
-    /// Selected cell changed (row, col) — the value panel follows it.
+    /// Selected cell changed (model row, col) — the value panel follows it.
     Selected(Option<(usize, usize)>),
 }
 
@@ -79,7 +83,7 @@ impl EventEmitter<GridEvent> for ResultGrid {}
 
 /// Text widths for autosizing, from the font's advances (ASCII cached).
 struct Measure {
-    text: Arc<TextSystem>,
+    text: std::sync::Arc<TextSystem>,
     font: FontId,
     ascii: [f32; 128],
 }
@@ -107,22 +111,47 @@ impl Measure {
 }
 
 struct CellEditor {
+    /// Model row (edits go there) and the display row it is drawn on.
     row: usize,
+    display: usize,
     col: usize,
     input: Entity<InputState>,
     _sub: Subscription,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     Cells,
     Rows,
     Cols,
+    /// `start_x` in unzoomed window-local units.
     Resize { col: usize, start_x: f32, start_w: f32 },
-    /// Pointer offset from the thumb's top/left edge.
+    /// Pointer offset from the thumb's start.
     VBar { grab: f32 },
     HBar { grab: f32 },
 }
+
+/// What the pointer rests on, for hover-only marks (FK arrow, sort glyph, scrollbar).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Hover {
+    #[default]
+    None,
+    /// Display row, column.
+    Cell(usize, usize),
+    Header(usize),
+    VBar,
+    HBar,
+}
+
+/// The grid's window origin and unzoomed size, as of the last prepaint.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    origin: Point<Pixels>,
+    w: f32,
+    h: f32,
+}
+
+type OpenValueHook = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct ResultGrid {
     model: GridModel,
@@ -137,13 +166,23 @@ pub struct ResultGrid {
     measure: Measure,
     scroll_x: f32,
     scroll_y: f32,
-    /// The grid's window bounds as of the last paint.
-    bounds: Rc<Cell<Bounds<Pixels>>>,
-    selection: Option<Selection>,
+    frame: Frame,
+    /// In display rows.
+    selection: Option<Ranges>,
+    sort: Option<SortBy>,
+    /// Display → model rows while sorted.
+    order: Option<Vec<usize>>,
     focus: FocusHandle,
     editor: Option<CellEditor>,
     drag: Option<Drag>,
+    /// Where the pointer was last seen during a drag (autoscroll keeps going from there).
+    last_pointer: Point<Pixels>,
+    autoscroll: Option<Task<()>>,
+    hover: Hover,
     menu: Option<Point<Pixels>>,
+    text: TextCache,
+    dialect: Dialect,
+    open_value: Option<OpenValueHook>,
 }
 
 impl ResultGrid {
@@ -165,15 +204,34 @@ impl ResultGrid {
             measure: Measure::new(cx),
             scroll_x: 0.,
             scroll_y: 0.,
-            bounds: Rc::default(),
+            frame: Frame::default(),
             selection: None,
+            sort: None,
+            order: None,
             focus: cx.focus_handle(),
             editor: None,
             drag: None,
+            last_pointer: Point::default(),
+            autoscroll: None,
+            hover: Hover::None,
             menu: None,
+            text: TextCache::default(),
+            dialect: Dialect::Postgres,
+            open_value: None,
         };
         this.autosize();
         this
+    }
+
+    /// The dialect SQL INSERT copies are written in (Postgres until told).
+    pub fn set_dialect(&mut self, dialect: Dialect) {
+        self.dialect = dialect;
+    }
+
+    /// Called (deferred) when a cell should open in the value panel: ⇧↩, the menu, or ↩ /
+    /// double-click on JSON and long text. Without it those cells edit inline when they can.
+    pub fn on_open_value(&mut self, f: impl Fn(&mut Window, &mut App) + 'static) {
+        self.open_value = Some(Rc::new(f));
     }
 
     /// A streamed batch. Widths follow the content until AUTOSIZE_SAMPLE rows are in.
@@ -184,6 +242,9 @@ impl ResultGrid {
         self.model.append(rows);
         if self.sampled < model::AUTOSIZE_SAMPLE {
             self.autosize();
+        }
+        if self.sort.is_some() {
+            self.resort();
         }
         cx.notify();
     }
@@ -196,7 +257,7 @@ impl ResultGrid {
         self.model.columns()
     }
 
-    /// The current (edited) value; None out of range or for a new row's DEFAULT cell.
+    /// The current (edited) value by model row; None out of range or for a new row's DEFAULT cell.
     pub fn cell(&self, row: usize, col: usize) -> Option<&Value> {
         self.model.cell(row, col)
     }
@@ -237,48 +298,87 @@ impl ResultGrid {
 
     pub fn add_row(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.model.add_row() else { return };
+        self.after_rows_changed(cx);
         let col = (0..self.model.columns().len()).find(|&c| self.model.column_editable(c)).unwrap_or(0);
+        // New rows stay at the bottom whatever the sort: display row = model row.
         self.set_active((row, col), false, cx);
         self.edits_changed(cx);
     }
 
     pub fn delete_selected_rows(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.selection else { return };
-        if self.model.delete_rows(sel.rows()) {
+        let Some(sel) = &self.selection else { return };
+        let mut rows: Vec<usize> = sel.rows().into_iter().map(|r| self.model_row(r)).collect();
+        // Highest first: dropping a new row shifts the ones after it.
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        let mut changed = false;
+        for r in rows {
+            changed |= self.model.delete_rows(r..=r);
+        }
+        if changed {
             self.editor = None;
             self.after_rows_changed(cx);
             self.edits_changed(cx);
         }
     }
 
-    /// Used by the value panel; ignored for read-only cells.
+    /// Used by the value panel (model row); ignored for read-only cells.
     pub fn set_cell(&mut self, row: usize, col: usize, value: Value, cx: &mut Context<Self>) {
         if self.model.set(row, col, value) {
             self.edits_changed(cx);
         }
     }
 
+    /// The active cell as (model row, col).
     pub fn selected(&self) -> Option<(usize, usize)> {
-        self.selection.map(|s| s.active)
+        self.selection.as_ref().map(|s| {
+            let (r, c) = s.active();
+            (self.model_row(r), c)
+        })
     }
 
     /// TSV to the clipboard, without headers.
     pub fn copy_selection(&self, cx: &mut App) {
-        self.copy(false, cx);
+        self.copy_as(CopyFormat::Tsv, cx);
     }
 
-    fn copy(&self, headers: bool, cx: &mut App) {
-        if let Some(sel) = self.selection {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.model.tsv(&sel, headers)));
+    /// The selection (union of its rows × union of its columns) to the clipboard in `format`.
+    pub fn copy_as(&self, format: CopyFormat, cx: &mut App) {
+        if let Some(text) = self.selection_text(format) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
+    fn selection_text(&self, format: CopyFormat) -> Option<String> {
+        let sel = self.selection.as_ref()?;
+        let n = self.model.row_count();
+        let rows: Vec<usize> = sel.rows().into_iter().filter(|&r| r < n).map(|r| self.model_row(r)).collect();
+        let cols = sel.cols();
+        let block = export::Block { columns: self.model.columns(), rows: &rows, cols: &cols, cell: |r: usize, c: usize| self.model.cell(r, c) };
+        Some(block.format(format, self.model.source_table(), self.dialect))
+    }
+
+    /// Sorts by `col` (None: back to the server's order), keeping the active cell on its row.
+    pub fn sort_by(&mut self, sort: Option<SortBy>, cx: &mut Context<Self>) {
+        let active = self.selection.as_ref().map(|s| (self.model_row(s.active().0), s.active().1));
+        self.sort = sort;
+        self.resort();
+        if let Some((m, c)) = active {
+            let d = self.order.as_ref().and_then(|o| o.iter().position(|&x| x == m)).unwrap_or(m);
+            self.selection = Some(Ranges::cell(d, c));
+            self.reveal((d, c));
+        }
+        cx.notify();
+    }
+
     fn set_null(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.selection else { return };
+        let Some(sel) = self.selection.clone() else { return };
         let mut changed = false;
-        for r in sel.rows() {
-            for c in sel.cols() {
-                changed |= self.model.set(r, c, Value::Null);
+        for s in sel.all() {
+            for r in s.rows() {
+                let m = self.model_row(r);
+                for c in s.cols() {
+                    changed |= self.model.set(m, c, Value::Null);
+                }
             }
         }
         if changed {
@@ -291,10 +391,24 @@ impl ResultGrid {
         cx.notify();
     }
 
-    /// Rows came or went: keep the selection inside the grid.
+    /// Rows came or went (or their values settled): re-sort and keep the selection inside the grid.
     fn after_rows_changed(&mut self, cx: &mut Context<Self>) {
-        let sel = self.selection.and_then(|s| s.clamp(self.model.row_count(), self.model.columns().len()));
+        self.resort();
+        let sel = self.selection.as_ref().and_then(|s| s.clamp(self.model.row_count(), self.model.columns().len()));
         self.select(sel, cx);
+    }
+
+    // ── Sort ────────────────────────────────────────────────────────────────
+
+    fn model_row(&self, display: usize) -> usize {
+        self.order.as_ref().and_then(|o| o.get(display).copied()).unwrap_or(display)
+    }
+
+    fn resort(&mut self) {
+        self.order = self.sort.map(|s| {
+            let keys: Vec<sort::Key> = (0..self.model.base_count()).map(|r| sort::Key::of(self.model.cell(r, s.col))).collect();
+            sort::order(&keys, s.dir, self.model.row_count())
+        });
     }
 
     // ── Widths ──────────────────────────────────────────────────────────────
@@ -302,12 +416,13 @@ impl ResultGrid {
     fn header_width(&self, col: usize) -> f32 {
         let c = &self.model.columns()[col];
         let icons = [self.model.is_key_column(col), self.model.foreign_key(col).is_some()].iter().filter(|&&b| b).count() as f32;
-        // Header names are semibold: a touch wider than the regular advances.
-        self.measure.width(&c.name, FONT_SIZE) * 1.06 + 6. + self.measure.width(&c.type_name, TYPE_FONT_SIZE) + icons * (ICON + 4.)
+        // Header names are semibold: a touch wider than the regular advances. Room for the sort glyph.
+        self.measure.width(&c.name, FONT_SIZE) * 1.06 + 6. + self.measure.width(&c.type_name, TYPE_FONT_SIZE) + icons * (ICON + 4.) + SORT_ZONE
     }
 
     fn fit_width(&self, col: usize, rows: impl Iterator<Item = usize>) -> f32 {
-        let cells = rows.filter_map(|r| self.model.cell(r, col)).map(|v| self.measure.width(&model::cell_text(v), FONT_SIZE));
+        let link = if self.model.foreign_key(col).is_some() { LINK_ZONE } else { 0. };
+        let cells = rows.filter_map(|r| self.model.cell(r, col)).map(|v| self.measure.width(&model::cell_text(v), FONT_SIZE) + link);
         model::auto_width(self.header_width(col), cells)
     }
 
@@ -331,6 +446,16 @@ impl ResultGrid {
         self.offsets = model::offsets(&self.widths);
     }
 
+    /// Double-click on a header edge: fit to the sample and the rows on screen.
+    fn fit_column(&mut self, col: usize) {
+        let g = self.geom();
+        let visible = model::visible_rows(g.scroll_y, g.body_h(), g.rows);
+        let sample = 0..self.model.row_count().min(model::AUTOSIZE_SAMPLE);
+        let rows: Vec<usize> = sample.chain(visible.map(|r| self.model_row(r))).collect();
+        let w = self.fit_width(col, rows.into_iter());
+        self.set_width(col, w);
+    }
+
     fn set_width(&mut self, col: usize, w: f32) {
         self.widths[col] = w.max(model::MIN_COL_W);
         self.resized[col] = true;
@@ -339,47 +464,30 @@ impl ResultGrid {
 
     // ── Geometry ────────────────────────────────────────────────────────────
 
-    fn gutter_w(&self) -> f32 {
-        let digits = self.model.row_count().max(1).ilog10() + 1;
-        (digits as f32 * 7.5 + 18.).max(36.)
+    fn geom_with<'a>(&self, offsets: &'a [f32]) -> Geom<'a> {
+        let rows = self.model.row_count();
+        Geom { w: self.frame.w, h: self.frame.h, gutter: geom::gutter_width(rows), scroll_x: self.scroll_x, scroll_y: self.scroll_y, rows, offsets }
     }
 
-    /// The cell area's size (viewport minus header and gutter).
-    fn body_size(&self) -> (f32, f32) {
-        let b = self.bounds.get();
-        ((crate::ui::unpx(b.size.width) - self.gutter_w()).max(0.), (crate::ui::unpx(b.size.height) - HEADER_H).max(0.))
-    }
-
-    fn content_size(&self) -> (f32, f32) {
-        (*self.offsets.last().unwrap_or(&0.), self.model.row_count() as f32 * ROW_H)
+    fn geom(&self) -> Geom<'_> {
+        self.geom_with(&self.offsets)
     }
 
     fn clamp_scroll(&mut self) {
-        let (bw, bh) = self.body_size();
-        let (cw, ch) = self.content_size();
-        self.scroll_x = self.scroll_x.clamp(0., model::max_scroll(cw, bw));
-        self.scroll_y = self.scroll_y.clamp(0., model::max_scroll(ch, bh));
+        let (mx, my) = self.geom().max_scroll();
+        self.scroll_x = self.scroll_x.clamp(0., mx);
+        self.scroll_y = self.scroll_y.clamp(0., my);
     }
 
-    /// A window position in content coordinates (relative to the first cell, scroll applied).
-    fn to_content(&self, pos: Point<Pixels>) -> (f32, f32) {
-        let o = self.bounds.get().origin;
-        (crate::ui::unpx(pos.x - o.x) - self.gutter_w() + self.scroll_x, crate::ui::unpx(pos.y - o.y) - HEADER_H + self.scroll_y)
+    /// A window position in unzoomed grid-local units.
+    fn local(&self, p: Point<Pixels>) -> (f32, f32) {
+        (crate::ui::unpx(p.x - self.frame.origin.x), crate::ui::unpx(p.y - self.frame.origin.y))
     }
 
-    /// The cell at a content position, clamped into the grid (for drags past its edges).
-    fn cell_at(&self, (x, y): (f32, f32)) -> Option<(usize, usize)> {
-        let (rows, cols) = (self.model.row_count(), self.model.columns().len());
-        if rows == 0 || cols == 0 {
-            return None;
-        }
-        let row = ((y.max(0.) / ROW_H) as usize).min(rows - 1);
-        let col = model::col_at(&self.offsets, x).unwrap_or(if x < 0. { 0 } else { cols - 1 });
-        Some((row, col))
-    }
-
+    /// Scrolls the display cell into view.
     fn reveal(&mut self, (row, col): (usize, usize)) {
-        let (bw, bh) = self.body_size();
+        let g = self.geom();
+        let (bw, bh) = (g.body_w(), g.body_h());
         self.scroll_y = model::scroll_into_view(self.scroll_y, row as f32 * ROW_H, (row + 1) as f32 * ROW_H, bh);
         if col + 1 < self.offsets.len() {
             self.scroll_x = model::scroll_into_view(self.scroll_x, self.offsets[col], self.offsets[col + 1], bw);
@@ -388,60 +496,98 @@ impl ResultGrid {
     }
 
     fn page_rows(&self) -> usize {
-        ((self.body_size().1 / ROW_H) as usize).max(1)
+        ((self.geom().body_h() / ROW_H) as usize).saturating_sub(1).max(1)
     }
 
     // ── Selection ───────────────────────────────────────────────────────────
 
-    fn select(&mut self, sel: Option<Selection>, cx: &mut Context<Self>) {
+    fn select(&mut self, sel: Option<Ranges>, cx: &mut Context<Self>) {
+        self.update_selection(|s| *s = sel, cx);
+    }
+
+    /// Changes the selection and tells the pane when the active cell moved.
+    fn update_selection(&mut self, f: impl FnOnce(&mut Option<Ranges>), cx: &mut Context<Self>) {
         let before = self.selected();
-        self.selection = sel;
+        f(&mut self.selection);
         if self.selected() != before {
             cx.emit(GridEvent::Selected(self.selected()));
         }
         cx.notify();
     }
 
-    /// Moves the active cell (extending from the anchor with shift) and scrolls to it.
+    /// Moves the active cell (extending the primary range with shift) and scrolls to it.
     fn set_active(&mut self, cell: (usize, usize), extend: bool, cx: &mut Context<Self>) {
-        let sel = match self.selection {
-            Some(s) if extend => Selection { anchor: s.anchor, active: cell },
-            _ => Selection::cell(cell.0, cell.1),
-        };
-        self.select(Some(sel), cx);
+        self.update_selection(
+            |sel| match sel {
+                Some(s) if extend => s.set_primary(Selection { anchor: s.primary().anchor, active: cell }),
+                _ => *sel = Some(Ranges::cell(cell.0, cell.1)),
+            },
+            cx,
+        );
         self.reveal(cell);
     }
 
-    /// Whole rows `from..=to`; the active cell sits in the first column.
-    fn select_rows(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    /// Whole rows from the anchor (shift), added (⌘) or alone; the active cell in the first column.
+    fn click_rows(&mut self, row: usize, m: Modifiers, cx: &mut Context<Self>) {
         let last = self.model.columns().len().saturating_sub(1);
-        self.select(Some(Selection { anchor: (from, last), active: (to, 0) }), cx);
-        self.reveal((to, self.col_in_view()));
+        let range = |a: usize| Selection { anchor: (a, last), active: (row, 0) };
+        self.update_selection(
+            |sel| match sel {
+                Some(s) if m.shift => s.set_primary(range(s.primary().anchor.0)),
+                Some(s) if m.platform => s.add(range(row)),
+                _ => *sel = Some(Ranges::single(range(row))),
+            },
+            cx,
+        );
     }
 
-    fn select_cols(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    fn click_cols(&mut self, col: usize, m: Modifiers, cx: &mut Context<Self>) {
         let Some(last) = self.model.row_count().checked_sub(1) else { return };
-        self.select(Some(Selection { anchor: (last, from), active: (0, to) }), cx);
-    }
-
-    /// A column already on screen, so row-wise reveals don't scroll sideways.
-    fn col_in_view(&self) -> usize {
-        model::visible_cols(&self.offsets, self.scroll_x, self.body_size().0).start
+        let range = |a: usize| Selection { anchor: (last, a), active: (0, col) };
+        self.update_selection(
+            |sel| match sel {
+                Some(s) if m.shift => s.set_primary(range(s.primary().anchor.1)),
+                Some(s) if m.platform => s.add(range(col)),
+                _ => *sel = Some(Ranges::single(range(col))),
+            },
+            cx,
+        );
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let (rows, cols) = (self.model.row_count(), self.model.columns().len());
         if rows > 0 && cols > 0 {
-            self.select(Some(Selection { anchor: (rows - 1, cols - 1), active: (0, 0) }), cx);
+            self.select(Some(Ranges::single(Selection { anchor: (rows - 1, cols - 1), active: (0, 0) })), cx);
         }
     }
 
     // ── Editing ─────────────────────────────────────────────────────────────
 
+    /// ↩ / double-click: JSON and long text open in the value panel (when the pane offers it),
+    /// anything else edits inline when the cell is editable.
+    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.selected() else { return };
+        let value = self.model.cell(row, col);
+        let inline = self.model.column_editable(col) && self.model.row_state(row) != RowState::Deleted && model::edit_text(value).is_some();
+        if self.open_value.is_some() && (model::wants_panel(value) || !inline) {
+            self.open_value_panel(window, cx);
+        } else {
+            self.begin_edit(None, window, cx);
+        }
+    }
+
+    fn open_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = self.open_value.clone() else { return };
+        self.menu = None;
+        cx.defer_in(window, move |_, window, cx| f(window, cx));
+    }
+
     /// Opens the inline editor on the active cell, with `typed` replacing the
     /// value (typing starts an edit) or the value itself (Enter, double-click).
     fn begin_edit(&mut self, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((row, col)) = self.selected() else { return };
+        let Some(sel) = &self.selection else { return };
+        let (display, col) = sel.active();
+        let row = self.model_row(display);
         if !self.model.column_editable(col) || self.model.row_state(row) == RowState::Deleted {
             return;
         }
@@ -457,13 +603,13 @@ impl ResultGrid {
             _ => {}
         });
         self.menu = None;
-        self.editor = Some(CellEditor { row, col, input, _sub: sub });
-        self.reveal((row, col));
+        self.editor = Some(CellEditor { row, display, col, input, _sub: sub });
+        self.reveal((display, col));
         cx.notify();
     }
 
     /// Stages the editor's text, then moves by `step` (Tab) and returns focus to the grid.
-    fn commit_edit(&mut self, step: Option<isize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn commit_edit(&mut self, step: Option<Nav>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.take() else { return };
         let text = ed.input.read(cx).value();
         let original = self.model.original(ed.row, ed.col).cloned();
@@ -473,8 +619,8 @@ impl ResultGrid {
         if !untouched_default && self.model.set(ed.row, ed.col, value) {
             self.edits_changed(cx);
         }
-        if let Some(step) = step {
-            self.move_by(0, step, false, true, cx);
+        if let Some(nav) = step {
+            self.navigate(nav, false, cx);
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -489,22 +635,14 @@ impl ResultGrid {
 
     // ── Keyboard ────────────────────────────────────────────────────────────
 
-    /// Arrow-style movement; `wrap` carries Tab across row ends.
-    fn move_by(&mut self, dr: isize, dc: isize, extend: bool, wrap: bool, cx: &mut Context<Self>) {
-        let (rows, cols) = (self.model.row_count() as isize, self.model.columns().len() as isize);
+    fn navigate(&mut self, nav: Nav, extend: bool, cx: &mut Context<Self>) {
+        let (rows, cols) = (self.model.row_count(), self.model.columns().len());
         if rows == 0 || cols == 0 {
             return;
         }
-        let (r, c) = self.selected().map_or((0, 0), |(r, c)| (r as isize, c as isize));
-        let (mut r, mut c) = (r + dr, c + dc);
-        if wrap {
-            if c >= cols && r + 1 < rows {
-                (r, c) = (r + 1, 0);
-            } else if c < 0 && r > 0 {
-                (r, c) = (r - 1, cols - 1);
-            }
-        }
-        self.set_active((r.clamp(0, rows - 1) as usize, c.clamp(0, cols - 1) as usize), extend, cx);
+        let at = self.selection.as_ref().map_or((0, 0), Ranges::active);
+        let to = select::step(at, nav, rows, cols, self.page_rows());
+        self.set_active(to, extend, cx);
     }
 
     /// While a cell is being edited, Esc / Tab / Enter belong to the grid, not
@@ -516,7 +654,7 @@ impl ResultGrid {
         let k = &ev.keystroke;
         match k.key.as_str() {
             "escape" => self.cancel_edit(window, cx),
-            "tab" => self.commit_edit(Some(if k.modifiers.shift { -1 } else { 1 }), window, cx),
+            "tab" => self.commit_edit(Some(if k.modifiers.shift { Nav::Prev } else { Nav::Next }), window, cx),
             "enter" if !k.modifiers.shift => self.commit_edit(None, window, cx),
             _ => return,
         }
@@ -525,45 +663,33 @@ impl ResultGrid {
 
     /// A click anywhere in the grid but the edited cell ends the edit first (staging it).
     fn end_edit_on_click(&mut self, cell: Option<(usize, usize)>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| Some((e.row, e.col)) != cell) {
+        if self.editor.as_ref().is_some_and(|e| Some((e.display, e.col)) != cell) {
             self.commit_edit(None, window, cx);
         }
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let k = &ev.keystroke;
-        let m = k.modifiers;
         if self.editor.is_some() {
             return;
         }
-        let (rows, cols) = (self.model.row_count() as isize, self.model.columns().len() as isize);
-        let page = self.page_rows() as isize;
-        let at = self.selected().map_or((0, 0), |(r, c)| (r as isize, c as isize));
-        let ext = m.shift;
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        if let Some(nav) = select::nav_for(&k.key, m.platform, m.control, m.shift) {
+            self.menu = None;
+            self.navigate(nav, m.shift && !matches!(nav, Nav::Next | Nav::Prev), cx);
+            cx.stop_propagation();
+            return;
+        }
         match k.key.as_str() {
-            "up" if m.platform => self.move_by(-at.0, 0, ext, false, cx),
-            "down" if m.platform => self.move_by(rows - at.0, 0, ext, false, cx),
-            "left" if m.platform => self.move_by(0, -at.1, ext, false, cx),
-            "right" if m.platform => self.move_by(0, cols - at.1, ext, false, cx),
-            "up" => self.move_by(-1, 0, ext, false, cx),
-            "down" => self.move_by(1, 0, ext, false, cx),
-            "left" => self.move_by(0, -1, ext, false, cx),
-            "right" => self.move_by(0, 1, ext, false, cx),
-            "home" if m.platform || m.control => self.move_by(-at.0, -at.1, ext, false, cx),
-            "end" if m.platform || m.control => self.move_by(rows - at.0, cols - at.1, ext, false, cx),
-            "home" => self.move_by(0, -at.1, ext, false, cx),
-            "end" => self.move_by(0, cols - at.1, ext, false, cx),
-            "pageup" => self.move_by(-page, 0, ext, false, cx),
-            "pagedown" => self.move_by(page, 0, ext, false, cx),
-            "tab" => self.move_by(0, if m.shift { -1 } else { 1 }, false, true, cx),
-            "enter" | "f2" if !m.platform => self.begin_edit(None, window, cx),
+            "enter" | "f2" if !m.platform && !m.shift => self.activate(window, cx),
             "escape" if self.menu.is_some() => {
                 self.menu = None;
                 cx.notify();
             }
             "escape" => {
-                if let Some((r, c)) = self.selected() {
-                    self.select(Some(Selection::cell(r, c)), cx);
+                if let Some(s) = &self.selection {
+                    let (r, c) = s.active();
+                    self.select(Some(Ranges::cell(r, c)), cx);
                 }
             }
             _ => match k.key_char.as_ref().filter(|ch| !m.platform && !m.control && !m.function && !ch.chars().any(char::is_control)) {
@@ -576,128 +702,227 @@ impl ResultGrid {
 
     // ── Mouse ───────────────────────────────────────────────────────────────
 
-    fn on_cell_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let pos = self.to_content(ev.position);
-        let cell = self.cell_at(pos).filter(|_| pos.1 < self.content_size().1); // not below the last row
+        let (x, y) = self.local(ev.position);
+        let hit = self.geom().hit(x, y);
+        let cell = match hit {
+            Hit::Cell { row, col, .. } => Some((row, col)),
+            _ => None,
+        };
         self.end_edit_on_click(cell, window, cx);
-        let Some(cell) = cell else { return };
         if self.editor.is_some() {
             return; // a click inside the edited cell
         }
         self.focus.focus(window, cx);
-        if ev.button == MouseButton::Right {
-            if !self.selection.is_some_and(|s| s.contains(cell.0, cell.1)) {
-                self.set_active(cell, false, cx);
+        let right = ev.button == MouseButton::Right;
+        let m = ev.modifiers;
+        let rows = self.model.row_count();
+        match hit {
+            Hit::Corner => self.select_all(cx),
+            Hit::Resize(c) if !right => {
+                if ev.click_count == 2 {
+                    self.fit_column(c);
+                    self.drag = None;
+                } else {
+                    self.drag = Some(Drag::Resize { col: c, start_x: x, start_w: self.widths[c] });
+                }
             }
-            self.menu = Some(ev.position);
-            cx.notify();
-            return;
+            Hit::Sort(c) if !right => self.sort_by(sort::cycle(self.sort, c), cx),
+            Hit::Header(c) | Hit::Sort(c) | Hit::Resize(c) => {
+                if right {
+                    if !self.selection.as_ref().is_some_and(|s| s.whole_col(c, rows)) {
+                        self.click_cols(c, Modifiers::default(), cx);
+                    }
+                    self.menu = Some(ev.position);
+                } else {
+                    self.click_cols(c, m, cx);
+                    self.drag = Some(Drag::Cols);
+                }
+            }
+            Hit::Gutter(r) => {
+                let cols = self.model.columns().len();
+                if right {
+                    if !self.selection.as_ref().is_some_and(|s| s.whole_row(r, cols)) {
+                        self.click_rows(r, Modifiers::default(), cx);
+                    }
+                    self.menu = Some(ev.position);
+                } else {
+                    self.click_rows(r, m, cx);
+                    self.drag = Some(Drag::Rows);
+                }
+            }
+            Hit::Cell { row, col, x_in } => {
+                let mrow = self.model_row(row);
+                let on_link = self.model.foreign_key(col).is_some()
+                    && self.model.cell(mrow, col).is_some_and(|v| !v.is_null())
+                    && x_in >= self.widths[col] - LINK_ZONE - model::CELL_PAD_X / 2.;
+                if right {
+                    if !self.selection.as_ref().is_some_and(|s| s.contains(row, col)) {
+                        self.set_active((row, col), false, cx);
+                    }
+                    self.menu = Some(ev.position);
+                } else if on_link && m == Modifiers::default() {
+                    self.set_active((row, col), false, cx);
+                    self.open_reference(mrow, col, cx);
+                } else if m.platform {
+                    self.update_selection(
+                        |sel| match sel {
+                            Some(s) => s.add(Selection::cell(row, col)),
+                            None => *sel = Some(Ranges::cell(row, col)),
+                        },
+                        cx,
+                    );
+                    self.drag = Some(Drag::Cells);
+                } else if m.shift {
+                    self.set_active((row, col), true, cx);
+                    self.drag = Some(Drag::Cells);
+                } else {
+                    self.set_active((row, col), false, cx);
+                    if ev.click_count == 2 {
+                        self.activate(window, cx);
+                    } else {
+                        self.drag = Some(Drag::Cells);
+                    }
+                }
+            }
+            Hit::VThumb { grab } => self.drag = Some(Drag::VBar { grab }),
+            Hit::HThumb { grab } => self.drag = Some(Drag::HBar { grab }),
+            Hit::VTrack { at } => {
+                let g = self.geom();
+                let len = g.vthumb().map_or(0., |(_, l)| l);
+                self.scroll_y = g.scroll_y_for(at - len / 2.);
+                self.drag = Some(Drag::VBar { grab: len / 2. });
+            }
+            Hit::HTrack { at } => {
+                let g = self.geom();
+                let len = g.hthumb().map_or(0., |(_, l)| l);
+                self.scroll_x = g.scroll_x_for(at - len / 2.);
+                self.drag = Some(Drag::HBar { grab: len / 2. });
+            }
+            Hit::Empty => {}
         }
-        self.set_active(cell, ev.modifiers.shift, cx);
-        if ev.click_count == 2 {
-            self.begin_edit(None, window, cx);
-        } else {
-            self.drag = Some(Drag::Cells);
+        if self.drag.is_some() {
+            self.last_pointer = ev.position;
         }
-    }
-
-    fn on_gutter_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.end_edit_on_click(None, window, cx);
-        self.focus.focus(window, cx);
-        let (_, y) = self.to_content(ev.position);
-        let Some((row, _)) = self.cell_at((0., y)).filter(|_| y < self.content_size().1) else { return };
-        let from = match self.selection {
-            Some(s) if ev.modifiers.shift => s.anchor.0,
-            _ => row,
-        };
-        self.select_rows(from, row, cx);
-        if ev.button == MouseButton::Right {
-            self.menu = Some(ev.position);
-        } else {
-            self.drag = Some(Drag::Rows);
-        }
-    }
-
-    fn on_header_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.end_edit_on_click(None, window, cx);
-        self.focus.focus(window, cx);
-        let (x, _) = self.to_content(ev.position);
-        let Some(col) = model::col_at(&self.offsets, x) else { return };
-        let from = match self.selection {
-            Some(s) if ev.modifiers.shift => s.anchor.1,
-            _ => col,
-        };
-        self.select_cols(from, col, cx);
-        self.drag = Some(Drag::Cols);
-    }
-
-    fn on_resize_down(&mut self, col: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if ev.click_count == 2 {
-            let visible = model::visible_rows(self.scroll_y, self.body_size().1, self.model.row_count());
-            let sample = 0..self.model.row_count().min(model::AUTOSIZE_SAMPLE);
-            let w = self.fit_width(col, sample.chain(visible));
-            self.set_width(col, w);
-            self.drag = None;
-        } else {
-            self.drag = Some(Drag::Resize { col, start_x: crate::ui::unpx(ev.position.x), start_w: self.widths[col] });
-        }
         cx.notify();
     }
 
-    fn on_drag_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Hover marks; only a change of what is under the pointer repaints.
+    fn on_hover_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let (x, y) = self.local(ev.position);
+        let hover = match self.geom().hit(x, y) {
+            Hit::Cell { row, col, .. } => Hover::Cell(row, col),
+            Hit::Header(c) | Hit::Sort(c) => Hover::Header(c),
+            Hit::VThumb { .. } | Hit::VTrack { .. } => Hover::VBar,
+            Hit::HThumb { .. } | Hit::HTrack { .. } => Hover::HBar,
+            _ => Hover::None,
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+    }
+
+    /// Follows a drag (registered window-wide by the element while one is on).
+    fn drag_move(&mut self, pos: Point<Pixels>, pressed: Option<MouseButton>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else { return };
-        let (bw, bh) = self.body_size();
-        let (cw, ch) = self.content_size();
+        if pressed != Some(MouseButton::Left) {
+            self.end_drag(cx);
+            return;
+        }
+        self.last_pointer = pos;
+        let (x, y) = self.local(pos);
+        let g = self.geom();
         match drag {
-            Drag::Resize { col, start_x, start_w } => self.set_width(col, start_w + crate::ui::unpx(pos.x) - start_x),
-            Drag::VBar { grab } => {
-                let o = self.bounds.get().origin;
-                let (thumb, track) = thumb(bh, ch);
-                let y = crate::ui::unpx(pos.y - o.y) - HEADER_H - grab;
-                self.scroll_y = y / (bh - thumb).max(1.) * track;
-            }
-            Drag::HBar { grab } => {
-                let o = self.bounds.get().origin;
-                let (thumb, track) = thumb(bw, cw);
-                let x = crate::ui::unpx(pos.x - o.x) - self.gutter_w() - grab;
-                self.scroll_x = x / (bw - thumb).max(1.) * track;
-            }
+            Drag::Resize { col, start_x, start_w } => self.set_width(col, start_w + x - start_x),
+            Drag::VBar { grab } => self.scroll_y = g.scroll_y_for(y - HEADER_H - grab),
+            Drag::HBar { grab } => self.scroll_x = g.scroll_x_for(x - g.gutter - grab),
             Drag::Cells | Drag::Rows | Drag::Cols => {
-                let (x, y) = self.to_content(pos);
-                let Some(cell) = self.cell_at((x, y)) else { return };
-                let Some(sel) = self.selection else { return };
-                let active = match drag {
-                    Drag::Rows => (cell.0, 0),
-                    Drag::Cols => (0, cell.1),
-                    _ => cell,
-                };
-                self.selection = Some(Selection { anchor: sel.anchor, active });
-                // Dragging past an edge scrolls toward it.
-                let (sx, sy) = (x - self.scroll_x, y - self.scroll_y);
-                if !matches!(drag, Drag::Rows) {
-                    self.scroll_x += if sx < 0. { sx } else { (sx - bw).max(0.) };
-                }
-                if !matches!(drag, Drag::Cols) {
-                    self.scroll_y += if sy < 0. { sy } else { (sy - bh).max(0.) };
-                }
-                if active != sel.active {
-                    cx.emit(GridEvent::Selected(Some(active)));
-                }
+                self.drag_select(x, y, drag, cx);
+                self.ensure_autoscroll(cx);
             }
         }
         self.clamp_scroll();
         cx.notify();
+    }
+
+    /// Moves the primary range's active end to the cell under (x, y), clamped into the grid.
+    fn drag_select(&mut self, x: f32, y: f32, drag: Drag, cx: &mut Context<Self>) {
+        let g = self.geom();
+        let Some(cell) = g.cell_clamped(g.content_at(x, y)) else { return };
+        let active = match drag {
+            Drag::Rows => (cell.0, 0),
+            Drag::Cols => (0, cell.1),
+            _ => cell,
+        };
+        if self.selection.as_ref().is_some_and(|s| s.active() != active) {
+            self.update_selection(|sel| sel.iter_mut().for_each(|s| s.set_primary(Selection { anchor: s.primary().anchor, active })), cx);
+        }
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
+        self.autoscroll = None;
+        cx.notify();
+    }
+
+    /// While a selection drag is past the body's edges, scrolls toward them every frame.
+    fn ensure_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.is_some() || self.autoscroll_delta() == (0., 0.) {
+            return;
+        }
+        self.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let go = this.update(cx, |this, cx| this.autoscroll_step(cx)).unwrap_or(false);
+                if !go {
+                    let _ = this.update(cx, |this, _| this.autoscroll = None);
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn autoscroll_delta(&self) -> (f32, f32) {
+        let (x, y) = self.local(self.last_pointer);
+        let g = self.geom();
+        let dx = geom::edge_speed(x - g.w) - geom::edge_speed(g.gutter - x);
+        let dy = geom::edge_speed(y - g.h) - geom::edge_speed(HEADER_H - y);
+        match self.drag {
+            Some(Drag::Rows) => (0., dy),
+            Some(Drag::Cols) => (dx, 0.),
+            Some(Drag::Cells) => (dx, dy),
+            _ => (0., 0.),
+        }
+    }
+
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let (dx, dy) = self.autoscroll_delta();
+        let Some(drag) = self.drag.filter(|_| (dx, dy) != (0., 0.)) else { return false };
+        self.scroll_x += dx;
+        self.scroll_y += dy;
+        self.clamp_scroll();
+        let (x, y) = self.local(self.last_pointer);
+        self.drag_select(x, y, drag, cx);
+        cx.notify();
+        true
     }
 
     fn on_wheel(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = ev.delta.pixel_delta(px(ROW_H));
-        self.scroll_x -= crate::ui::unpx(d.x);
-        self.scroll_y -= crate::ui::unpx(d.y);
+        let (mut dx, mut dy) = (crate::ui::unpx(d.x), crate::ui::unpx(d.y));
+        if ev.modifiers.shift && dx == 0. {
+            (dx, dy) = (dy, 0.);
+        }
+        self.scroll_x -= dx;
+        self.scroll_y -= dy;
         self.clamp_scroll();
+        if let Some(drag @ (Drag::Cells | Drag::Rows | Drag::Cols)) = self.drag {
+            let (x, y) = self.local(self.last_pointer);
+            self.drag_select(x, y, drag, cx);
+        }
         cx.stop_propagation();
         cx.notify();
     }
@@ -709,359 +934,80 @@ impl ResultGrid {
     }
 }
 
-/// Scrollbar thumb length and the scrollable range, for a viewport and content length.
-fn thumb(view: f32, content: f32) -> (f32, f32) {
-    ((view * view / content.max(1.)).clamp(24f32.min(view), view), model::max_scroll(content, view))
-}
-
 impl Render for ResultGrid {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.clamp_scroll();
-        let gutter = self.gutter_w();
-        let (bw, bh) = self.body_size();
-        let (cw, ch) = self.content_size();
-        let rows = model::visible_rows(self.scroll_y, bh, self.model.row_count());
-        let cols = model::visible_cols(&self.offsets, self.scroll_x, bw);
-        let row_left = self.offsets.get(cols.start).copied().unwrap_or(0.) - self.scroll_x;
-        let row_top = |r: usize| r as f32 * ROW_H - self.scroll_y;
-        let sel = self.selection;
-        let ncols = self.model.columns().len();
-
-        // Bounds recorder; while dragging, also the window-wide move/up listeners
-        // (a drag must follow the pointer outside the grid).
-        let rec = self.bounds.clone();
-        let entity = cx.entity().downgrade();
-        let id = cx.entity_id();
-        let dragging = self.drag.is_some();
-        let recorder = canvas(
-            move |b, window, _| {
-                if rec.get() != b {
-                    rec.set(b);
-                    window.on_next_frame(move |_, cx| cx.notify(id));
-                }
-            },
-            move |_, _, window, _| {
-                if !dragging {
-                    return;
-                }
-                let e = entity.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        e.update(cx, |this, cx| this.on_drag_move(ev.position, cx)).ok();
-                    }
-                });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        entity
-                            .update(cx, |this, cx| {
-                                this.drag = None;
-                                cx.notify();
-                            })
-                            .ok();
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full();
-
-        // Cells.
-        let mut body_rows = Vec::with_capacity(rows.len());
-        for r in rows.clone() {
-            let state = self.model.row_state(r);
-            let mut cells = Vec::with_capacity(cols.len());
-            for c in cols.clone() {
-                let value = self.model.cell(r, c);
-                let selected = sel.is_some_and(|s| s.contains(r, c));
-                let bg = if selected {
-                    Some(SELECTED)
-                } else if self.model.is_modified(r, c) {
-                    Some(MODIFIED)
-                } else {
-                    None
-                };
-                let content = match value {
-                    None => div().text_color(TEXT_MUTED).italic().opacity(0.6).child("<default>"),
-                    Some(Value::Null) => div().text_color(TEXT_MUTED).italic().opacity(0.6).child("NULL"),
-                    Some(v) => div().when(model::right_aligned(v, self.kinds[c]), |d| d.text_right()).child(model::cell_text(v)),
-                };
-                let link = self.model.foreign_key(c).is_some() && value.is_some_and(|v| !v.is_null());
-                cells.push(
-                    div()
-                        .flex_none()
-                        .w(px(self.widths[c]))
-                        .h_full()
-                        .px(px(model::CELL_PAD_X))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .border_r_1()
-                        .border_b_1()
-                        .border_color(BORDER_SUBTLE)
-                        .when_some(bg, |d, bg| d.bg(bg))
-                        .child(content.flex_1().min_w_0().truncate())
-                        .when(link, |d| {
-                            d.group("sql-grid-cell").child(
-                                div()
-                                    .id(("sql-grid-ref", r * self.offsets.len() + c))
-                                    .flex_none()
-                                    .opacity(0.)
-                                    .group_hover("sql-grid-cell", |s| s.opacity(1.))
-                                    .cursor_pointer()
-                                    .child(svg().path(icon("sql-arrow-right")).size(px(ICON)).text_color(ACCENT_BLUE))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_reference(r, c, cx);
-                                        }),
-                                    ),
-                            )
-                        })
-                        .into_any_element(),
-                );
-            }
-            body_rows.push(
-                div()
-                    .absolute()
-                    .top(px(row_top(r)))
-                    .left(px(row_left))
-                    .h(px(ROW_H))
-                    .flex()
-                    .when(r % 2 == 1, |d| d.bg(ZEBRA))
-                    .map(|d| match state {
-                        RowState::Inserted => d.bg(INSERTED),
-                        RowState::Deleted => d.bg(DELETED).line_through().text_color(ACCENT_RED),
-                        RowState::Base => d,
-                    })
-                    .children(cells)
-                    .into_any_element(),
-            );
-        }
-
-        // The active cell's outline, and the inline editor over it.
-        let cell_box = |(r, c): (usize, usize)| (self.offsets.get(c).copied().unwrap_or(0.) - self.scroll_x, row_top(r), self.widths.get(c).copied().unwrap_or(0.));
-        let outline = sel.filter(|_| self.focus.contains_focused(window, cx) && self.editor.is_none()).map(|s| {
-            let (x, y, w) = cell_box(s.active);
-            div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(ROW_H)).border_1().border_color(ACCENT)
-        });
-        let editor = self.editor.as_ref().map(|e| {
-            let (x, y, w) = cell_box((e.row, e.col));
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(ROW_H))
-                .flex()
-                .items_center()
-                .bg(bg_primary())
-                .border_1()
-                .border_color(ACCENT)
-                // A click outside the grid (the console, the tree…) ends the edit too.
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| this.commit_edit(None, window, cx)))
-                .child(Input::new(&e.input).appearance(false).xsmall())
-        });
-
-        let body = div()
-            .absolute()
-            .top(px(HEADER_H))
-            .left(px(gutter))
-            .right_0()
-            .bottom_0()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cell_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_cell_down))
-            .children(body_rows)
-            .children(outline)
-            .children(editor);
-
-        // Row numbers.
-        let numbers = rows.clone().map(|r| {
-            let in_sel = sel.is_some_and(|s| s.rows().contains(&r));
-            let whole = in_sel && sel.is_some_and(|s| s.all_cols(ncols));
-            let color = match self.model.row_state(r) {
-                RowState::Inserted => ACCENT_GREEN,
-                RowState::Deleted => ACCENT_RED,
-                RowState::Base if in_sel => TEXT_PRIMARY,
-                RowState::Base => TEXT_MUTED,
-            };
-            div()
-                .absolute()
-                .top(px(row_top(r)))
-                .left_0()
-                .right_0()
-                .h(px(ROW_H))
-                .pr(px(6.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .border_b_1()
-                .border_color(BORDER_SUBTLE)
-                .text_color(color)
-                .when(whole, |d| d.bg(GUTTER_SELECTED))
-                .when(in_sel && !whole, |d| d.bg(bg_hover()))
-                .child((r + 1).to_string())
-        });
-        let gutter_col = div()
-            .absolute()
-            .top(px(HEADER_H))
-            .left_0()
-            .w(px(gutter))
-            .bottom_0()
-            .overflow_hidden()
-            .bg(editor_bg())
-            .border_r_1()
-            .border_color(border())
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_gutter_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_gutter_down))
-            .children(numbers);
-
-        // Header.
-        let mut heads = Vec::with_capacity(cols.len());
-        let mut handles = Vec::with_capacity(cols.len());
-        for c in cols.clone() {
-            let column = &self.model.columns()[c];
-            let selected = sel.is_some_and(|s| s.cols().contains(&c) && s.all_rows(self.model.row_count()));
-            heads.push(
-                div()
-                    .flex_none()
-                    .w(px(self.widths[c]))
-                    .h_full()
-                    .px(px(model::CELL_PAD_X))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .overflow_hidden()
-                    .border_r_1()
-                    .border_color(BORDER_SUBTLE)
-                    .when(selected, |d| d.bg(SELECTED))
-                    .when(self.model.is_key_column(c), |d| d.child(svg().path(icon("sql-key")).flex_none().size(px(ICON)).text_color(ACCENT_YELLOW)))
-                    .when(self.model.foreign_key(c).is_some(), |d| d.child(svg().path(icon("sql-link")).flex_none().size(px(ICON)).text_color(ACCENT_BLUE)))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(column.name.clone()))
-                    .child(div().min_w_0().truncate().text_size(px(TYPE_FONT_SIZE)).text_color(TEXT_MUTED).child(column.type_name.clone())),
-            );
-            handles.push(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(self.offsets[c + 1] - self.scroll_x - RESIZE_GRAB / 2.))
-                    .w(px(RESIZE_GRAB))
-                    .cursor_col_resize()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.on_resize_down(c, ev, cx))),
-            );
-        }
-        let header = div()
-            .absolute()
-            .top_0()
-            .left(px(gutter))
-            .right_0()
-            .h(px(HEADER_H))
-            .overflow_hidden()
-            .bg(bg_input())
-            .border_b_1()
-            .border_color(border())
-            .text_color(TEXT_PRIMARY)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_header_down))
-            .child(div().absolute().top_0().bottom_0().left(px(row_left)).flex().children(heads))
-            .children(handles);
-        let corner = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(px(gutter))
-            .h(px(HEADER_H))
-            .bg(bg_input())
-            .border_r_1()
-            .border_b_1()
-            .border_color(border())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.select_all(cx);
-                }),
-            );
-
-        // Scrollbars (overlay thumbs, draggable).
-        let vbar = (ch > bh).then(|| {
-            let (len, track) = thumb(bh, ch);
-            let top = self.scroll_y / track.max(1.) * (bh - len);
-            div()
-                .absolute()
-                .right(px(1.))
-                .top(px(HEADER_H + top))
-                .w(px(SCROLLBAR))
-                .h(px(len))
-                .rounded(px(SCROLLBAR / 2.))
-                .bg(THUMB)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let o = this.bounds.get().origin;
-                        this.drag = Some(Drag::VBar { grab: crate::ui::unpx(ev.position.y - o.y) - HEADER_H - top });
-                        cx.notify();
-                    }),
-                )
-        });
-        let hbar = (cw > bw).then(|| {
-            let (len, track) = thumb(bw, cw);
-            let left = self.scroll_x / track.max(1.) * (bw - len);
-            div()
-                .absolute()
-                .bottom(px(1.))
-                .left(px(gutter + left))
-                .h(px(SCROLLBAR))
-                .w(px(len))
-                .rounded(px(SCROLLBAR / 2.))
-                .bg(THUMB)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let o = this.bounds.get().origin;
-                        this.drag = Some(Drag::HBar { grab: crate::ui::unpx(ev.position.x - o.x) - this.gutter_w() - left });
-                        cx.notify();
-                    }),
-                )
-        });
-
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.editor.as_ref().map(|e| self.render_editor(e, cx));
         let menu = self.menu.map(|at| self.render_menu(at, cx));
-
         div()
-            .id("sql-result-grid")
+            .id("query-result-grid")
             .key_context("QueryGrid")
             .track_focus(&self.focus)
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(editor_bg())
             .font_family(crate::theme::ui_font())
             .text_size(px(FONT_SIZE))
             .text_color(TEXT_PRIMARY)
             .capture_key_down(cx.listener(Self::on_edit_key))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_wheel))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_hover_move(ev, cx)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.hover != Hover::None {
+                    this.hover = Hover::None;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &CopyCells, _, cx| this.copy(false, cx)))
-            .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
+            .on_action(cx.listener(|this, _: &CopyCells, _, cx| this.copy_as(CopyFormat::Tsv, cx)))
+            .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy_as(CopyFormat::TsvHeaders, cx)))
             .on_action(cx.listener(|this, _: &AddRow, _, cx| this.add_row(cx)))
             .on_action(cx.listener(|this, _: &DeleteRows, _, cx| this.delete_selected_rows(cx)))
             .on_action(cx.listener(|this, _: &SetNull, _, cx| this.set_null(cx)))
-            .child(recorder)
-            .child(body)
-            .child(gutter_col)
-            .child(header)
-            .child(corner)
-            .children(vbar)
-            .children(hbar)
+            .on_action(cx.listener(|this, _: &OpenValue, window, cx| this.open_value_panel(window, cx)))
+            .child(GridElement { view: cx.entity() })
+            .children(editor)
             .children(menu)
     }
 }
 
 impl ResultGrid {
+    /// The inline editor over its cell, clipped to the body.
+    fn render_editor(&self, e: &CellEditor, cx: &mut Context<Self>) -> AnyElement {
+        let g = self.geom();
+        let x = self.offsets.get(e.col).copied().unwrap_or(0.) - self.scroll_x;
+        let y = e.display as f32 * ROW_H - self.scroll_y;
+        let w = self.widths.get(e.col).copied().unwrap_or(0.);
+        div()
+            .absolute()
+            .left(px(g.gutter))
+            .top(px(HEADER_H))
+            .w(px(g.body_w()))
+            .h(px(g.body_h()))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("query-grid-editor")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(ROW_H))
+                    .flex()
+                    .items_center()
+                    .bg(bg_primary())
+                    .border_1()
+                    .border_color(ACCENT)
+                    .occlude()
+                    // A click outside the grid (the console, the tree…) ends the edit too.
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| this.commit_edit(None, window, cx)))
+                    .child(Input::new(&e.input).appearance(false).xsmall()),
+            )
+            .into_any_element()
+    }
+
     fn render_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
             div()
@@ -1077,24 +1023,28 @@ impl ResultGrid {
                 .child(div().flex_1().child(label))
                 .child(div().text_color(TEXT_MUTED).child(keys))
         };
-        let act = |f: fn(&mut Self, &mut Context<Self>)| {
-            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+        let act = |f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
                 this.menu = None;
-                f(this, cx);
+                f(this, window, cx);
                 cx.notify();
             })
         };
+        let sep = || div().my(px(3.)).h(px(1.)).bg(BORDER_SUBTLE);
         let editable = self.model.editable();
-        let cells_editable = self.selection.is_some_and(|s| s.cols().any(|c| self.model.column_editable(c)));
+        let cells_editable = self.selection.as_ref().is_some_and(|s| s.cols().into_iter().any(|c| self.model.column_editable(c)));
+        let col = self.selection.as_ref().map(|s| s.active().1);
+        let sorted_here = col.is_some() && self.sort.map(|s| s.col) == col;
+        let has_panel = self.open_value.is_some();
         deferred(
             anchored()
                 .position(at)
                 .snap_to_window_with_margin(px(8.))
                 .child(
                     div()
-                        .id("sql-grid-menu")
+                        .id("query-grid-menu")
                         .child(crate::overlay::recorder(at, 0))
-                        .min_w(px(190.))
+                        .min_w(px(210.))
                         .p(px(4.))
                         .flex()
                         .flex_col()
@@ -1115,32 +1065,97 @@ impl ResultGrid {
                             this.menu = None;
                             cx.notify();
                         }))
-                        .child(
-                            item("g-copy", "Copy", "⌘C", true)
-                                .on_click(act(|this, cx| this.copy(false, cx))),
-                        )
-                        .child(
-                            item("g-copy-h", "Copy with headers", "⇧⌘C", true)
-                                .on_click(act(|this, cx| this.copy(true, cx))),
-                        )
+                        .child(item("qg-copy", "Copy", "⌘C", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::Tsv, cx))))
+                        .child(item("qg-copy-h", "Copy with headers", "⇧⌘C", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::TsvHeaders, cx))))
+                        .child(item("qg-copy-csv", "Copy as CSV", "", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::Csv, cx))))
+                        .child(item("qg-copy-json", "Copy as JSON", "", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::Json, cx))))
+                        .child(item("qg-copy-sql", "Copy as SQL INSERT", "", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::SqlInsert, cx))))
+                        .child(item("qg-copy-md", "Copy as Markdown", "", true).on_click(act(|this, _, cx| this.copy_as(CopyFormat::Markdown, cx))))
+                        .child(sep())
+                        .child(item("qg-sort-asc", "Sort ascending", "", col.is_some()).on_click(act(|this, _, cx| {
+                            if let Some(c) = this.selection.as_ref().map(|s| s.active().1) {
+                                this.sort_by(Some(SortBy { col: c, dir: Dir::Asc }), cx);
+                            }
+                        })))
+                        .child(item("qg-sort-desc", "Sort descending", "", col.is_some()).on_click(act(|this, _, cx| {
+                            if let Some(c) = this.selection.as_ref().map(|s| s.active().1) {
+                                this.sort_by(Some(SortBy { col: c, dir: Dir::Desc }), cx);
+                            }
+                        })))
+                        .when(self.sort.is_some(), |d| {
+                            d.child(item("qg-sort-none", if sorted_here { "Clear sort" } else { "Clear sort (other column)" }, "", true).on_click(act(|this, _, cx| this.sort_by(None, cx))))
+                        })
+                        .when(has_panel, |d| d.child(item("qg-value", "Open in value panel", "⇧↩", true).on_click(act(Self::open_value_panel))))
                         .when(editable, |d| {
-                            d.child(div().my(px(3.)).h(px(1.)).bg(BORDER_SUBTLE))
-                                .child(
-                                    item("g-null", "Set NULL", "⇧⌘N", cells_editable)
-                                        .when(cells_editable, |d| d.on_click(act(Self::set_null))),
-                                )
-                                .child(
-                                    item("g-add", "Add row", "⌘N", true)
-                                        .on_click(act(Self::add_row)),
-                                )
-                                .child(
-                                    item("g-del", "Delete row(s)", "⌘⌫", true)
-                                        .on_click(act(Self::delete_selected_rows)),
-                                )
+                            d.child(sep())
+                                .child(item("qg-null", "Set NULL", "⇧⌘N", cells_editable).when(cells_editable, |d| d.on_click(act(|this, _, cx| this.set_null(cx)))))
+                                .child(item("qg-add", "Add row", "⌘N", true).on_click(act(|this, _, cx| this.add_row(cx))))
+                                .child(item("qg-del", "Delete row(s)", "⌘⌫", true).on_click(act(|this, _, cx| this.delete_selected_rows(cx))))
                         }),
                 ),
         )
         .with_priority(1)
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The model under a sort: staging stays keyed by model rows.
+    use super::model::{GridModel, RowState};
+    use super::sort::{self, Dir, Key};
+    use sql_core::{Column, TableRef, Value};
+    use sql_lang::{EditSource, RowEdit};
+
+    fn grid() -> GridModel {
+        let col = |n: &str, t: &str| Column { name: n.into(), type_name: t.into(), origin: None };
+        let mut m = GridModel::new(vec![col("id", "int4"), col("name", "text")]);
+        m.append((1..=4).map(|i| vec![Value::Int(i), Value::Text(format!("n{}", 5 - i))]).collect());
+        m.set_source(
+            Some(EditSource { table: TableRef::new(None, "t"), key_columns: vec!["id".into()], column_map: vec![Some("id".into()), Some("name".into())] }),
+            Vec::new(),
+        );
+        m
+    }
+
+    fn order(m: &GridModel, col: usize, dir: Dir) -> Vec<usize> {
+        let keys: Vec<Key> = (0..m.base_count()).map(|r| Key::of(m.cell(r, col))).collect();
+        sort::order(&keys, dir, m.row_count())
+    }
+
+    #[test]
+    fn edits_through_a_sorted_view_key_the_right_rows() {
+        let mut m = grid();
+        let o = order(&m, 1, Dir::Asc); // n1..n4 → ids 4,3,2,1
+        assert_eq!(o, vec![3, 2, 1, 0]);
+        // Display row 0 is model row 3 (id 4).
+        m.set(o[0], 1, Value::Text("x".into()));
+        assert_eq!(m.pending_edits(), vec![RowEdit::Update { key: vec![("id".into(), Value::Int(4))], set: vec![("name".into(), Value::Text("x".into()))] }]);
+    }
+
+    #[test]
+    fn sorted_delete_then_commit_drops_the_right_rows() {
+        let mut m = grid();
+        let o = order(&m, 0, Dir::Desc); // ids 4,3,2,1
+        let mut rows: Vec<usize> = [0, 1].iter().map(|&d| o[d]).collect();
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        for r in rows {
+            m.delete_rows(r..=r);
+        }
+        assert_eq!(m.row_state(3), RowState::Deleted);
+        assert_eq!(m.row_state(2), RowState::Deleted);
+        m.commit();
+        assert_eq!(m.row_count(), 2);
+        assert_eq!((m.cell(0, 0), m.cell(1, 0)), (Some(&Value::Int(1)), Some(&Value::Int(2))));
+    }
+
+    #[test]
+    fn new_rows_stay_at_the_bottom_of_a_sort() {
+        let mut m = grid();
+        let r = m.add_row().unwrap();
+        m.set(r, 1, Value::Text("a".into()));
+        let o = order(&m, 1, Dir::Asc);
+        assert_eq!(o.last(), Some(&r));
+        assert_eq!(o.len(), 5);
     }
 }
