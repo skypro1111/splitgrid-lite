@@ -1440,8 +1440,9 @@ impl CodePane {
                             .text_size(px(14.))
                             .text_color(TEXT_MUTED)
                             .group(group.clone())
-                            .when(!active, |d| d.opacity(0.).hover(|d| d.opacity(1.)))
-                            .hover(|d| d.bg(bg_hover()))
+                            .when(!active, |d| d.opacity(0.))
+                            // One hover style (a second one trips gpui's debug assertion).
+                            .hover(move |d| if active { d.bg(bg_hover()) } else { d.bg(bg_hover()).opacity(1.) })
                             .child("×")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();

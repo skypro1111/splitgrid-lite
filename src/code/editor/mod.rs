@@ -40,6 +40,12 @@ pub struct RunKey {
 
 actions!(code_editor, [CloseFind, ToggleCase, ToggleWord, ToggleRegex]);
 
+/// `SPLITGRID_DEBUG_CODE_PERF=1` prints each frame's layout time and each edit's apply time to stderr.
+pub(super) fn perf_debug() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("SPLITGRID_DEBUG_CODE_PERF").is_ok_and(|v| v == "1"));
+    *ON
+}
+
 /// The key context of the text area (the find widget's inputs are outside it).
 pub const CONTEXT: &str = "CodeEditor";
 
@@ -266,15 +272,20 @@ impl CodeEditor {
 
     /// Brings everything in step with a model outcome: display rows, folds, highlighting, caches, the owner.
     pub(super) fn apply(&mut self, out: Outcome, cx: &mut Context<Self>) {
+        let started = perf_debug().then(std::time::Instant::now);
         if out.text_changed() {
             self.map.apply_edits(self.ed.buffer(), &out.edits);
             self.map.set_folds(self.ed.folds());
             self.grow_widest(&out);
+            let t_hl = std::time::Instant::now();
             if let Some(hl) = self.hl.as_mut()
                 && hl.edit(&out.edits, self.ed.rope())
                 && hl.pending.is_none()
             {
                 self.parse_in_background(cx);
+            }
+            if perf_debug() {
+                eprintln!("code-editor: highlight {:?}", t_hl.elapsed());
             }
             self.schedule_folds(Duration::from_millis(400), cx);
             if let Some(f) = self.find.as_mut() {
@@ -292,6 +303,9 @@ impl CodeEditor {
         if out.scroll_to_cursor {
             self.reveal = true;
             self.reveal_cursor();
+        }
+        if let Some(t) = started {
+            eprintln!("code-editor: apply {} edits in {:?}", out.edits.len(), t.elapsed());
         }
         cx.notify();
     }

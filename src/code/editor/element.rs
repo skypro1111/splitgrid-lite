@@ -142,6 +142,7 @@ impl Element for EditorElement {
         let find_bg = h(crate::theme::ACCENT_AMBER).opacity(0.28);
         let find_current = h(crate::theme::ACCENT_AMBER).opacity(0.55);
 
+        let started = super::perf_debug().then(std::time::Instant::now);
         let view = self.view.clone();
         let focused = view.read(cx).focus.is_focused(window);
         view.update(cx, |v, _cx| {
@@ -442,6 +443,9 @@ impl Element for EditorElement {
                 side.push(fill(Bounds::new(point(scrollbar.left() + px(3.), scrollbar.top() + px(top)), size(sb_w - px(5.), px(th))), number.opacity(if grabbed { 0.6 } else { 0.35 })));
             }
             v.element_cache.end_frame();
+            if let Some(t) = started {
+                eprintln!("code-editor: prepaint {} rows in {:?}", rows.len(), t.elapsed());
+            }
 
             Paint {
                 frame: v.frame,

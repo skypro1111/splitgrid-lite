@@ -81,7 +81,7 @@ impl CodeEditor {
             let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
             let repl = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
             let subs = vec![
-                cx.subscribe_in(&query, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                cx.subscribe_in(&query, window, |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
                         if let Some(f) = this.find.as_mut() {
                             f.rebuild(cx);
@@ -89,7 +89,7 @@ impl CodeEditor {
                         this.find_from_selection_start(cx);
                         this.refresh_find(cx);
                     }
-                    InputEvent::PressEnter { .. } => this.find_step(!window.modifiers().shift, cx),
+                    InputEvent::PressEnter { shift, .. } => this.find_step(!shift, cx),
                     _ => {}
                 }),
                 cx.subscribe_in(&repl, window, |this, _, ev: &InputEvent, window, cx| {

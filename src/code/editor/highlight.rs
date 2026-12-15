@@ -81,11 +81,17 @@ impl Highlight {
         Highlight { language: language.to_owned(), h, generation: 0, pending: None, since: Vec::new() }
     }
 
-    /// Follows applied edits within the sync budget; `true` when a background parse is due.
+    /// Follows applied edits within the sync budget; `true` when a background parse is due. While one runs, the
+    /// edits only move the old tree along (no parse: it would run out of budget again on every keystroke) and
+    /// are kept to replay onto the background result.
     pub fn edit(&mut self, edits: &[ChangeEdit], rope: &Rope) -> bool {
         self.generation += 1;
         if self.pending.is_some() {
             self.since.extend_from_slice(edits);
+            for e in edits {
+                self.h.edit_tree(Some(input_edit(e)), rope);
+            }
+            return false;
         }
         !apply(&mut self.h, edits, rope, Some(SYNC_BUDGET))
     }
