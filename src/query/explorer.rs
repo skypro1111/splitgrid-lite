@@ -661,7 +661,7 @@ impl SqlPane {
     pub(super) fn tree_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let k = &ev.keystroke;
         let m = &k.modifiers;
-        if m.alt || m.control || m.function {
+        if m.alt || m.control {
             return false;
         }
         let mods = tree::Mods { cmd: m.platform, shift: m.shift };
