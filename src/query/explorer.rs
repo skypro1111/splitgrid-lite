@@ -20,6 +20,16 @@ use super::store::{Password, SavedSql};
 use super::tree::{self, Cmd, ConnEntry, ConnStatus, DbState, Load, Node};
 use super::{AfterTx, Modal, Phase, SqlPane, store};
 
+/// The password to connect with: the store's when it has one; a password typed this session only when the
+/// store can't open its own (`Ask`); `None`: ask the user.
+fn choose_password(stored: Password, typed: Option<&str>) -> Option<String> {
+    match stored {
+        Password::None => Some(String::new()),
+        Password::Known(p) => Some(p),
+        Password::Ask => typed.map(str::to_owned),
+    }
+}
+
 /// The database a saved connection's own session opens: the file for SQLite.
 fn default_db(conn: &SavedSql) -> String {
     match conn.dialect() {
@@ -76,13 +86,9 @@ impl SqlPane {
     /// The password to open `conn` with; None when the user has to type it first
     /// (the prompt then opens `db` of the connection, or the connection itself).
     fn password_for(&mut self, conn: &SavedSql, db: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        if let Some(p) = self.passwords.get(&conn.id) {
-            return Some(p.clone());
-        }
-        match store(cx).borrow().password(conn) {
-            Password::None => return Some(String::new()),
-            Password::Known(p) => return Some(p),
-            Password::Ask => {}
+        let stored = store(cx).borrow().password(conn);
+        if let Some(p) = choose_password(stored, self.passwords.get(&conn.id).map(String::as_str)) {
+            return Some(p);
         }
         let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Password"));
         let (id, db1) = (conn.id.clone(), db.clone());
@@ -181,11 +187,14 @@ impl SqlPane {
     fn keep_typed_password(&mut self, id: &str, cx: &mut Context<Self>) {
         let store = store(cx);
         let ask = store.borrow().get(id).is_some_and(|c| store.borrow().password(c) == Password::Ask);
-        if ask
-            && let Some(p) = self.passwords.get(id)
-            && let Err(e) = store.borrow_mut().set_password(id, p)
-        {
-            log::warn!("saving the SQL password: {e:#}");
+        if ask && let Some(p) = self.passwords.get(id) {
+            match store.borrow_mut().set_password(id, p) {
+                // The store has it now: the copy in memory would only go stale.
+                Ok(()) => {
+                    self.passwords.remove(id);
+                }
+                Err(e) => log::warn!("saving the SQL password: {e:#}"),
+            }
         }
     }
 
@@ -681,6 +690,8 @@ impl SqlPane {
         let sub = cx.subscribe_in(&dialog, window, |this, _, ev: &DialogEvent, window, cx| {
             this.modal = None;
             if let DialogEvent::Saved { id, connect } = ev {
+                // The dialog may have changed the password (or the server it is for).
+                this.passwords.remove(id);
                 this.sync_connections(cx);
                 this.reopen(id, window, cx);
                 this.tree.selected = Some(tree::conn_key(id));
@@ -708,6 +719,7 @@ impl SqlPane {
 
     pub(super) fn delete_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         self.modal = None;
+        self.passwords.remove(id);
         if self.conn.as_ref().is_some_and(|c| c.id == id) {
             self.clear_active(cx);
         }
@@ -794,5 +806,18 @@ impl SqlPane {
             }
         }
         self.debug_tree(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Password, choose_password};
+
+    #[test]
+    fn the_stored_password_wins_over_one_typed_earlier() {
+        assert_eq!(choose_password(Password::Known("new".into()), Some("old")), Some("new".into()), "edited in the dialog: the cache is stale");
+        assert_eq!(choose_password(Password::None, Some("old")), Some(String::new()));
+        assert_eq!(choose_password(Password::Ask, Some("typed")), Some("typed".into()));
+        assert_eq!(choose_password(Password::Ask, None), None, "ask the user");
     }
 }
