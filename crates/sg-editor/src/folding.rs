@@ -122,6 +122,84 @@ pub fn compute_fold_ranges(rope: &Rope, version: u64, tab_size: usize, off_side:
     Some(FoldRanges { version, ranges: indent_ranges(rope, tab_size, off_side, cancel)? })
 }
 
+/// Moves cached ranges through edits, so the line numbers stay right until a fresh computation lands: lines
+/// below an edit shift, ranges starting on replaced lines drop, ends on replaced lines clamp. Edits that keep
+/// the line count change nothing. Then the ranges count as computed for `version`.
+pub fn shift_ranges(ranges: &mut FoldRanges, edits: &[ChangeEdit], version: u64) {
+    for mut run in RowEdits::runs(edits) {
+        // Edits that keep the line count move nothing.
+        run.keep_line_changes();
+        let n = run.rows.len();
+        if n == 0 {
+            continue;
+        }
+        ranges.ranges.retain_mut(|r| {
+            let i = run.rows.partition_point(|x| x.1 < r.start_line);
+            if i < n && run.rows[i].0 < r.start_line {
+                return false;
+            }
+            let s = (r.start_line as isize + run.before[i]) as usize;
+            let j = run.rows.partition_point(|x| x.1 < r.end_line);
+            let end = if j < n && run.rows[j].0 < r.end_line {
+                ((run.rows[j].2 as isize + run.before[j]) as usize).max(s)
+            } else {
+                (r.end_line as isize + run.before[j]) as usize
+            };
+            *r = FoldRange::new(s, end);
+            end > s
+        });
+    }
+    ranges.version = version;
+}
+
+/// A run of edits applied back to front (each ends at or before the previous one's start), so all their rows are
+/// in the coordinates from before the run; kept ascending, with the line delta of the edits before each.
+struct RowEdits {
+    /// (start row, old end row, new end row) per edit, ascending.
+    rows: Vec<(usize, usize, usize)>,
+    /// `before[i]`: the summed line delta of edits `0..i` (`before[n]`: of all).
+    before: Vec<isize>,
+}
+
+impl RowEdits {
+    fn runs(edits: &[ChangeEdit]) -> Vec<RowEdits> {
+        let mut runs = Vec::new();
+        let mut cur: Vec<&ChangeEdit> = Vec::new();
+        for e in edits {
+            if cur.last().is_some_and(|p| e.old_end_byte > p.start_byte) {
+                runs.push(RowEdits::from_desc(&cur));
+                cur.clear();
+            }
+            cur.push(e);
+        }
+        if !cur.is_empty() {
+            runs.push(RowEdits::from_desc(&cur));
+        }
+        runs
+    }
+
+    fn from_desc(desc: &[&ChangeEdit]) -> RowEdits {
+        RowEdits::from_rows(desc.iter().rev().map(|e| (e.start_pos.row, e.old_end_pos.row, e.new_end_pos.row)).collect())
+    }
+
+    /// Drops the edits that keep the line count (their deltas are 0, so the sums stay right).
+    fn keep_line_changes(&mut self) {
+        let rows = std::mem::take(&mut self.rows).into_iter().filter(|r| r.1 != r.2).collect();
+        *self = RowEdits::from_rows(rows);
+    }
+
+    fn from_rows(rows: Vec<(usize, usize, usize)>) -> RowEdits {
+        let mut before = Vec::with_capacity(rows.len() + 1);
+        let mut acc = 0isize;
+        before.push(0);
+        for &(_, r1, r2) in &rows {
+            acc += r2 as isize - r1 as isize;
+            before.push(acc);
+        }
+        RowEdits { rows, before }
+    }
+}
+
 /// Whether a language folds off-side (blank lines at a block's end don't belong to it).
 pub fn is_off_side(language: &str) -> bool {
     matches!(language, "python" | "yaml" | "graphql" | "markdown")
@@ -233,30 +311,36 @@ impl FoldState {
 
     /// Follows edits (in the order they were applied): folds below an edit shift with it, folds an edit touches
     /// open (except edits that stay on a fold's header line), folds above stay. Returns whether anything changed.
+    /// Edits within visible lines cost O(log folds) each; a batch that adds or removes lines costs
+    /// O(folds × log edits) once.
     pub fn apply_edits(&mut self, edits: &[ChangeEdit]) -> bool {
-        if self.folded.is_empty() || edits.is_empty() {
+        if self.folded.is_empty() {
             return false;
         }
-        let before = self.folded.clone();
-        for e in edits {
-            let (r0, r1, r2) = (e.start_pos.row, e.old_end_pos.row, e.new_end_pos.row);
-            let delta = r2 as isize - r1 as isize;
+        let mut changed = false;
+        for run in RowEdits::runs(edits) {
+            if run.rows.iter().all(|&(r0, r1, r2)| r0 == r1 && r1 == r2 && !self.is_line_hidden(r0)) {
+                continue;
+            }
+            let before = self.folded.len();
+            let mut moved = false;
             self.folded = std::mem::take(&mut self.folded)
                 .into_iter()
                 .filter_map(|(s, end)| {
-                    if r1 < s {
-                        Some(((s as isize + delta) as usize, (end as isize + delta) as usize))
-                    } else if r0 > end || (r0 == s && r1 == s && r2 == s) {
-                        Some((s, end))
-                    } else {
-                        None
+                    let i = run.rows.partition_point(|r| r.1 < s);
+                    let touched = run.rows[i..].iter().take_while(|r| r.0 <= end).any(|&(r0, r1, r2)| !(r0 == s && r1 == s && r2 == s));
+                    if touched {
+                        return None;
                     }
+                    let d = run.before[i];
+                    moved |= d != 0;
+                    Some(((s as isize + d) as usize, (end as isize + d) as usize))
                 })
                 .collect();
-        }
-        let changed = before != self.folded;
-        if changed {
-            self.rebuild();
+            if moved || self.folded.len() != before {
+                changed = true;
+                self.rebuild();
+            }
         }
         changed
     }

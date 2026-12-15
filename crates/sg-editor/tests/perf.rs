@@ -154,6 +154,40 @@ fn fifty_megabytes_stay_interactive() {
         let _ = sg_editor::matching_bracket(e.buffer(), o);
     });
 
+    // Many folds: typing on visible lines is O(log folds), adding lines O(folds).
+    let mut small = String::new();
+    while small.len() < 2 << 20 {
+        small.push_str("fn item() {\n    let a = 1;\n    call(a);\n}\n");
+    }
+    let mut f = Editor::new(&small, Settings::for_language("rust"));
+    let ranges = sg_editor::compute_fold_ranges(f.rope(), f.version(), 4, false, &CancelToken::new()).unwrap();
+    f.set_fold_ranges(ranges);
+    f.handle(Command::FoldAll, &layout);
+    eprintln!("{:<40} {}", "folds in the 2 MB file", f.folds().folded().count());
+    let headers: Vec<Selection> = (0..100).map(|k| Selection::caret(f.buffer().line_end(k * 4 * 40))).collect();
+    f.set_selections(Selections::new(headers.clone(), 0));
+    measure("type at 100 cursors, 5000 folds", 50, |_| {
+        f.insert_text("x");
+    });
+    measure("newline at 100 cursors, 5000 folds", 10, |_| {
+        f.set_selections(Selections::new(headers.clone(), 0));
+        f.handle(Command::Undo, &layout);
+        f.handle(Command::Newline, &layout);
+    });
+
+    // Wrap on, at the 2 MB limit.
+    let mut w = Editor::new(&small, Settings::for_language("rust"));
+    let t = Instant::now();
+    let mut wmap = DisplayMap::new(w.buffer(), 4);
+    wmap.set_wrap(w.buffer(), Some(20), 4);
+    eprintln!("{:<40} {:>9.1?}  ({} rows)", "wrap 2 MB at 20 columns", t.elapsed(), wmap.row_count());
+    w.set_selections(Selections::caret(w.buffer().line_start(30_000) + 10));
+    measure("type + wrapped display map update", 100, |i| {
+        let out = if i % 10 == 9 { w.handle(Command::Newline, &layout) } else { w.insert_text("word ") };
+        wmap.apply_edits(w.buffer(), &out.edits);
+        wmap.set_folds(w.folds());
+    });
+
     // Whole-document operations are explicit and bounded; report them without the per-keystroke budget.
     let t = Instant::now();
     let n = find::count(e.rope(), &s, find::MATCH_CAP, &CancelToken::new()).unwrap();
@@ -168,5 +202,11 @@ fn fifty_megabytes_stay_interactive() {
     let t = Instant::now();
     let _ = sg_editor::detect_indentation(e.rope());
     eprintln!("{:<40} {:>9.1?}", "detect indentation", t.elapsed());
+    let t = Instant::now();
+    let out = e.replace_all(&s, "evaluate", &CancelToken::new()).unwrap();
+    eprintln!("{:<40} {:>9.1?}  ({} edits)", "replace all (50 MB)", t.elapsed(), out.edits.len());
+    let t = Instant::now();
+    e.handle(Command::Undo, &layout);
+    eprintln!("{:<40} {:>9.1?}", "undo replace all", t.elapsed());
     let _ = layout.row_count(e.buffer());
 }

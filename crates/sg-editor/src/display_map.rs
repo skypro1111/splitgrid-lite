@@ -183,7 +183,15 @@ pub struct DisplayMap {
 impl DisplayMap {
     /// Wrap off, no folds.
     pub fn new(buf: &Buffer, tab_size: usize) -> DisplayMap {
-        DisplayMap { tab_size: tab_size.max(1), line_count: buf.line_count(), hidden: Vec::new(), hidden_before: Vec::new(), hidden_row_at: Vec::new(), headers: Vec::new(), wrap: None }
+        DisplayMap {
+            tab_size: tab_size.max(1),
+            line_count: buf.line_count(),
+            hidden: Vec::new(),
+            hidden_before: Vec::new(),
+            hidden_row_at: Vec::new(),
+            headers: Vec::new(),
+            wrap: None,
+        }
     }
 
     pub fn tab_size(&self) -> usize {

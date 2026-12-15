@@ -94,6 +94,22 @@ fn replace_all_with_groups() {
 }
 
 #[test]
+fn replacement_expansion_like_vscode() {
+    let s = searcher(r"(\w+)@(?P<host>\w+)", true, true, false);
+    let ex = |r: &str| s.expand("name@site", 0..9, r);
+    assert_eq!(ex("$1_at"), "name_at", "digits only: $1 then _at");
+    assert_eq!(ex("$2x$1"), "sitexname");
+    assert_eq!(ex("${1}0"), "name0");
+    assert_eq!(ex("$0|$&"), "name@site|name@site");
+    assert_eq!(ex("${host}"), "site");
+    assert_eq!(ex("$$1 costs $"), "$1 costs $");
+    assert_eq!(ex("$9 ${nope} $x"), "$9 ${nope} $x", "unknown groups stay as typed");
+    assert_eq!(ex("$10"), "name0", "two digits only when that group exists");
+    let many = searcher(r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", true, true, false);
+    assert_eq!(many.expand("abcdefghij", 0..10, "$10-$1"), "j-a");
+}
+
+#[test]
 fn expand_checks_the_match() {
     let s = searcher(r"(\d)(\d)", true, true, false);
     assert_eq!(s.expand("a12", 1..3, "$2$1"), "21");

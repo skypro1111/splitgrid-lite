@@ -154,21 +154,63 @@ impl Searcher {
         true
     }
 
-    /// The replacement for the match `range` of `line`: `$1`, `${name}`, `$0` expanded for regex queries, the text
-    /// as is for literal ones.
+    /// The replacement for the match `range` of `line`. For regex queries it is expanded the way VS Code does:
+    /// `$1`…`$99` (digits only, so `$1_x` is group 1 then `_x`), `$0` and `$&` for the whole match, `${name}` or
+    /// `${1}`, and `$$` for a dollar; a group that doesn't exist stays as typed. Literal queries insert it as is.
     pub fn expand(&self, line: &str, range: Range<usize>, replacement: &str) -> String {
-        match (&self.re, self.is_regex) {
-            (Some(re), true) => match re.captures_at(line, range.start) {
-                Some(caps) if caps.get(0).is_some_and(|m| m.range() == range) => {
-                    let mut out = String::new();
-                    caps.expand(replacement, &mut out);
-                    out
-                }
-                _ => replacement.to_owned(),
-            },
+        let (Some(re), true) = (&self.re, self.is_regex) else { return replacement.to_owned() };
+        match re.captures_at(line, range.start) {
+            Some(caps) if caps.get(0).is_some_and(|m| m.range() == range) => expand_replacement(&caps, replacement),
             _ => replacement.to_owned(),
         }
     }
+}
+
+/// See [`Searcher::expand`].
+fn expand_replacement(caps: &regex::Captures<'_>, replacement: &str) -> String {
+    let group = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+    let mut out = String::with_capacity(replacement.len());
+    let mut rest = replacement;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).take(2).count();
+        if let Some(r) = after.strip_prefix('$') {
+            out.push('$');
+            rest = r;
+        } else if let Some(r) = after.strip_prefix('&') {
+            out.push_str(group(0));
+            rest = r;
+        } else if digits > 0 {
+            // Two digits only when that group exists ($10 with 9 groups is $1 then 0).
+            let two = digits == 2 && after[..2].parse::<usize>().is_ok_and(|n| n < caps.len());
+            let n = if two { 2 } else { 1 };
+            let idx: usize = after[..n].parse().unwrap_or(0);
+            if idx < caps.len() {
+                out.push_str(group(idx));
+            } else {
+                out.push('$');
+                out.push_str(&after[..n]);
+            }
+            rest = &after[n..];
+        } else if let Some(end) = after.strip_prefix('{').and_then(|a| a.find('}')) {
+            let name = &after[1..end + 1];
+            match name.parse::<usize>() {
+                Ok(idx) if idx < caps.len() => out.push_str(group(idx)),
+                Ok(_) => out.push_str(&rest[i..i + end + 3]),
+                Err(_) => match caps.name(name) {
+                    Some(m) => out.push_str(m.as_str()),
+                    None => out.push_str(&rest[i..i + end + 3]),
+                },
+            }
+            rest = &after[end + 2..];
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn next_char(s: &str, at: usize) -> usize {

@@ -340,8 +340,8 @@ impl Editor {
                 self.history.break_group();
                 self.replace_selections(Selections::new(list, idx), true)
             }
-            Command::SelectNextOccurrence => self.select_next_occurrence(),
-            Command::SelectAllOccurrences => self.select_all_occurrences(),
+            Command::SelectNextOccurrence => self.select_next_occurrence(&CancelToken::new()),
+            Command::SelectAllOccurrences => self.select_all_occurrences(&CancelToken::new()),
             Command::SelectAll => self.set_selections(Selections::single(Selection::new(0, buf.len()))),
             Command::SelectLine => {
                 let new = lines::select_lines(buf, sels);
@@ -435,12 +435,12 @@ impl Editor {
             Command::Redo => self.redo(),
             Command::ToggleFold => {
                 let line = buf.line_of(sels.primary().head);
-                let ranges = self.fold_ranges.ranges.clone();
+                let ranges = self.current_fold_ranges();
                 let changed = self.folds.toggle_fold_at(line, &ranges);
                 self.after_folding(changed)
             }
             Command::FoldAll => {
-                let ranges = self.fold_ranges.ranges.clone();
+                let ranges = self.current_fold_ranges();
                 self.folds.fold_all(&ranges);
                 self.after_folding(true)
             }
@@ -523,6 +523,11 @@ impl Editor {
         Outcome { folds_changed: true, selections_changed: sel_changed, scroll_to_cursor: sel_changed, ..Outcome::default() }
     }
 
+    /// The cached fold ranges when they match the text (none while a recomputation is due).
+    fn current_fold_ranges(&self) -> Vec<crate::folding::FoldRange> {
+        if self.fold_ranges.version == self.buffer.version() { self.fold_ranges.ranges.clone() } else { Vec::new() }
+    }
+
     /// Takes fold ranges computed in the background; ignored when they are for another buffer version.
     pub fn set_fold_ranges(&mut self, ranges: FoldRanges) -> bool {
         if ranges.version != self.buffer.version() {
@@ -545,7 +550,8 @@ impl Editor {
         Some((self.buffer.slice(w), true))
     }
 
-    fn select_next_occurrence(&mut self) -> Outcome {
+    /// ⌘D ([`Command::SelectNextOccurrence`]) with a token: one wrapped scan of the document at most.
+    pub fn select_next_occurrence(&mut self, cancel: &CancelToken) -> Outcome {
         if self.selections.all_empty() {
             let buf = &self.buffer;
             let sels = self.selections.map(|s| buf.word_at(s.head).map_or(*s, |w| Selection::new(w.start, w.end)));
@@ -557,10 +563,9 @@ impl Editor {
         let Ok(searcher) = Searcher::new(&Query { pattern: needle, regex: false, case_sensitive: true, whole_word }) else {
             return Outcome::default();
         };
-        let cancel = CancelToken::new();
         let mut from = self.selections.primary().end();
         for _ in 0..=self.selections.len() {
-            let Some(r) = find::find_next(self.buffer.rope(), &searcher, from, &cancel) else { break };
+            let Some(r) = find::find_next(self.buffer.rope(), &searcher, from, cancel) else { break };
             if !self.selections.contains_range(&r) {
                 let reversed = self.selections.primary().is_reversed();
                 let sels = self.selections.with_added(Selection::from_range(r, reversed));
@@ -574,12 +579,13 @@ impl Editor {
         Outcome::default()
     }
 
-    fn select_all_occurrences(&mut self) -> Outcome {
+    /// ⇧⌘L ([`Command::SelectAllOccurrences`]) with a token: one scan, at most [`MATCH_CAP`] selections.
+    pub fn select_all_occurrences(&mut self, cancel: &CancelToken) -> Outcome {
         let Some((needle, whole_word)) = self.occurrence_needle() else { return Outcome::default() };
         let Ok(searcher) = Searcher::new(&Query { pattern: needle, regex: false, case_sensitive: true, whole_word }) else {
             return Outcome::default();
         };
-        let Some(found) = find::find_all(self.buffer.rope(), &searcher, MATCH_CAP, &CancelToken::new()) else { return Outcome::default() };
+        let Some(found) = find::find_all(self.buffer.rope(), &searcher, MATCH_CAP, cancel) else { return Outcome::default() };
         if found.is_empty() {
             return Outcome::default();
         }
@@ -731,7 +737,9 @@ impl Editor {
             return self.replace_selections(sels, true);
         }
         let before = self.selections.clone();
+        let version_before = self.buffer.version();
         let (changes, removed) = self.buffer.apply(&edits);
+        self.follow_fold_ranges(version_before, &changes);
         let now = self.now();
         self.history.record(&edits, removed, &before, &sels, kind, now);
         self.auto.map(&edits);
@@ -747,12 +755,21 @@ impl Editor {
         out
     }
 
+    /// Keeps the cached fold ranges current through an edit when they were current before it.
+    fn follow_fold_ranges(&mut self, version_before: u64, changes: &[ChangeEdit]) {
+        if self.fold_ranges.version == version_before {
+            crate::folding::shift_ranges(&mut self.fold_ranges, changes, self.buffer.version());
+        }
+    }
+
     fn replay(&mut self, replay: Option<crate::history::Replay>) -> Outcome {
         let Some(replay) = replay else { return Outcome::default() };
         let mut changes = Vec::new();
         let mut folds_changed = false;
         for step in &replay.steps {
+            let version_before = self.buffer.version();
             let (c, _) = self.buffer.apply(step);
+            self.follow_fold_ranges(version_before, &c);
             folds_changed |= self.folds.apply_edits(&c);
             changes.extend(c);
         }

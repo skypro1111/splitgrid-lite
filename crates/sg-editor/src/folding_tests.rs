@@ -109,3 +109,94 @@ fn sync_follows_new_ranges() {
     assert_eq!(f.folded().collect::<Vec<_>>(), vec![FoldRange::new(1, 5)]);
     assert!(!f.sync(&[FoldRange::new(0, 9), FoldRange::new(1, 5)]));
 }
+
+#[test]
+fn cached_ranges_shift_with_line_changes() {
+    let mut buf = Buffer::new("a\nfn x {\n  y\n}\nfn z {\n  w\n}\n");
+    let mut rs = FoldRanges { version: buf.version(), ranges: vec![FoldRange::new(1, 2), FoldRange::new(4, 5)] };
+    let e = edit(&mut buf, 0..0, "new\n");
+    shift_ranges(&mut rs, &e, buf.version());
+    assert_eq!(rs.ranges, vec![FoldRange::new(2, 3), FoldRange::new(5, 6)]);
+    assert_eq!(rs.version, buf.version());
+    let at = buf.line_start(2) + 1;
+    let e = edit(&mut buf, at..at, "q");
+    shift_ranges(&mut rs, &e, buf.version());
+    assert_eq!(rs.ranges.len(), 2, "same line count: nothing moves");
+    // Deleting lines 2..=3 drops the range that started there.
+    let (a, b) = (buf.line_start(2), buf.line_start(4));
+    let e = edit(&mut buf, a..b, "");
+    shift_ranges(&mut rs, &e, buf.version());
+    assert_eq!(rs.ranges, vec![FoldRange::new(3, 4)]);
+}
+
+#[test]
+fn edits_on_visible_lines_leave_folds_alone_cheaply() {
+    let mut buf = Buffer::new("a\nb\nc\nd\ne\n");
+    let mut f = FoldState::new();
+    f.fold(FoldRange::new(1, 2));
+    let at = buf.line_start(4);
+    let e = edit(&mut buf, at..at, "x");
+    assert!(!f.apply_edits(&e));
+    let at = buf.line_start(2);
+    let e = edit(&mut buf, at..at, "x");
+    assert!(f.apply_edits(&e), "a hidden line edited: the fold opens");
+    assert!(f.is_empty());
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n.max(1)
+    }
+}
+
+#[test]
+fn a_batch_moves_folds_like_its_edits_one_by_one() {
+    let mut rng = Lcg(3);
+    for round in 0..300 {
+        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let mut buf = Buffer::new(&text);
+        let mut whole = FoldState::new();
+        let mut ranges = FoldRanges { version: 0, ranges: Vec::new() };
+        for _ in 0..6 {
+            let s = rng.next(28);
+            let r = FoldRange::new(s, s + 1 + rng.next(4));
+            whole.fold(r);
+            ranges.ranges.push(r);
+        }
+        ranges.ranges.sort();
+        ranges.ranges.dedup_by_key(|r| r.start_line);
+        let mut edits = Vec::new();
+        let mut at = 0;
+        while edits.len() < 1 + rng.next(5) {
+            let s = at + rng.next(40);
+            let e = s + rng.next(12);
+            if e > buf.len() {
+                break;
+            }
+            let t = ["", "x", "\n", "a\nb", "\n\n"][rng.next(5)];
+            edits.push(Edit::new(s..e, t));
+            // The next edit starts on a later line: two edits on one row are ordered by column, which line
+            // numbers can't tell apart (the batch then clamps a little differently, both fine for a cache).
+            if buf.line_of(e) >= buf.max_line() {
+                break;
+            }
+            at = buf.line_start(buf.line_of(e) + 1);
+        }
+        let (changes, _) = buf.apply(&edits);
+        let original = ranges.clone();
+        let mut one_by_one = whole.clone();
+        let mut ranges_one = ranges.clone();
+        for c in &changes {
+            one_by_one.apply_edits(std::slice::from_ref(c));
+            shift_ranges(&mut ranges_one, std::slice::from_ref(c), 1);
+        }
+        ranges_one.version = 1;
+        whole.apply_edits(&changes);
+        shift_ranges(&mut ranges, &changes, 1);
+        assert_eq!(whole, one_by_one, "round {round}");
+        assert_eq!(ranges, ranges_one, "round {round} {original:?}");
+    }
+}

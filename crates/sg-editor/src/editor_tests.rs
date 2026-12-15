@@ -111,9 +111,12 @@ fn auto_close_overtype_and_pair_backspace_through_the_editor() {
     run(&mut e, Command::Backspace);
     assert_eq!(show(&e), "f|", "the empty auto pair goes as a whole");
     type_str(&mut e, "(");
+    assert_eq!(e.auto_closed().pairs(), &[(1, 2)]);
     run(&mut e, Command::Move { movement: Movement::Right, select: false });
+    assert!(e.auto_closed().pairs().is_empty(), "the caret left the pair");
     run(&mut e, Command::Move { movement: Movement::Left, select: false });
-    assert!(e.auto_closed().pairs().is_empty() || e.auto_closed().pairs().len() == 1);
+    run(&mut e, Command::Backspace);
+    assert_eq!(show(&e), "f|)", "a pair we no longer track: only the opening char goes");
 }
 
 #[test]
@@ -316,6 +319,23 @@ fn folds_toggle_hide_cursors_and_open_on_moves_and_edits() {
 }
 
 #[test]
+fn cached_fold_ranges_follow_edits_until_fresh_ones_land() {
+    let mut e = editor("a\nfn x() {\n    |y\n}\n");
+    let r = crate::folding::compute_fold_ranges(e.rope(), e.version(), 4, false, &CancelToken::new()).unwrap();
+    let stale = r.clone();
+    assert!(!e.set_fold_ranges(r));
+    e.set_selections(Selections::caret(0));
+    e.insert_text("\n");
+    assert_eq!(e.fold_ranges().ranges, vec![FoldRange::new(2, 3)], "shifted with the new line");
+    assert!(!e.set_fold_ranges(stale), "a result for an older version is ignored");
+    e.set_selections(Selections::caret(e.buffer().line_start(2)));
+    run(&mut e, Command::ToggleFold);
+    assert!(e.folds().is_folded(2));
+    run(&mut e, Command::Undo);
+    assert_eq!(e.fold_ranges().ranges, vec![FoldRange::new(1, 2)], "undo shifts them back");
+}
+
+#[test]
 fn save_state_and_line_endings() {
     let mut e = Editor::new("a\r\nb", Settings::default());
     assert!(!e.is_dirty());
@@ -396,8 +416,16 @@ fn apply_to_oracle(oracle: &mut String, edits: &[ChangeEdit], after: &str) {
     *oracle = after.to_owned();
 }
 
+/// Selections without goals (anchor, head pairs and the primary index), for comparing states.
+type SelKey = (Vec<(usize, usize)>, usize);
+
+fn sel_key(s: &Selections) -> SelKey {
+    (s.iter().map(|x| (x.anchor, x.head)).collect(), s.primary_index())
+}
+
 #[test]
 fn random_commands_keep_everything_consistent() {
+    use crate::display_map::DisplayMap;
     let cmds = [
         Command::Backspace,
         Command::Delete,
@@ -420,23 +448,39 @@ fn random_commands_keep_everything_consistent() {
         Command::Move { movement: Movement::Down, select: true },
         Command::Collapse,
         Command::Cut,
+        Command::Undo,
+        Command::Redo,
+        Command::ToggleFold,
+        Command::FoldAll,
     ];
-    let texts = ["a", "(", ")", "\"", "{", "}", " ", "ж", "😀", "x y", "\n"];
+    let texts = ["a", "(", ")", "\"", "{", "}", " ", "ж", "😀", "x y", "\n", "    "];
     for seed in 0..40 {
-        let mut e = editor("fn main() {\n    let x = 1;|\n}\n");
+        let mut e = editor("fn main() {\n    let x = 1;|\n    if x {\n        y();\n    }\n}\n");
         let mut rng = Lcg(seed * 7919 + 1);
-        let mut history: Vec<(String, Selections)> = vec![(e.buffer().to_string(), e.selections().clone())];
+        // Every (text, selections) an undo or redo may come back to.
+        let mut states: Vec<(String, SelKey)> = vec![(e.buffer().to_string(), sel_key(e.selections()))];
         let mut oracle = e.buffer().to_string();
+        let mut map = DisplayMap::new(e.buffer(), 4);
+        map.set_wrap(e.buffer(), Some(12), 4);
+        let mut changes = 0;
         for step in 0..150 {
             let before = e.buffer().to_string();
-            let out = match rng.next(4) {
+            let sels_before = sel_key(e.selections());
+            if rng.next(5) == 0 {
+                let r = crate::folding::compute_fold_ranges(e.rope(), e.version(), 4, false, &CancelToken::new()).unwrap();
+                e.set_fold_ranges(r);
+            }
+            let cmd = cmds[rng.next(cmds.len())].clone();
+            let branch = rng.next(4);
+            let is_history = branch >= 2 && matches!(cmd, Command::Undo | Command::Redo);
+            let out = match branch {
                 0 => e.insert_text(texts[rng.next(texts.len())]),
                 1 => {
                     let at = e.buffer().clamp(rng.next(e.buffer().len() + 1));
                     let other = e.buffer().clamp(rng.next(e.buffer().len() + 1));
                     e.set_selections(Selections::new(vec![Selection::new(at, at), Selection::new(other, at.max(other))], 0))
                 }
-                _ => run(&mut e, cmds[rng.next(cmds.len())].clone()),
+                _ => run(&mut e, cmd.clone()),
             };
             let after = e.buffer().to_string();
             assert_eq!(oracle, before, "seed {seed} step {step}");
@@ -447,27 +491,53 @@ fn random_commands_keep_everything_consistent() {
             }
             e.buffer().rope().assert_invariants();
             if out.text_changed() {
-                history.push((after, e.selections().clone()));
+                changes += 1;
+                if is_history {
+                    let key = (after.clone(), sel_key(e.selections()));
+                    assert!(states.contains(&key), "seed {seed} step {step}: {cmd:?} came back to an unknown state {key:?}");
+                } else {
+                    states.push((before, sels_before));
+                    states.push((after.clone(), sel_key(e.selections())));
+                }
+            }
+            // The view's display map, updated incrementally, matches a rebuild.
+            map.apply_edits(e.buffer(), &out.edits);
+            map.set_folds(e.folds());
+            let mut fresh = DisplayMap::new(e.buffer(), 4);
+            fresh.set_wrap(e.buffer(), Some(12), 4);
+            fresh.set_folds(e.folds());
+            assert_eq!(map.row_count(), fresh.row_count(), "seed {seed} step {step}");
+            assert_eq!(map.rows(e.buffer(), 0..usize::MAX), fresh.rows(e.buffer(), 0..usize::MAX), "seed {seed} step {step}");
+            for line in 0..e.buffer().line_count() {
+                assert_eq!(map.line_to_row(line), fresh.line_to_row(line));
+            }
+            for s in e.selections().iter() {
+                assert!(!e.folds().is_line_hidden(e.buffer().line_of(s.head)), "seed {seed} step {step}: a cursor in a fold");
             }
         }
-        // Undo everything: each text seen comes back in reverse order, ending at the start.
-        let mut seen = 0;
-        let last = e.buffer().to_string();
-        while e.history().can_undo() {
-            let out = e.undo();
-            let after = e.buffer().to_string();
-            apply_to_oracle(&mut oracle, &out.edits, &after);
-            seen += 1;
-            assert!(history.iter().any(|(t, _)| *t == after), "seed {seed}: undo produced a text never seen");
-        }
-        assert_eq!(e.buffer().to_string(), history[0].0, "seed {seed}");
-        assert!(seen > 0);
-        assert!(history.len() > 30, "seed {seed}: only {} edits", history.len());
+        assert!(changes > 30, "seed {seed}: only {changes} edits");
+        // Undo everything, then redo everything: every state on the way is one seen before.
+        // Undo commands in the mix may have left redo steps: go to the tip first.
         while e.history().can_redo() {
             let out = e.redo();
             let after = e.buffer().to_string();
             apply_to_oracle(&mut oracle, &out.edits, &after);
         }
-        assert_eq!(e.buffer().to_string(), last, "seed {seed}: redo all comes back");
+        let last = (e.buffer().to_string(), sel_key(e.selections()));
+        while e.history().can_undo() {
+            let out = e.undo();
+            let after = e.buffer().to_string();
+            apply_to_oracle(&mut oracle, &out.edits, &after);
+            assert!(states.contains(&(after, sel_key(e.selections()))), "seed {seed}: undo came back to an unknown state");
+        }
+        assert_eq!(e.buffer().to_string(), states[0].0, "seed {seed}");
+        while e.history().can_redo() {
+            let out = e.redo();
+            let after = e.buffer().to_string();
+            apply_to_oracle(&mut oracle, &out.edits, &after);
+            assert!(states.contains(&(after, sel_key(e.selections()))), "seed {seed}: redo came back to an unknown state");
+        }
+        assert_eq!(e.buffer().to_string(), last.0, "seed {seed}: redo all comes back");
     }
 }
+

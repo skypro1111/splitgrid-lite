@@ -150,8 +150,9 @@ impl Selections {
     }
 
     /// Whether some selection covers exactly `range`.
+    /// O(log n): the list is sorted and disjoint.
     pub fn contains_range(&self, range: &Range<usize>) -> bool {
-        self.list.iter().any(|s| s.range() == *range)
+        self.list.binary_search_by_key(&(range.start, range.end), |s| (s.start(), s.end())).is_ok()
     }
 
     fn normalize(&mut self) {
