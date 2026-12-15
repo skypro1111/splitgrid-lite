@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Rope};
+use gpui_kit::component::highlighter::SyntaxHighlighter;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Rope};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 // Zoom-aware: scales with the whole-window UI zoom (crate::ui).
@@ -20,6 +21,7 @@ use crate::ui::px;
 
 use crate::assets::icon;
 use crate::theme::*;
+use super::editor::{CodeEditor, EditorEvent, Options};
 use super::explorer::find::{self, FindRow};
 use super::explorer::keys::{self, ClickAction, KeyAction, Mods};
 use super::explorer::ops::{self, Clipboard, Outcome};
@@ -34,9 +36,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseTab, Some("Code")),
         KeyBinding::new("cmd-b", ToggleExplorer, Some("Code")),
         KeyBinding::new("cmd-/", ToggleComment, Some("Code")),
-        // In the editor only (elsewhere ⌘⇧D splits the pane down).
+        // In the editor only (elsewhere ⌘⇧D splits the pane down); the editor binds it in its own context too.
         KeyBinding::new("cmd-shift-d", Duplicate, Some("Code > Input")),
     ]);
+    super::editor::bind_keys(cx);
 }
 
 const SIDEBAR_MIN: f32 = 160.;
@@ -55,14 +58,21 @@ const READONLY_LINE: usize = 100_000;
 
 /// A file read from disk with how the editor should take it.
 struct Loaded {
-    text: String,
+    buffer: sg_editor::Buffer,
     wrap: bool,
     plain: bool,
     /// Why it opens read-only.
     readonly: Option<String>,
+    /// The longest line in bytes.
+    longest: usize,
+    /// The highlighter language ("text" for plain files).
+    language: &'static str,
+    /// Parsed already (loads off the UI thread parse there too).
+    highlighter: Option<SyntaxHighlighter>,
 }
 
-fn load(path: &Path) -> Result<Loaded, String> {
+/// Reads and measures a file; with `parse`, also builds its syntax tree (for loads off the UI thread).
+fn load(path: &Path, parse: bool) -> Result<Loaded, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let text = match String::from_utf8(bytes) {
         Ok(s) => s,
@@ -70,7 +80,41 @@ fn load(path: &Path) -> Result<Loaded, String> {
     };
     let longest = text.split('\n').map(str::len).max().unwrap_or(0);
     let readonly = (longest > READONLY_LINE).then(|| format!("Read-only: a line is {} characters long, too long to edit here.", group_digits(longest)));
-    Ok(Loaded { wrap: text.len() <= NO_WRAP_BYTES && longest <= NO_WRAP_LINE, plain: text.len() > PLAIN_BYTES, readonly, text })
+    let (wrap, plain) = (text.len() <= NO_WRAP_BYTES && longest <= NO_WRAP_LINE, text.len() > PLAIN_BYTES);
+    let language = if plain { "text" } else { files::language(path).0 };
+    let buffer = sg_editor::Buffer::from_string(text);
+    let highlighter = (parse && language != "text").then(|| {
+        let mut h = SyntaxHighlighter::new(language);
+        h.update(None, buffer.rope(), None);
+        h
+    });
+    Ok(Loaded { buffer, wrap, plain, readonly, longest, language, highlighter })
+}
+
+/// Writes the buffer (with its line ending) through a temporary file renamed over the target, so a failed
+/// write never leaves half a file. A symlink is followed and the file's permissions are kept.
+fn write_file(path: &Path, buf: &sg_editor::Buffer) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.sg-save-{}", std::process::id()));
+    let res = (|| {
+        let file = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        buf.write_to(&mut w)?;
+        w.flush()?;
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn group_digits(n: usize) -> String {
@@ -109,8 +153,8 @@ impl EventEmitter<CodeEvent> for CodePane {}
 struct Tab {
     path: PathBuf,
     preview: bool,
-    editor: Entity<EditorState>,
-    /// The text as last saved or loaded.
+    editor: Entity<CodeEditor>,
+    /// The text as last saved or loaded (LF line breaks, as the buffer holds it).
     saved: Rope,
     dirty: bool,
     /// Shown above the editor (why a large file is read-only).
@@ -267,6 +311,9 @@ impl CodePane {
 
     pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.font_size = size;
+        for t in &self.tabs {
+            t.editor.update(cx, |e, cx| e.set_font_size(size, cx));
+        }
         cx.notify();
     }
 
@@ -287,8 +334,8 @@ impl CodePane {
         };
         let name = tab.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let lang = files::language(&tab.path).1;
-        let pos = tab.editor.read(cx).cursor_position();
-        format!("{name} · {lang} · Ln {}, Col {}", pos.line + 1, pos.character + 1)
+        let (line, col) = tab.editor.read(cx).cursor_position();
+        format!("{name} · {lang} · Ln {}, Col {}", line + 1, col + 1)
     }
 
     // ── Files ───────────────────────────────────────────────────────────────
@@ -325,7 +372,7 @@ impl CodePane {
             self.loading = Some((path.clone(), preview, focus));
             let bg = path.clone();
             self._load = Some(cx.spawn_in(window, async move |this, cx| {
-                let loaded = cx.background_executor().spawn(async move { load(&bg) }).await;
+                let loaded = cx.background_executor().spawn(async move { load(&bg, true) }).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     let Some((path, preview, focus)) = this.loading.take() else {
                         return;
@@ -342,44 +389,33 @@ impl CodePane {
             cx.notify();
             return;
         }
-        match load(&path) {
+        match load(&path, false) {
             Ok(l) => self.add_tab(path, l, preview, focus, window, cx),
             Err(e) => log::error!("open {}: {e}", path.display()),
         }
     }
 
     fn add_tab(&mut self, path: PathBuf, loaded: Loaded, preview: bool, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded { text, wrap, plain, readonly } = loaded;
-        let lang = if plain { "text" } else { files::language(&path).0 };
-        let saved = Rope::from(text.as_str());
-        let editor = cx.new(|cx| {
-            let mut e = EditorState::new(window, cx).language(lang).soft_wrap(wrap).default_value(text);
-            if readonly.is_some() {
-                e.set_readonly(true, cx);
-            }
-            e
-        });
+        let Loaded { buffer, wrap, plain, readonly, longest, language, highlighter } = loaded;
+        let saved = buffer.rope().clone();
+        let opts = Options { language: language.to_owned(), wrap, plain, read_only: readonly.is_some(), highlighter, widest_hint: longest };
+        let font_size = self.font_size;
+        let editor = cx.new(|cx| CodeEditor::new(buffer, opts, font_size, window, cx));
         // Found by its editor: a rename or move changes the tab's path.
-        let sub = cx.subscribe_in(&editor, window, move |this, ed, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let text = ed.read(cx).text();
-                let mut state_changed = false;
-                if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == ed.entity_id()) {
-                    // No copy of the text per keystroke: length first, then the ropes.
-                    let dirty = text.len() != t.saved.len() || *text != t.saved;
-                    if dirty != t.dirty || t.preview {
-                        t.dirty = dirty;
-                        // Editing pins a preview tab.
-                        t.preview = false;
-                        state_changed = true;
-                    }
-                }
-                if state_changed {
+        let sub = cx.subscribe_in(&editor, window, move |this, ed, ev: &EditorEvent, _, cx| {
+            if matches!(ev, EditorEvent::Edited) {
+                let dirty = ed.read(cx).is_dirty();
+                if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == ed.entity_id())
+                    && (dirty != t.dirty || t.preview)
+                {
+                    t.dirty = dirty;
+                    // Editing pins a preview tab.
+                    t.preview = false;
                     this.changed(cx);
                 }
             }
-            let pos = ed.read(cx).cursor_position();
-            let cur = (pos.line as usize + 1, pos.character as usize + 1);
+            let (line, col) = ed.read(cx).cursor_position();
+            let cur = (line + 1, col + 1);
             if this.last_cursor != Some(cur) {
                 this.last_cursor = Some(cur);
                 cx.emit(CodeEvent::Cursor);
@@ -402,23 +438,26 @@ impl CodePane {
         self.changed(cx);
     }
 
-    /// Save asynchronously on `⌘S` so cloud-mounted / slow disks never freeze the UI thread.
+    /// Save asynchronously on `⌘S` so cloud-mounted / slow disks never freeze the UI thread. The buffer is a
+    /// cheap snapshot; edits made while it is written keep the tab dirty.
     fn save_async(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
         let path = tab.path.clone();
-        let text = tab.editor.read(cx).value().to_string();
-        let saved_rope = Rope::from(text.as_str());
+        let editor = tab.editor.clone();
+        let buf = editor.read(cx).buffer().clone();
+        let version = buf.version();
         cx.spawn(async move |this, cx| {
             let write_path = path.clone();
-            let res = cx.background_executor().spawn(async move { std::fs::write(&write_path, &text) }).await;
+            let (res, buf) = cx.background_executor().spawn(async move { (write_file(&write_path, &buf), buf) }).await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
-                        tab.saved = saved_rope;
-                        let current = tab.editor.read(cx).text();
-                        tab.dirty = current.len() != tab.saved.len() || *current != tab.saved;
+                    editor.update(cx, |e, cx| e.mark_saved(version, cx));
+                    let dirty = editor.read(cx).is_dirty();
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor) {
+                        tab.saved = buf.rope().clone();
+                        tab.dirty = dirty;
                     }
                     this.error = None;
                     cx.notify();
@@ -437,10 +476,11 @@ impl CodePane {
         let Some(tab) = self.tabs.get_mut(ix) else {
             return false;
         };
-        let text = tab.editor.read(cx).value().to_string();
-        match std::fs::write(&tab.path, &text) {
+        let buf = tab.editor.read(cx).buffer().clone();
+        match write_file(&tab.path, &buf) {
             Ok(()) => {
-                tab.saved = Rope::from(text.as_str());
+                tab.editor.update(cx, |e, cx| e.mark_saved(buf.version(), cx));
+                tab.saved = buf.rope().clone();
                 tab.dirty = false;
                 self.error = None;
                 cx.notify();
@@ -478,14 +518,10 @@ impl CodePane {
         }
     }
 
-    /// Reload open files changed on disk off the UI thread, skipping dirty tabs and oversized files.
+    /// Reload open files changed on disk off the UI thread, skipping dirty tabs, oversized files and files whose
+    /// text is what the tab last saved or loaded (our own saves come back through the watcher).
     fn reload_changed(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let targets: Vec<PathBuf> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.dirty && paths.contains(&t.path))
-            .map(|t| t.path.clone())
-            .collect();
+        let targets: Vec<(PathBuf, Rope)> = self.tabs.iter().filter(|t| !t.dirty && paths.contains(&t.path)).map(|t| (t.path.clone(), t.saved.clone())).collect();
         if targets.is_empty() {
             return;
         }
@@ -494,12 +530,15 @@ impl CodePane {
                 .background_executor()
                 .spawn(async move {
                     let mut out = Vec::new();
-                    for path in targets {
+                    for (path, saved) in targets {
                         if let Ok(meta) = std::fs::metadata(&path)
                             && meta.len() <= MAX_FILE
                             && let Ok(bytes) = std::fs::read(&path)
                         {
-                            out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                            if *sg_editor::Buffer::new(&text).rope() != saved {
+                                out.push((path, text));
+                            }
                         }
                     }
                     out
@@ -508,13 +547,12 @@ impl CodePane {
             if loaded.is_empty() {
                 return;
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 for (path, text) in loaded {
-                    if let Some(t) = this.tabs.iter_mut().find(|t| !t.dirty && t.path == path)
-                        && t.saved != text.as_str()
-                    {
-                        t.saved = Rope::from(text.as_str());
-                        t.editor.update(cx, |e, cx| e.set_value(text, window, cx));
+                    if let Some(t) = this.tabs.iter_mut().find(|t| !t.dirty && t.path == path) {
+                        let editor = t.editor.clone();
+                        editor.update(cx, |e, cx| e.reload(&text, cx));
+                        t.saved = editor.read(cx).buffer().rope().clone();
                     }
                 }
             });
@@ -1009,15 +1047,14 @@ impl Render for CodePane {
                     this.close_tab(i, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleComment, _, cx| {
                 if let Some(t) = this.active.and_then(|i| this.tabs.get(i)) {
-                    let (ed, path) = (t.editor.clone(), t.path.clone());
-                    crate::ide::toggle_comment(&ed, &path, window, cx);
+                    t.editor.clone().update(cx, |e, cx| e.run(sg_editor::Command::ToggleLineComment, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &Duplicate, window, cx| {
+            .on_action(cx.listener(|this, _: &Duplicate, _, cx| {
                 if let Some(t) = this.active.and_then(|i| this.tabs.get(i)) {
-                    crate::ide::duplicate(&t.editor.clone(), window, cx);
+                    t.editor.clone().update(cx, |e, cx| e.run(sg_editor::Command::Duplicate, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| {
@@ -1430,14 +1467,7 @@ impl CodePane {
             .children(tabs);
 
         let body: AnyElement = match self.active.and_then(|i| self.tabs.get(i)) {
-            Some(tab) => Editor::new(&tab.editor)
-                .appearance(false)
-                .bordered(false)
-                .font_family(crate::theme::fonts().editor)
-                .text_size(px(self.font_size))
-                .line_height(px((self.font_size * 1.5).round()))
-                .size_full()
-                .into_any_element(),
+            Some(tab) => tab.editor.clone().into_any_element(),
             None => div()
                 .size_full()
                 .flex()
@@ -1631,14 +1661,42 @@ impl CodePane {
 
 #[cfg(test)]
 mod load_tests {
-    use super::{Loaded, NO_WRAP_BYTES, NO_WRAP_LINE, READONLY_LINE, load};
+    use super::{Loaded, NO_WRAP_BYTES, NO_WRAP_LINE, READONLY_LINE, load, write_file};
 
     fn loaded(text: &str) -> Loaded {
         let dir = std::env::temp_dir().join(format!("sg-ide-load-{}-{}", std::process::id(), text.len()));
         std::fs::write(&dir, text).unwrap();
-        let l = load(&dir).unwrap();
+        let l = load(&dir, false).unwrap();
         let _ = std::fs::remove_file(&dir);
         l
+    }
+
+    #[test]
+    fn saving_keeps_crlf_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("run.sh");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let buf = sg_editor::Buffer::new("a\r\nb\r\n");
+        write_file(&link, &buf).unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "a\r\nb\r\n");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
+    }
+
+    #[test]
+    fn loading_off_the_ui_thread_parses_there_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("main.rs");
+        std::fs::write(&p, "fn main() {}\r\n").unwrap();
+        let l = load(&p, true).unwrap();
+        assert!(l.highlighter.is_some() && l.language == "rust");
+        assert_eq!(l.buffer.to_string(), "fn main() {}\n");
+        assert!(load(&p, false).unwrap().highlighter.is_none());
     }
 
     #[test]

@@ -8825,6 +8825,7 @@ dependencies = [
  "scrypt 0.11.0",
  "serde",
  "serde_json",
+ "sg-editor",
  "sg-history",
  "sg-plugin",
  "sg-ptyd",
@@ -8838,8 +8839,10 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
+ "tree-sitter",
  "tungstenite",
  "ui-agent",
+ "unicode-segmentation",
  "ureq",
  "wry",
 ]

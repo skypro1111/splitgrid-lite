@@ -51,6 +51,8 @@ pub enum Command {
     Cut,
     Newline,
     Tab,
+    /// ⌘]: indents every touched line by one level, also from a caret.
+    Indent,
     Outdent,
     Backspace,
     Delete,
@@ -366,6 +368,10 @@ impl Editor {
                 let plan = typing::tab(buf, sels, st);
                 self.commit_plan(plan, EditKind::Other)
             }
+            Command::Indent => {
+                let plan = typing::indent_lines(buf, sels, st);
+                self.commit_plan(plan, EditKind::Other)
+            }
             Command::Outdent => {
                 let plan = typing::outdent_lines(buf, sels, st);
                 self.commit_plan(plan, EditKind::Other)
@@ -435,9 +441,7 @@ impl Editor {
             Command::Redo => self.redo(),
             Command::ToggleFold => {
                 let line = buf.line_of(sels.primary().head);
-                let ranges = self.current_fold_ranges();
-                let changed = self.folds.toggle_fold_at(line, &ranges);
-                self.after_folding(changed)
+                self.toggle_fold_line(line)
             }
             Command::FoldAll => {
                 let ranges = self.current_fold_ranges();
@@ -505,6 +509,13 @@ impl Editor {
         });
         let out = self.commit_plan(plan, EditKind::Other);
         Outcome { clipboard: Some(clipboard), ..out }
+    }
+
+    /// Folds or unfolds the innermost range around `line` (a click on a gutter chevron).
+    pub fn toggle_fold_line(&mut self, line: usize) -> Outcome {
+        let ranges = self.current_fold_ranges();
+        let changed = self.folds.toggle_fold_at(line, &ranges);
+        self.after_folding(changed)
     }
 
     fn after_folding(&mut self, changed: bool) -> Outcome {

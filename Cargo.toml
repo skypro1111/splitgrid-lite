@@ -77,6 +77,11 @@ sg-history = { path = "crates/sg-history" }
 sg-ptyd = { path = "crates/sg-ptyd" }
 # Plugin panes (src/plugin/): manifests, discovery and the plugin process session.
 sg-plugin = { path = "crates/sg-plugin" }
+# The Code pane's editor model (src/code/editor/).
+sg-editor = { path = "crates/sg-editor" }
+unicode-segmentation = "1"
+# The highlighter's edits are tree-sitter's own `InputEdit` (the copy gpui-component already brings).
+tree-sitter = "0.26"
 # Plugin frames become gpui RenderImages, which hold `image::Frame`s (the same 0.25 line gpui uses).
 image = { version = "0.25", default-features = false }
 # A plugin pane's latest frame as PNG for agents (already in the tree through `image`).

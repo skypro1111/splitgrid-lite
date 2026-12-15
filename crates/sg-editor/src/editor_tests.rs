@@ -230,6 +230,10 @@ fn tabs_and_outdent() {
     let mut e = editor("x|");
     run(&mut e, Command::Tab);
     assert_eq!(show(&e), "x   |");
+    // ⌘] indents the line from a caret, the caret moving along.
+    let mut e = editor("x|");
+    run(&mut e, Command::Indent);
+    assert_eq!(show(&e), "    x|");
 }
 
 #[test]
@@ -314,6 +318,12 @@ fn folds_toggle_hide_cursors_and_open_on_moves_and_edits() {
     run(&mut e, Command::FoldAll);
     run(&mut e, Command::UnfoldAll);
     assert!(e.folds().is_empty());
+    // A gutter click folds a line away from the cursor, which stays put.
+    e.set_selections(Selections::caret(e.buffer().len()));
+    let out = e.toggle_fold_line(0);
+    assert!(out.folds_changed && e.folds().is_folded(0));
+    assert_eq!(e.selections().primary().head, e.buffer().len());
+    assert!(e.toggle_fold_line(1).folds_changed && e.folds().is_empty(), "a line inside the range unfolds it");
     // Stale ranges are ignored.
     assert!(!e.set_fold_ranges(FoldRanges { version: e.version() + 1, ranges: vec![FoldRange::new(0, 1)] }));
 }
