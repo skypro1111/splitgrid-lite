@@ -59,12 +59,32 @@ impl Geom<'_> {
         (self.h - HEADER_H).max(0.)
     }
 
-    pub fn content_w(&self) -> f32 {
+    pub fn cols_w(&self) -> f32 {
         self.offsets.last().copied().unwrap_or(0.)
     }
 
-    pub fn content_h(&self) -> f32 {
+    pub fn rows_h(&self) -> f32 {
         self.rows as f32 * ROW_H
+    }
+
+    /// The body's width not under the vertical scrollbar (for scrolling a cell into view).
+    pub fn view_w(&self) -> f32 {
+        (self.body_w() - if self.rows_h() > self.body_h() { SCROLLBAR } else { 0. }).max(0.)
+    }
+
+    pub fn view_h(&self) -> f32 {
+        (self.body_h() - if self.cols_w() > self.body_w() { SCROLLBAR } else { 0. }).max(0.)
+    }
+
+    /// The scrollable width: the columns, plus room for the vertical scrollbar when the rows
+    /// overflow, so the last column's end isn't under it.
+    pub fn content_w(&self) -> f32 {
+        self.cols_w() + if self.rows_h() > self.body_h() { SCROLLBAR } else { 0. }
+    }
+
+    /// The scrollable height: the rows, plus room for the horizontal scrollbar when the columns overflow.
+    pub fn content_h(&self) -> f32 {
+        self.rows_h() + if self.cols_w() > self.body_w() { SCROLLBAR } else { 0. }
     }
 
     pub fn max_scroll(&self) -> (f32, f32) {
@@ -240,6 +260,15 @@ mod tests {
         let small = Geom { rows: 3, ..geom(&[0., 100.]) };
         assert_eq!(small.vthumb(), None);
         assert!(matches!(small.hit(395., 26. + 2.), Hit::Empty));
+    }
+
+    #[test]
+    fn the_last_row_and_column_clear_the_other_scrollbar() {
+        let o = [0., 300., 600.];
+        let g = geom(&o);
+        assert_eq!(g.max_scroll(), (600. + SCROLLBAR - g.body_w(), 100. * ROW_H + SCROLLBAR - g.body_h()));
+        let narrow = Geom { rows: 3, ..geom(&[0., 100.]) };
+        assert_eq!(narrow.max_scroll(), (0., 0.), "nothing overflows: no padding");
     }
 
     #[test]

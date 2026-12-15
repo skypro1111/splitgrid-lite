@@ -117,7 +117,7 @@ impl TextCache {
             s.finish()
         };
         let full = self.get(key(None), || window.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run(text.len())], None));
-        let Some(max_w) = max_w.filter(|m| full.width() > *m) else { return full };
+        let Some(max_w) = max_w.filter(|m| full.width() > *m + px(0.5)) else { return full };
         // Whole pixels, so a dragged column re-shapes at most once per pixel.
         let max_w = max_w.floor();
         let ell = self.get(key(Some(u32::MAX)), || window.text_system().shape_line("…".into(), size, &[run("…".len())], None));
@@ -292,8 +292,8 @@ impl ResultGrid {
         let col_x = |c: usize| gutter + offsets[c] - sx;
         let row_y = |r: usize| HEADER_H + r as f32 * ROW_H - sy;
         // How far the content reaches inside the body.
-        let content_right = (gutter + g.content_w() - sx).min(gutter + bw);
-        let content_bottom = (HEADER_H + g.content_h() - sy).min(HEADER_H + bh);
+        let content_right = (gutter + g.cols_w() - sx).min(gutter + bw);
+        let content_bottom = (HEADER_H + g.rows_h() - sy).min(HEADER_H + bh);
 
         let mut under = Vec::new();
         let mut over = Vec::new();

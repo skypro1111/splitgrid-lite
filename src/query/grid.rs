@@ -417,7 +417,7 @@ impl ResultGrid {
         let c = &self.model.columns()[col];
         let icons = [self.model.is_key_column(col), self.model.foreign_key(col).is_some()].iter().filter(|&&b| b).count() as f32;
         // Header names are semibold: a touch wider than the regular advances. Room for the sort glyph.
-        self.measure.width(&c.name, FONT_SIZE) * 1.06 + 6. + self.measure.width(&c.type_name, TYPE_FONT_SIZE) + icons * (ICON + 4.) + SORT_ZONE
+        self.measure.width(&c.name, FONT_SIZE) * 1.1 + 6. + self.measure.width(&c.type_name, TYPE_FONT_SIZE) * 1.05 + icons * (ICON + 4.) + SORT_ZONE + 6.
     }
 
     fn fit_width(&self, col: usize, rows: impl Iterator<Item = usize>) -> f32 {
@@ -487,7 +487,7 @@ impl ResultGrid {
     /// Scrolls the display cell into view.
     fn reveal(&mut self, (row, col): (usize, usize)) {
         let g = self.geom();
-        let (bw, bh) = (g.body_w(), g.body_h());
+        let (bw, bh) = (g.view_w(), g.view_h());
         self.scroll_y = model::scroll_into_view(self.scroll_y, row as f32 * ROW_H, (row + 1) as f32 * ROW_H, bh);
         if col + 1 < self.offsets.len() {
             self.scroll_x = model::scroll_into_view(self.scroll_x, self.offsets[col], self.offsets[col + 1], bw);
@@ -496,7 +496,7 @@ impl ResultGrid {
     }
 
     fn page_rows(&self) -> usize {
-        ((self.geom().body_h() / ROW_H) as usize).saturating_sub(1).max(1)
+        ((self.geom().view_h() / ROW_H) as usize).saturating_sub(1).max(1)
     }
 
     // ── Selection ───────────────────────────────────────────────────────────
