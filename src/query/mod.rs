@@ -204,6 +204,8 @@ struct ResultTab {
     status: TabStatus,
     notices: Vec<String>,
     body: Body,
+    /// The (connection id, database) whose session made it: browsing, edits and reuse only run there.
+    origin: Option<(String, String)>,
 }
 
 impl ResultTab {
@@ -744,7 +746,7 @@ impl SqlPane {
                 self.result_seq += 1;
                 let title = if class == TabClass::Plan { "Plan".into() } else { format!("Result {}", self.result_seq) };
                 let body = Body::Grid(GridTab { grid: Some(grid.clone()), _sub: None, editable: None, pending: 0, view: None, error: None });
-                self.add_tab(ResultTab { id: 0, batch, class, title, pinned: false, sql, status: TabStatus::Running, notices: Vec::new(), body })
+                self.add_tab(ResultTab { id: 0, batch, class, title, pinned: false, sql, status: TabStatus::Running, notices: Vec::new(), body, origin: self.active_pair() })
             }
         };
         let sub = cx.subscribe(&grid, move |this, _, ev: &GridEvent, cx| this.on_grid_event(id, ev, cx));
@@ -961,7 +963,9 @@ impl SqlPane {
     /// Open a table's data (reusing its tab), filtered by `filter`.
     fn open_table(&mut self, table: TableRef, filter: String, cx: &mut Context<Self>) {
         self.menu = None;
-        let existing = self.tabs.iter().find(|t| t.grid().and_then(|g| g.view.as_ref()).is_some_and(|v| v.table == table)).map(|t| t.id);
+        // Only a data view of the same connection and database is reused (a same-named table elsewhere is another table).
+        let active = self.active_pair();
+        let existing = self.tabs.iter().find(|t| t.origin == active && t.grid().and_then(|g| g.view.as_ref()).is_some_and(|v| v.table == table)).map(|t| t.id);
         let id = match existing {
             Some(id) => {
                 self.active = Some(id);
@@ -971,7 +975,7 @@ impl SqlPane {
                 let view = DataView { table: table.clone(), filter: filter.clone(), order: String::new(), inputs: None };
                 let body = Body::Grid(GridTab { grid: None, _sub: None, editable: None, pending: 0, view: Some(view), error: None });
                 let batch = self.queue.new_batch();
-                self.add_tab(ResultTab { id: 0, batch, class: TabClass::Data, title: table.name.clone(), pinned: false, sql: String::new(), status: TabStatus::Running, notices: Vec::new(), body })
+                self.add_tab(ResultTab { id: 0, batch, class: TabClass::Data, title: table.name.clone(), pinned: false, sql: String::new(), status: TabStatus::Running, notices: Vec::new(), body, origin: self.active_pair() })
             }
         };
         if let Some(v) = self.tabs.iter_mut().find(|t| t.id == id).and_then(ResultTab::grid_mut).and_then(|g| g.view.as_mut()) {
@@ -985,6 +989,13 @@ impl SqlPane {
     /// (Re)load a data view with its WHERE / ORDER BY.
     fn browse(&mut self, tab: u64, cx: &mut Context<Self>) {
         let d = self.dialect();
+        if let Err(msg) = self.check_tab_origin(tab) {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                t.status = TabStatus::Failed(msg);
+            }
+            cx.notify();
+            return;
+        }
         let Some(view) = self.tabs.iter_mut().find(|t| t.id == tab).and_then(ResultTab::grid_mut).and_then(|g| g.view.as_mut()) else { return };
         if let Some((f, o, _)) = &view.inputs {
             view.filter = f.read(cx).value().trim().to_owned();
@@ -1011,7 +1022,7 @@ impl SqlPane {
                         });
                         let batch = this.queue.new_batch();
                         let title = format!("{} DDL", table.name);
-                        this.add_tab(ResultTab { id: 0, batch, class: TabClass::Ddl, title, pinned: false, sql: String::new(), status: TabStatus::Done { ms: 0, rows: 0, affected: None, capped: false }, notices: Vec::new(), body: Body::Text(editor) });
+                        this.add_tab(ResultTab { id: 0, batch, class: TabClass::Ddl, title, pinned: false, sql: String::new(), status: TabStatus::Done { ms: 0, rows: 0, affected: None, capped: false }, notices: Vec::new(), body: Body::Text(editor), origin: this.active_pair() });
                     }
                     Err(e) => {
                         this.log(format!("DDL of {}", table.name), Err(format!("{e:#}")), None);
@@ -1052,6 +1063,12 @@ impl SqlPane {
             .collect()
     }
 
+    /// Whether tab `tab` may run on the active session: only on the connection and database it came from.
+    fn check_tab_origin(&self, tab: u64) -> Result<(), String> {
+        let origin = self.tabs.iter().find(|t| t.id == tab).and_then(|t| t.origin.clone());
+        same_origin(origin.as_ref(), self.active_pair().as_ref())
+    }
+
     fn active_grid(&self) -> Option<(u64, Entity<ResultGrid>)> {
         let t = self.tabs.iter().find(|t| Some(t.id) == self.active)?;
         Some((t.id, t.grid()?.grid.clone()?))
@@ -1076,6 +1093,13 @@ impl SqlPane {
     /// Run the staged edits: in a transaction of their own (Auto), or in the open one (Manual).
     fn submit_edits(&mut self, tab: u64, cx: &mut Context<Self>) {
         self.modal = None;
+        if let Err(msg) = self.check_tab_origin(tab) {
+            if let Some(g) = self.tabs.iter_mut().find(|t| t.id == tab).and_then(ResultTab::grid_mut) {
+                g.error = Some(msg);
+            }
+            cx.notify();
+            return;
+        }
         let Some(stmts) = self.edit_statements(tab, cx) else { return };
         let batch = self.queue.new_batch();
         let own = self.tx.mode == TxMode::Auto && !self.tx.open;
@@ -1219,6 +1243,15 @@ fn value_text(v: &Value) -> (String, &'static str) {
 }
 
 /// The first line of a statement, cut to `max` characters.
+/// A tab made on `origin` runs only while that (connection, database) is the active one.
+fn same_origin(origin: Option<&(String, String)>, active: Option<&(String, String)>) -> Result<(), String> {
+    match (origin, active) {
+        (Some(o), Some(a)) if o == a => Ok(()),
+        (Some((_, db)), _) => Err(format!("This tab came from database \"{db}\": make it the console's database again to use it.")),
+        (None, _) => Err("This tab's database is unknown: open the table again.".into()),
+    }
+}
+
 fn first_line(sql: &str, max: usize) -> String {
     let line = sql.trim().lines().next().unwrap_or_default();
     let more = sql.trim().lines().nth(1).is_some();
@@ -1246,8 +1279,19 @@ pub fn offered() -> bool {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the standard one.
-    use super::{data_view_source, first_line, param_value, references, value_text};
+    use super::{data_view_source, first_line, param_value, references, same_origin, value_text};
     use sql_core::{Catalog, ColumnInfo, ForeignKey, Schema, Table, TableRef, Value};
+
+    #[test]
+    fn tabs_run_only_on_the_database_they_came_from() {
+        let pair = |c: &str, d: &str| (c.to_owned(), d.to_owned());
+        assert_eq!(same_origin(Some(&pair("pg", "app")), Some(&pair("pg", "app"))), Ok(()));
+        let other_db = same_origin(Some(&pair("pg", "app")), Some(&pair("pg", "audit")));
+        assert!(other_db.is_err_and(|m| m.contains("\"app\"")), "same connection, another database");
+        assert!(same_origin(Some(&pair("pg", "app")), Some(&pair("my", "app"))).is_err(), "another connection");
+        assert!(same_origin(Some(&pair("pg", "app")), None).is_err(), "nothing active");
+        assert!(same_origin(None, Some(&pair("pg", "app"))).is_err(), "unknown origin");
+    }
 
     #[test]
     fn parameters_are_typed_like_datagrip() {
