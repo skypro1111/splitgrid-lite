@@ -889,6 +889,9 @@ fn render_plan(plan: &Plan) -> AnyElement {
 impl Render for SqlPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_value_editor(window, cx);
+        // The console follows the editor font size setting.
+        let size = crate::theme::fonts().editor_size;
+        self.editor.update(cx, |e, cx| e.set_font_size(size, cx));
         self.ensure_view_inputs(window, cx);
         let content: AnyElement = {
             let bounds = self.body_bounds.clone();
@@ -899,7 +902,7 @@ impl Render for SqlPane {
                 .key_context("QueryEditor")
                 .bg(editor_bg())
                 .pt(px(4.))
-                .child(Editor::new(&self.editor).appearance(false).bordered(false).font_family(crate::theme::fonts().editor).text_size(px(crate::theme::fonts().editor_size)).line_height(px((crate::theme::fonts().editor_size * 1.46).round())).size_full());
+                .child(self.editor.clone());
             let right = div()
                 .flex_1()
                 .min_w_0()

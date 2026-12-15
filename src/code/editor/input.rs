@@ -72,6 +72,7 @@ impl EntityInputHandler for CodeEditor {
         let range = range.map(|r| utf16_to_bytes(self.ed.buffer(), &r));
         let out = self.ed.replace_text_in_range(range, text);
         self.apply(out, cx);
+        self.after_typing(text, cx);
     }
 
     fn replace_and_mark_text_in_range(

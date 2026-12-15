@@ -67,6 +67,8 @@ pub enum Key {
     Replace,
     FindNext,
     FindPrev,
+    /// Open the completion popup (with a completion provider).
+    Complete,
 }
 
 use Key::*;
@@ -155,6 +157,7 @@ pub const KEYMAP: &[(&str, Key)] = &[
     ("alt-cmd-f", Replace),
     ("cmd-g", FindNext),
     ("cmd-shift-g", FindPrev),
+    ("ctrl-space", Complete),
 ];
 
 /// The model command of a key, `None` for the view's own keys. Page moves go `page_rows` display rows.
@@ -208,7 +211,7 @@ pub fn command(key: Key, page_rows: usize) -> Option<Command> {
         Redo => Command::Redo,
         FoldAll => Command::FoldAll,
         UnfoldAll => Command::UnfoldAll,
-        Copy | Cut | Paste | Escape | Fold | Unfold | Find | Replace | FindNext | FindPrev => return None,
+        Copy | Cut | Paste | Escape | Fold | Unfold | Find | Replace | FindNext | FindPrev | Complete => return None,
     })
 }
 
@@ -234,6 +237,7 @@ pub fn edits_text(key: Key) -> bool {
             | Replace
             | FindNext
             | FindPrev
+            | Complete
     )
 }
 
@@ -259,6 +263,7 @@ mod tests {
         assert_eq!(command(find("cmd-shift-d"), 1), Some(Command::Duplicate));
         assert_eq!(command(find("cmd-k cmd-0"), 1), Some(Command::FoldAll));
         assert_eq!(command(find("cmd-c"), 1), None, "copy is the view's");
+        assert_eq!((command(find("ctrl-space"), 1), edits_text(find("ctrl-space"))), (None, false), "completion is the view's");
         assert!(edits_text(find("cmd-x")) && !edits_text(find("cmd-c")) && !edits_text(find("cmd-d")));
     }
 

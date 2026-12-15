@@ -1,17 +1,15 @@
-//! Schema-aware completion in the SQL editor: gpui-component's completion menu,
-//! filled by `sql_lang::complete` against the pane's catalog.
+//! Schema-aware completion in the console: the Code editor's completion popup, filled by `sql_lang::complete`
+//! against the pane's catalog.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Result;
-use gpui_kit::component::{Rope, RopeExt as _};
-use gpui_kit::component::input::CompletionProvider;
-use gpui_kit::{App, Task, Window};
-use lsp_types::{CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, TextEdit};
+use gpui_kit::component::Rope;
 use sql_core::{Catalog, Dialect};
 use sql_lang::CompletionKind;
+
+use crate::code::editor::completion::{Completions, Item, ItemKind, Job, MAX_ITEMS, Provider};
 
 /// What completion reads; the pane swaps the catalog in after (re)introspecting.
 #[derive(Clone)]
@@ -22,48 +20,51 @@ pub struct Shared {
 
 pub struct SqlCompletion(pub Shared);
 
-fn kind(k: CompletionKind) -> CompletionItemKind {
+fn kind(k: CompletionKind) -> ItemKind {
     match k {
-        CompletionKind::Keyword => CompletionItemKind::KEYWORD,
-        CompletionKind::Schema => CompletionItemKind::MODULE,
-        CompletionKind::Table => CompletionItemKind::STRUCT,
-        CompletionKind::View => CompletionItemKind::INTERFACE,
-        CompletionKind::Column => CompletionItemKind::FIELD,
-        CompletionKind::Function => CompletionItemKind::FUNCTION,
-        CompletionKind::Alias => CompletionItemKind::VARIABLE,
-        CompletionKind::Join => CompletionItemKind::REFERENCE,
-        CompletionKind::Snippet => CompletionItemKind::SNIPPET,
+        CompletionKind::Keyword => ItemKind::Keyword,
+        CompletionKind::Schema => ItemKind::Schema,
+        CompletionKind::Table => ItemKind::Table,
+        CompletionKind::View => ItemKind::View,
+        CompletionKind::Column => ItemKind::Column,
+        CompletionKind::Function => ItemKind::Function,
+        CompletionKind::Alias => ItemKind::Variable,
+        CompletionKind::Join => ItemKind::Reference,
+        CompletionKind::Snippet => ItemKind::Snippet,
     }
 }
 
-impl CompletionProvider for SqlCompletion {
-    fn completions(&self, text: &Rope, offset: usize, _: CompletionContext, _: &mut Window, cx: &mut App) -> Task<Result<CompletionResponse>> {
-        let (rope, catalog, dialect) = (text.clone(), self.0.catalog.borrow().clone(), self.0.dialect.get());
-        cx.background_executor().spawn(async move {
-            const MAX_UI_COMPLETIONS: usize = 250;
-            let res = sql_lang::complete(&rope.to_string(), offset, dialect, &catalog);
-            let range = lsp_types::Range { start: rope.offset_to_position(res.replace.start), end: rope.offset_to_position(res.replace.end) };
-            let is_incomplete = res.items.len() > MAX_UI_COMPLETIONS;
-            let items = res
-                .items
-                .into_iter()
-                .take(MAX_UI_COMPLETIONS)
-                .enumerate()
-                .map(|(i, c)| CompletionItem {
-                    label: c.label,
-                    kind: Some(kind(c.kind)),
-                    detail: c.detail,
-                    // Ranked by sql-lang: keep its order.
-                    sort_text: Some(format!("{i:05}")),
-                    text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: c.insert })),
-                    ..Default::default()
-                })
-                .collect();
-            Ok(CompletionResponse::List(lsp_types::CompletionList { is_incomplete, items }))
-        })
-    }
+/// The completions at `offset` of `sql`, ranked by sql-lang (its order is kept), at most [`MAX_ITEMS`].
+pub fn complete(sql: &str, offset: usize, dialect: Dialect, catalog: &Catalog) -> Completions {
+    let res = sql_lang::complete(sql, offset, dialect, catalog);
+    let items = res.items.into_iter().take(MAX_ITEMS).map(|c| Item { label: c.label, kind: kind(c.kind), detail: c.detail, insert: c.insert }).collect();
+    Completions { replace: res.replace, items }
+}
 
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _: &mut App) -> bool {
-        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+impl Provider for SqlCompletion {
+    fn complete(&self, text: &Rope, offset: usize) -> Job {
+        let (rope, catalog, dialect) = (text.clone(), self.0.catalog.borrow().clone(), self.0.dialect.get());
+        Box::new(move || complete(&rope.to_string(), offset, dialect, &catalog))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sql_core::{Catalog, ColumnInfo, Dialect, Schema, Table};
+
+    use super::{ItemKind, complete};
+
+    #[test]
+    fn tables_and_columns_come_from_the_catalog() {
+        let col = |n: &str| ColumnInfo { name: n.into(), type_name: "int".into(), ..Default::default() };
+        let users = Table { name: "users".into(), columns: vec![col("id"), col("email")], ..Default::default() };
+        let cat = Catalog { database: "app".into(), search_path: vec!["main".into()], schemas: vec![Schema { name: "main".into(), tables: vec![users], ..Default::default() }] };
+        let sql = "select * from us";
+        let c = complete(sql, sql.len(), Dialect::Sqlite, &cat);
+        assert_eq!(c.replace, 14..16);
+        assert!(c.items.iter().any(|i| i.label == "users" && i.kind == ItemKind::Table));
+        let sql = "select u.em from users u";
+        let c = complete(sql, 11, Dialect::Sqlite, &cat);
+        assert!(c.items.iter().any(|i| i.label == "email" && i.kind == ItemKind::Column), "{:?}", c.items);
     }
 }

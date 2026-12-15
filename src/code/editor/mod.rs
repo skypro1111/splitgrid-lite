@@ -6,6 +6,7 @@
 //! Every change to the text goes through [`CodeEditor::apply`], so the display map, the highlighter, folds,
 //! caches and the owner all hear of it the same way.
 
+pub mod completion;
 mod element;
 mod find;
 mod highlight;
@@ -152,6 +153,14 @@ pub struct CodeEditor {
     pub(super) element_cache: element::Cache,
     /// The caret the IME panel was last told about.
     pub(super) ime_anchor: Option<Option<Bounds<Pixels>>>,
+    /// Completion: the provider (none: no popup), the open popup and the request being computed.
+    completion: Option<Rc<dyn completion::Provider>>,
+    pub(super) popup: Option<completion::Popup>,
+    _complete_task: Option<Task<()>>,
+    /// The minimap shows (when the editor is wide enough).
+    pub(super) minimap: bool,
+    /// Background marks over text ranges (the owner's, e.g. a statement being run); cleared by an edit.
+    pub(super) marks: Vec<(Range<usize>, Hsla)>,
     _subs: Vec<Subscription>,
 }
 
@@ -171,6 +180,7 @@ impl CodeEditor {
             cx.on_blur(&focus, window, |this, _, cx| {
                 this._blink = None;
                 this.blink_on = false;
+                this.close_completion();
                 cx.notify();
             }),
         ];
@@ -203,6 +213,11 @@ impl CodeEditor {
             reveal: false,
             element_cache: element::Cache::default(),
             ime_anchor: None,
+            completion: None,
+            popup: None,
+            _complete_task: None,
+            minimap: true,
+            marks: Vec::new(),
             _subs: subs,
         };
         if !opts.plain && opts.language != "text" {
@@ -256,6 +271,52 @@ impl CodeEditor {
         }
     }
 
+    /// The whole text (LF line breaks; offsets into it are the editor's byte offsets).
+    pub fn text(&self) -> String {
+        self.ed.buffer().to_string()
+    }
+
+    /// The primary selection as a byte range (empty at the caret).
+    pub fn selected_range(&self) -> Range<usize> {
+        self.ed.selections().primary().range()
+    }
+
+    /// The primary caret's byte offset.
+    pub fn cursor(&self) -> usize {
+        self.ed.selections().primary().head
+    }
+
+    /// Inserts `text` at the caret (replacing the selection), as one undoable edit.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.ed.is_read_only() {
+            return;
+        }
+        self.close_completion();
+        let out = self.ed.paste(text);
+        self.apply(out, cx);
+    }
+
+    /// Completion from `provider` (typing and ctrl-space open its popup).
+    pub fn set_completion_provider(&mut self, provider: Option<Rc<dyn completion::Provider>>) {
+        self.completion = provider;
+        self.popup = None;
+    }
+
+    /// Whether the minimap shows (on by default).
+    pub fn set_minimap(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.minimap != on {
+            self.minimap = on;
+            cx.notify();
+        }
+    }
+
+    /// Background marks over byte ranges (clamped to the text); an edit clears them.
+    pub fn set_marks(&mut self, marks: Vec<(Range<usize>, Hsla)>, cx: &mut Context<Self>) {
+        let len = self.ed.buffer().len();
+        self.marks = marks.into_iter().map(|(r, c)| (r.start.min(len)..r.end.min(len), c)).filter(|(r, _)| !r.is_empty()).collect();
+        cx.notify();
+    }
+
     /// Replaces the text with what is on disk (no undo; it counts as saved).
     pub fn reload(&mut self, text: &str, cx: &mut Context<Self>) {
         let out = self.ed.reload(text);
@@ -292,6 +353,7 @@ impl CodeEditor {
                 f.text_changed();
             }
             self.refresh_find(cx);
+            self.marks.clear();
             cx.emit(EditorEvent::Edited);
         } else if out.folds_changed {
             self.map.set_folds(self.ed.folds());
@@ -312,6 +374,7 @@ impl CodeEditor {
 
     /// Sets the selections (mouse).
     pub(super) fn select(&mut self, sels: Selections, cx: &mut Context<Self>) {
+        self.close_completion();
         let out = self.ed.set_selections(sels);
         self.apply(out, cx);
     }
@@ -443,7 +506,25 @@ impl CodeEditor {
 
     fn on_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let page = (self.frame.rows.floor() as usize).saturating_sub(1).max(1);
+        if self.popup_key(key, cx) {
+            return;
+        }
         if self.ed.is_read_only() && keymap::edits_text(key) && key != Key::Copy {
+            return;
+        }
+        // Backspace and Delete keep the popup and ask again; any other key closes it.
+        if self.popup.is_some() {
+            if matches!(key, Key::Backspace | Key::Delete) {
+                if let Some(cmd) = keymap::command(key, page) {
+                    self.run(cmd, cx);
+                }
+                self.request_completion(cx);
+                return;
+            }
+            self.close_completion();
+        }
+        if key == Key::Complete {
+            self.request_completion(cx);
             return;
         }
         if let Some(cmd) = keymap::command(key, page) {
@@ -488,6 +569,101 @@ impl CodeEditor {
             Key::FindPrev => self.find_step(false, cx),
             _ => {}
         }
+    }
+
+    // ── Completion ─────────────────────────────────────────────────────────
+
+    /// The popup's own keys while it is open; whether the key was taken.
+    fn popup_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        use keymap::Mv;
+        let Some(p) = self.popup.as_mut() else { return false };
+        match key {
+            Key::Move(Mv::Up, false) => p.move_by(-1),
+            Key::Move(Mv::Down, false) => p.move_by(1),
+            Key::Move(Mv::PageUp, false) => p.move_by(-(completion::VISIBLE as isize)),
+            Key::Move(Mv::PageDown, false) => p.move_by(completion::VISIBLE as isize),
+            Key::Newline | Key::Tab => self.accept_completion(cx),
+            Key::Escape => self.close_completion(),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn close_completion(&mut self) {
+        self.popup = None;
+        self._complete_task = None;
+    }
+
+    /// After text was typed: open (or refresh) the popup after a trigger character, close it after another.
+    pub(super) fn after_typing(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(provider) = self.completion.clone() else { return };
+        let Some(last) = text.chars().last() else { return };
+        if !provider.is_trigger(last) {
+            self.close_completion();
+            return;
+        }
+        // Narrow what is shown until the fresh answer comes.
+        if let Some(p) = self.popup.as_mut() {
+            let head = self.ed.selections().primary().head;
+            let prefix = if head >= p.replace.start && head - p.replace.start <= 256 { self.ed.buffer().slice(p.replace.start..head) } else { String::new() };
+            if !p.narrow(&prefix) {
+                self.popup = None;
+            }
+        }
+        self.request_completion(cx);
+    }
+
+    /// Ask the provider for the completions at the caret (in the background).
+    fn request_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.completion.clone() else { return };
+        // One caret and no composition: completion inserts in one place.
+        if self.ed.selections().len() > 1 || self.ed.marked_range().is_some() || self.ed.is_read_only() {
+            self.close_completion();
+            return;
+        }
+        let sel = self.ed.selections().primary();
+        if !sel.is_empty() {
+            self.close_completion();
+            return;
+        }
+        let (offset, version) = (sel.head, self.ed.version());
+        let job = provider.complete(self.ed.rope(), offset);
+        self._complete_task = Some(cx.spawn(async move |this, cx| {
+            let mut answer = cx.background_executor().spawn(async move { job() }).await;
+            answer.items.truncate(completion::MAX_ITEMS);
+            let _ = this.update(cx, |this, cx| {
+                // Typed on meanwhile: the next request answers.
+                if this.ed.version() != version || this.ed.selections().primary().head != offset {
+                    return;
+                }
+                match this.popup.as_mut() {
+                    Some(p) => {
+                        if !p.update(answer) {
+                            this.popup = None;
+                        }
+                    }
+                    // (Closing the popup drops this task, so a closed one doesn't come back.)
+                    None => this.popup = completion::Popup::new(answer),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Replace the word being completed with the selected item.
+    pub(super) fn accept_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.popup.take() else { return };
+        self._complete_task = None;
+        let Some(item) = p.items.get(p.selected).cloned() else { return };
+        let head = self.ed.selections().primary().head;
+        let len = self.ed.buffer().len();
+        let start = p.replace.start.min(head);
+        let end = p.replace.end.clamp(head, len);
+        let out = self.ed.set_selections(Selections::single(Selection::new(start, end)));
+        self.apply(out, cx);
+        let out = self.ed.paste(&item.insert);
+        self.apply(out, cx);
     }
 
     // ── Caret blinking ─────────────────────────────────────────────────────
@@ -634,6 +810,7 @@ impl Focusable for CodeEditor {
 impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let find = self.find.as_ref().map(|_| self.render_find(window, cx));
+        let popup = self.render_popup(window, cx);
         div()
             .size_full()
             .relative()
@@ -644,5 +821,6 @@ impl Render for CodeEditor {
             .on_action(cx.listener(|this, _: &ToggleRegex, window, cx| this.toggle_find_option(2, window, cx)))
             .child(self.render_text_area(cx))
             .children(find)
+            .children(popup)
     }
 }

@@ -157,7 +157,7 @@ impl Element for EditorElement {
             // Regions: gutter | text | minimap | scrollbar.
             let sb_w = crate::ui::px(SCROLLBAR_WIDTH);
             let scrollbar = Bounds::new(point(bounds.right() - sb_w, bounds.top()), size(sb_w, bounds.size.height));
-            let show_minimap = !v.plain && f32::from(bounds.size.width) > 420.;
+            let show_minimap = v.minimap && !v.plain && f32::from(bounds.size.width) > 420.;
             let mm_w = crate::ui::px(MINIMAP_WIDTH);
             let minimap = show_minimap.then(|| Bounds::new(point(scrollbar.left() - mm_w, bounds.top()), size(mm_w, bounds.size.height)));
             let text_right = minimap.map_or(scrollbar.left(), |m| m.left());
@@ -284,6 +284,13 @@ impl Element for EditorElement {
                     }
                 }
             };
+
+            // The owner's marks, under everything else.
+            for (r, color) in v.marks.clone() {
+                if r.end >= span.start && r.start <= span.end {
+                    range_quads(v, &mut under, r.start.max(span.start)..r.end.min(span.end), color);
+                }
+            }
 
             // Find matches in the visible text.
             let mut current_match = None;

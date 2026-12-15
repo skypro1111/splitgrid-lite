@@ -1,4 +1,4 @@
-mod editor;
+pub(crate) mod editor;
 pub mod explorer;
 mod pane;
 

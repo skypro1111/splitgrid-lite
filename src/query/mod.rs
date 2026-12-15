@@ -40,13 +40,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::*;
 use serde_json::Value as Json;
 use sql_core::{Catalog, Column, Dialect, Event, ForeignKey, Row, TableRef, Value};
 use sql_lang::EditSource;
 
 use self::grid::{GridEvent, ResultGrid};
+use crate::code::editor::{CodeEditor, EditorEvent};
 use self::run::{Job, Kind, Queue, Tx, TxMode};
 use self::session::Session;
 use self::state::SqlState;
@@ -64,8 +65,8 @@ const EDITOR_H: f32 = 220.;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        // Inside the editor its own ⌘↩ (insert a line) has to lose.
-        KeyBinding::new("cmd-enter", RunStatement, Some("QueryEditor > Input")),
+        // The console is the Code pane's editor, which leaves ⌘↩ alone.
+        KeyBinding::new("cmd-enter", RunStatement, Some("QueryEditor > CodeEditor")),
         KeyBinding::new("cmd-enter", RunStatement, Some("QueryPane")),
         KeyBinding::new("shift-cmd-enter", RunScript, Some("QueryPane")),
         KeyBinding::new("cmd-.", CancelRun, Some("QueryPane")),
@@ -292,8 +293,8 @@ pub struct SqlPane {
     /// The rows drawn last (what the keyboard moves through).
     tree_rows: Rc<Vec<tree::TreeRow>>,
     debug_done: bool,
-    editor: Entity<EditorState>,
-    running_mark: RangeDecorationCollection,
+    /// The console.
+    editor: Entity<CodeEditor>,
     tabs: Vec<ResultTab>,
     /// None: the Output tab.
     active: Option<u64>,
@@ -341,15 +342,16 @@ impl SqlPane {
         state::ensure_shape(&mut state);
         let completion = completion::Shared { catalog: Rc::new(RefCell::new(Arc::new(Catalog::default()))), dialect: Rc::new(Cell::new(Dialect::Postgres)) };
         let text = state::console_text(&state);
-        let provider = Rc::new(completion::SqlCompletion(completion.clone()));
+        let provider: Rc<dyn crate::code::editor::completion::Provider> = Rc::new(completion::SqlCompletion(completion.clone()));
         let editor = cx.new(|cx| {
-            let mut e = EditorState::new(window, cx).language("sql").default_value(text);
-            e.lsp_mut().completion_provider = Some(provider);
+            let opts = crate::code::editor::Options { language: "sql".into(), wrap: false, plain: false, read_only: false, highlighter: None, widest_hint: 0 };
+            let mut e = CodeEditor::new(sg_editor::Buffer::new(&text), opts, crate::theme::fonts().editor_size, window, cx);
+            e.set_completion_provider(Some(provider));
+            e.set_minimap(false, cx);
             e
         });
-        let running_mark = editor.update(cx, |e, cx| e.create_range_decorations_collection(Vec::new(), cx));
-        let subs = vec![cx.subscribe(&editor, |this, _ed, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        let subs = vec![cx.subscribe(&editor, |this, _ed, ev: &EditorEvent, cx| {
+            if matches!(ev, EditorEvent::Edited) {
                 this.schedule_console_persist(cx);
             }
         })];
@@ -396,7 +398,6 @@ impl SqlPane {
             tree_rows: Rc::new(Vec::new()),
             debug_done: false,
             editor,
-            running_mark,
             tabs: Vec::new(),
             active: None,
             next_tab: 1,
@@ -442,7 +443,7 @@ impl SqlPane {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             let _ = this.update(cx, |this, cx| {
                 this.persist_task = None;
-                let text = this.editor.read(cx).value().to_string();
+                let text = this.editor.read(cx).text();
                 state::set_console_text(&mut this.state, &text);
                 this.persist(cx);
             });
@@ -451,7 +452,7 @@ impl SqlPane {
 
     fn persist(&mut self, cx: &mut Context<Self>) {
         self.persist_task = None;
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.editor.read(cx).text();
         state::set_console_text(&mut self.state, &text);
         state::set_size(&mut self.state, "treeWidth", self.tree_w);
         state::set_size(&mut self.state, "editorHeight", self.editor_h);
@@ -585,7 +586,7 @@ impl SqlPane {
     // ── Running ─────────────────────────────────────────────────────────────
 
     fn editor_text(&self, cx: &App) -> String {
-        self.editor.read(cx).value().to_string()
+        self.editor.read(cx).text()
     }
 
     /// The selection's statements, else the one at the caret.
@@ -745,17 +746,16 @@ impl SqlPane {
         let Some(job) = self.queue.next(&self.tx, session.dialect) else {
             // Drained without the settling statement finishing: it was dropped.
             self.abort_settle("the COMMIT / ROLLBACK did not run");
-            self.running_mark.clear(cx);
+            self.editor.update(cx, |e, cx| e.set_marks(Vec::new(), cx));
             cx.notify();
             return;
         };
         match &job.kind {
             Kind::Run(Purpose::Console { range: Some(r) }) => {
-                let len = self.editor.read(cx).text().len();
-                let r = r.start.min(len)..r.end.min(len);
-                self.running_mark.set(vec![RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(c(hexa(0x228df2, 0.16)))], cx);
+                let r = r.clone();
+                self.editor.update(cx, |e, cx| e.set_marks(vec![(r, c(hexa(0x228df2, 0.16)))], cx));
             }
-            _ => self.running_mark.clear(cx),
+            _ => self.editor.update(cx, |e, cx| e.set_marks(Vec::new(), cx)),
         }
         if let Kind::Run(Purpose::Browse { tab }) = &job.kind
             && let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab)
@@ -1161,10 +1161,10 @@ impl SqlPane {
     fn insert_snippet(&mut self, snippet: String, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editor.update(cx, |e, cx| {
-            let text = e.value();
+            let text = e.text();
             let at = e.cursor().min(text.len());
             let prefix = if at == 0 || text[..at].ends_with('\n') { "" } else { "\n" };
-            e.insert(format!("{prefix}{snippet}\n"), window, cx);
+            e.insert(&format!("{prefix}{snippet}\n"), cx);
             e.focus(window, cx);
         });
     }
