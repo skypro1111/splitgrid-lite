@@ -693,7 +693,8 @@ impl SqlPane {
         let sub = cx.subscribe_in(&dialog, window, |this, _, ev: &DialogEvent, window, cx| {
             this.modal = None;
             if let DialogEvent::Saved { id, connect } = ev {
-                // The dialog may have changed the password (or the server it is for).
+                // The dialog may have changed the password, or the server the id stands for: what was typed
+                // and the tabs made on the old one don't carry over.
                 this.passwords.remove(id);
                 this.sync_connections(cx);
                 this.reopen(id, window, cx);
@@ -709,6 +710,7 @@ impl SqlPane {
         cx.notify();
     }
 
+                this.drop_tabs_of(id);
     pub(super) fn duplicate_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         self.menu = None;
         let new_id = crate::model::workspace::new_id("sql");
@@ -723,6 +725,14 @@ impl SqlPane {
     pub(super) fn delete_connection(&mut self, id: &str, cx: &mut Context<Self>) {
         self.modal = None;
         self.passwords.remove(id);
+    /// Close the result tabs made on connection `id`.
+    fn drop_tabs_of(&mut self, id: &str) {
+        self.tabs.retain(|t| t.origin.as_ref().is_none_or(|(c, _)| c != id));
+        if self.active.is_some_and(|a| !self.tabs.iter().any(|t| t.id == a)) {
+            self.active = self.tabs.last().map(|t| t.id);
+        }
+    }
+
         if self.conn.as_ref().is_some_and(|c| c.id == id) {
             self.clear_active(cx);
         }
@@ -737,6 +747,7 @@ impl SqlPane {
         let session = match scope {
             Some(s) => self.sessions.get(&(s.conn.clone(), s.db.clone())).cloned(),
             None => self.session.clone(),
+        self.drop_tabs_of(id);
         };
         if let Some(session) = session {
             self.show_ddl(session, table, window, cx);

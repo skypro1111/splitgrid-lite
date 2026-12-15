@@ -515,13 +515,13 @@ impl SqlPane {
         }
         let (done, outcome) = futures::channel::oneshot::channel();
         let batch = self.queue.new_batch();
-        self.settling = Some(Settling { batch, session: session.clone(), done });
+        self.settling = Some(Settling { batch, session, done });
         let (sql, kind) = if commit { (run::COMMIT, Kind::Commit) } else { (run::ROLLBACK, Kind::Rollback) };
         self.queue.push(batch, sql, Vec::new(), kind);
         self.pump(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = outcome.await.unwrap_or_else(|_| Err("the transaction was not settled".into()));
-            let _ = this.update_in(cx, |this, window, cx| this.after_settle(result, &session, after, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.after_settle(result, after, window, cx));
         })
         .detach();
         cx.notify();
@@ -530,38 +530,40 @@ impl SqlPane {
     /// The settling statement can no longer run (the session went, the queue was dropped): it failed.
     pub(super) fn abort_settle(&mut self, why: &str) {
         if let Some(s) = self.settling.take() {
-            let _ = s.done.send(Err(why.to_owned()));
+            self.fail_settle(s, why.to_owned());
         }
     }
 
-    /// The COMMIT / ROLLBACK completed (or not): on failure the session is dropped, so the server rolls the
-    /// transaction back instead of it being reused; then the waiting action runs.
-    fn after_settle(&mut self, result: Result<(), String>, session: &Rc<Session>, after: AfterTx, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(msg) = result {
-            log::warn!("sql: settling the transaction failed: {msg}");
-            self.log(
-                "Settling the transaction".into(),
-                Err(format!("{msg}. The session was closed, so the server rolls the transaction back; nothing of it was committed.")),
-                None,
-            );
-            self.active = None;
-            self.drop_session(session, cx);
-        }
-        if self.tx.open {
-            // Still open (the settle didn't close it): don't act as if it were settled.
+    /// Settling failed or its outcome is unknown: the session is dropped at once (so the server rolls back and
+    /// nothing else runs on it), the user is told on the Output tab, and the waiting action does not run.
+    fn fail_settle(&mut self, s: Settling, msg: String) {
+        log::warn!("sql: settling the transaction failed: {msg}");
+        self.log(
+            "Settling the transaction".into(),
+            Err(format!("{msg}. The session was closed, so the server rolls back what was not committed; the transaction may not have been committed.")),
+            None,
+        );
+        self.active = None;
+        self.drop_session(&s.session, &msg);
+        let _ = s.done.send(Err(msg));
+    }
+
+    /// After the COMMIT / ROLLBACK: the waiting action runs only when it completed and closed the transaction.
+    fn after_settle(&mut self, result: Result<(), String>, after: AfterTx, window: &mut Window, cx: &mut Context<Self>) {
+        if result.is_err() || self.tx.open {
             cx.notify();
             return;
         }
         self.after_tx(after, window, cx);
     }
 
-    /// Drop the session a failed settle left a transaction open on (its database shows "Not connected").
-    fn drop_session(&mut self, session: &Rc<Session>, cx: &mut Context<Self>) {
+    /// Drop a session a failed settle left a transaction open on; its database shows the error, with Retry.
+    fn drop_session(&mut self, session: &Rc<Session>, msg: &str) {
         let key = self.sessions.iter().find(|(_, s)| Rc::ptr_eq(s, session)).map(|(k, _)| k.clone());
         if let Some((id, db)) = key {
             self.sessions.remove(&(id.clone(), db.clone()));
             if let Some(e) = self.forest.conn_mut(&id) {
-                e.dbs.remove(&db);
+                e.dbs.insert(db, tree::DbState::Failed(format!("Session closed: {msg}")));
             }
         }
         if self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, session)) {
@@ -570,7 +572,6 @@ impl SqlPane {
             self.session = None;
             self.tx.open = false;
         }
-        self.after_change(cx);
     }
 
     fn after_tx(&mut self, after: AfterTx, window: &mut Window, cx: &mut Context<Self>) {
@@ -857,6 +858,7 @@ impl SqlPane {
     /// False once the cap is reached.
     fn append_rows(&mut self, mut rows: Vec<Row>, cx: &mut Context<Self>) -> bool {
         let Some(r) = self.running.as_mut() else { return false };
+        let was_settle = settled.is_some();
         let Some(grid) = r.tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).and_then(ResultTab::grid).and_then(|g| g.grid.clone()) else {
             return true;
         };
@@ -880,10 +882,15 @@ impl SqlPane {
         let settled = self.settling.take_if(|s| s.is_settled_by(batch, &kind));
         let settling_failed = settled.is_some() && error.is_some();
         if let Some(s) = settled {
-            let outcome = error.clone().map_or(Ok(()), Err);
             // A settle on a session that has since been replaced settled nothing here.
-            let outcome = if self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &s.session)) { outcome } else { Err("the session changed while settling".into()) };
-            let _ = s.done.send(outcome);
+            let same = self.session.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &s.session));
+            match (&error, same) {
+                (None, true) => {
+                    let _ = s.done.send(Ok(()));
+                }
+                (Some(e), _) => self.fail_settle(s, e.clone()),
+                (None, false) => self.fail_settle(s, "the session changed while settling".into()),
+            }
         }
         self.agent_record(batch, &kind, &sql, tab, running.rows, running.affected, running.capped, ms, error, cx);
         match result {
@@ -936,6 +943,10 @@ impl SqlPane {
                 if let Some(t) = tab.and_then(|id| self.tabs.iter_mut().find(|t| t.id == id)) {
                     t.status = TabStatus::Failed(msg.clone());
                 }
+        if was_settle {
+            // A failed settle dropped the session: the tree and the phase say so.
+            self.sync_active(cx);
+        }
                 if let Kind::Run(Purpose::Browse { tab }) = &kind
                     && let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab)
                 {
@@ -1022,6 +1033,13 @@ impl SqlPane {
             g.editable = source.clone();
         }
         grid.update(cx, |g, cx| g.set_edit_source(source, refs, cx));
+                // A reference from a tab of another database would open the wrong table.
+                if let Err(msg) = self.check_tab_origin(tab) {
+                    self.log(format!("Open {}", table.name), Err(msg), None);
+                    self.active = None;
+                    cx.notify();
+                    return;
+                }
     }
 
     fn show_plan(&mut self, id: u64, cx: &mut Context<Self>) {
