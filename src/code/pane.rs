@@ -6,7 +6,9 @@
 // The SFTP parts are not wired to the workspace's sync yet (docs/ide-rewrite.md).
 #![allow(dead_code)]
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::Sizable as _;
@@ -18,7 +20,10 @@ use crate::ui::px;
 
 use crate::assets::icon;
 use crate::theme::*;
-use crate::ide::tree::FileTree;
+use super::explorer::find::{self, FindRow};
+use super::explorer::keys::{self, ClickAction, KeyAction, Mods};
+use super::explorer::ops::{self, Clipboard, Outcome};
+use super::explorer::tree::{self, FileTree, Row};
 use crate::ide::files;
 
 actions!(code, [SaveFile, CloseTab, ToggleExplorer, ToggleComment, Duplicate]);
@@ -156,6 +161,17 @@ pub struct CodePane {
     _sftp_clear: Option<Task<()>>,
     /// The explorer's left edge last frame (for the resize drag).
     explorer_left: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The tree list's height last frame (rows per PageUp / PageDown).
+    tree_height: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Paths of the last ⌘C / ⌘X in the explorer.
+    clipboard: Clipboard,
+    /// Find in the tree: the typed query (open while `Some`).
+    find: Option<String>,
+    /// While rows are dragged: the row under the pointer, and the folder a drop goes into.
+    drag_hover: Option<PathBuf>,
+    drop_dir: Option<PathBuf>,
+    /// Expands a collapsed folder hovered long enough during a drag.
+    _drag_expand: Option<Task<()>>,
     _watcher: Option<notify::RecommendedWatcher>,
     _subs: Vec<Subscription>,
 }
@@ -163,9 +179,10 @@ pub struct CodePane {
 impl CodePane {
     pub fn new(root: PathBuf, state: IdeState, font_size: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut tree = FileTree::new(root.clone());
+        // Folders, and parent files of nested files.
         for dir in &state.explorer.expanded_items {
             let p = PathBuf::from(dir);
-            if p.is_dir() && p.starts_with(&root) {
+            if p.exists() && p.starts_with(&root) {
                 tree.expand(&p);
             }
         }
@@ -204,6 +221,12 @@ impl CodePane {
             sftp_running: false,
             _sftp_clear: None,
             explorer_left: Default::default(),
+            tree_height: Default::default(),
+            clipboard: Clipboard::default(),
+            find: None,
+            drag_hover: None,
+            drop_dir: None,
+            _drag_expand: None,
             _watcher: None,
             _subs: subs,
         };
@@ -335,12 +358,12 @@ impl CodePane {
             }
             e
         });
-        let tab_path = path.clone();
+        // Found by its editor: a rename or move changes the tab's path.
         let sub = cx.subscribe_in(&editor, window, move |this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = ed.read(cx).text();
                 let mut state_changed = false;
-                if let Some(t) = this.tabs.iter_mut().find(|t| t.path == tab_path) {
+                if let Some(t) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == ed.entity_id()) {
                     // No copy of the text per keystroke: length first, then the ropes.
                     let dirty = text.len() != t.saved.len() || *text != t.saved;
                     if dirty != t.dirty || t.preview {
@@ -505,7 +528,7 @@ impl CodePane {
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 for p in ev.paths {
-                    if crate::ide::tree::watched(&watch_root, &p) {
+                    if tree::watched(&watch_root, &p) {
                         let _ = tx.unbounded_send(p);
                     }
                 }
@@ -545,37 +568,51 @@ impl CodePane {
 
     // ── Explorer actions ────────────────────────────────────────────────────
 
-    fn click_node(&mut self, path: PathBuf, is_dir: bool, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// The rows as shown: the tree, or while finding, the rows that match (with what to mark).
+    fn view_rows(&self) -> Vec<FindRow> {
+        match self.find.as_deref() {
+            Some(q) if !q.is_empty() => find::filter(&self.tree, q),
+            _ => self.tree.rows().into_iter().map(|row| FindRow { row, hits: None }).collect(),
+        }
+    }
+
+    fn plain_rows(view: &[FindRow]) -> Vec<Row> {
+        view.iter().map(|f| f.row.clone()).collect()
+    }
+
+    /// Scroll the focused row into view.
+    fn reveal_focused(&self, view: &[FindRow]) {
+        if let Some(i) = self.tree.focused.as_ref().and_then(|f| view.iter().position(|r| &r.row.node.path == f)) {
+            self.tree_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Errors of an explorer action: logged, and shown above the editor.
+    fn report(&mut self, errors: Vec<String>) {
+        for e in &errors {
+            log::error!("explorer: {e}");
+        }
+        if !errors.is_empty() {
+            self.error = Some(errors.join(" · "));
+        }
+    }
+
+    fn click_node(&mut self, path: PathBuf, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.modifiers();
         self.tree_focus.focus(window, cx);
         self.menu = None;
-        if m.platform || m.control {
-            if !self.tree.selected.remove(&path) {
-                self.tree.selected.insert(path.clone());
-            }
-            self.tree.focused = Some(path);
-            self.changed(cx);
-            return;
-        }
-        if m.shift
-            && let Some(anchor) = self.tree.focused.clone()
-        {
-            let rows = self.tree.rows();
-            let (a, b) = (rows.iter().position(|(_, n)| n.path == anchor), rows.iter().position(|(_, n)| n.path == path));
-            if let (Some(a), Some(b)) = (a, b) {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                self.tree.selected = rows[lo..=hi].iter().map(|(_, n)| n.path.clone()).collect();
+        let rows = Self::plain_rows(&self.view_rows());
+        let mods = Mods { cmd: m.platform || m.control, shift: m.shift, alt: m.alt };
+        match keys::click(&mut self.tree, &rows, &path, mods) {
+            ClickAction::Open(p) => {
+                // While finding, a click on a match takes the tree back to where it is.
+                if self.find.take().is_some() {
+                    self.tree.reveal(&self.tree.folder_for(Some(&p)));
+                }
+                self.open(p, false, true, window, cx);
                 self.changed(cx);
-                return;
             }
-        }
-        self.tree.selected = [path.clone()].into();
-        self.tree.focused = Some(path.clone());
-        if is_dir {
-            self.tree.toggle(&path);
-            self.changed(cx);
-        } else {
-            self.open(path, false, true, window, cx);
+            ClickAction::Toggled | ClickAction::Selected => self.changed(cx),
         }
     }
 
@@ -583,71 +620,83 @@ impl CodePane {
         if self.inline.is_some() {
             return;
         }
-        let rows = self.tree.rows();
-        if rows.is_empty() {
+        let k = &ev.keystroke;
+        let mods = Mods { cmd: k.modifiers.platform || k.modifiers.control, shift: k.modifiers.shift, alt: k.modifiers.alt };
+        if self.find.is_some() && self.find_key(k.key.as_str(), k.key_char.as_deref(), mods, window, cx) {
+            cx.stop_propagation();
             return;
         }
-        let cur = self.tree.focused.as_ref().and_then(|f| rows.iter().position(|(_, n)| &n.path == f));
-        let shift = ev.keystroke.modifiers.shift;
-        let move_to = |this: &mut Self, i: usize| {
-            let p = rows[i].1.path.clone();
-            if shift {
-                this.tree.selected.insert(p.clone());
+        let view = self.view_rows();
+        let rows = Self::plain_rows(&view);
+        let row_h = (self.font_size * 1.7).round();
+        let page = Some((self.tree_height.get() / row_h).floor() as usize).filter(|p| *p > 0);
+        match keys::key(&mut self.tree, &rows, k.key.as_str(), k.key_char.as_deref(), mods, page) {
+            KeyAction::Ignored => return,
+            KeyAction::Moved => {}
+            KeyAction::Rename(p) => self.start_inline(Inline::Rename(p), window, cx),
+            KeyAction::Preview(p) => self.open(p, true, false, window, cx),
+            KeyAction::Delete(paths) => self.delete(paths, cx),
+            KeyAction::Copy(paths) => self.clipboard = Clipboard { paths, cut: false },
+            KeyAction::Cut(paths) => self.clipboard = Clipboard { paths, cut: true },
+            KeyAction::Paste(dir) => self.paste(dir, cx),
+            KeyAction::Find(text) => {
+                self.find = Some(String::new());
+                self.find_key("", Some(&text), Mods::default(), window, cx);
             }
-            this.tree.focused = Some(p);
-        };
-        match ev.keystroke.key.as_str() {
-            "up" => move_to(self, cur.map_or(0, |i| i.saturating_sub(1))),
-            "down" => move_to(self, cur.map_or(0, |i| (i + 1).min(rows.len() - 1))),
-            "home" => move_to(self, 0),
-            "end" => move_to(self, rows.len() - 1),
-            "right" => {
-                if let Some(i) = cur
-                    && rows[i].1.is_dir
-                {
-                    let p = rows[i].1.path.clone();
-                    if self.tree.expanded.contains(&p) {
-                        if rows.get(i + 1).is_some_and(|(d, _)| *d > rows[i].0) {
-                            move_to(self, i + 1);
-                        }
-                    } else {
-                        self.tree.expand(&p);
-                    }
-                }
-            }
-            "left" => {
-                if let Some(i) = cur {
-                    let p = rows[i].1.path.clone();
-                    if rows[i].1.is_dir && self.tree.expanded.contains(&p) {
-                        self.tree.expanded.remove(&p);
-                    } else if let Some(parent) = p.parent()
-                        && let Some(j) = rows.iter().position(|(_, n)| n.path == parent)
-                    {
-                        move_to(self, j);
-                    }
-                }
-            }
-            "enter" | "f2" => {
-                if let Some(i) = cur {
-                    let p = rows[i].1.path.clone();
-                    self.start_inline(Inline::Rename(p), window, cx);
-                }
-            }
-            "space" => {
-                if let Some(i) = cur
-                    && !rows[i].1.is_dir
-                {
-                    let p = rows[i].1.path.clone();
-                    self.open(p, true, false, window, cx);
-                }
-            }
-            "a" if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform => {
-                self.tree.selected = rows.iter().map(|(_, n)| n.path.clone()).collect();
-            }
-            _ => return,
         }
         cx.stop_propagation();
+        self.reveal_focused(&self.view_rows());
         self.changed(cx);
+    }
+
+    /// A key while the find field is open; whether it was taken.
+    fn find_key(&mut self, key: &str, text: Option<&str>, mods: Mods, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self.find.as_mut() else { return false };
+        match key {
+            "escape" => self.find = None,
+            "backspace" if !mods.cmd => {
+                query.pop();
+            }
+            "up" | "down" => {
+                let view = self.view_rows();
+                let from = self.tree.focused.as_ref().and_then(|f| view.iter().position(|r| &r.row.node.path == f));
+                if let Some(i) = find::next_match(&view, from, key == "down") {
+                    let p = view[i].row.node.path.clone();
+                    self.tree.selected = [p.clone()].into();
+                    self.tree.anchor = Some(p.clone());
+                    self.tree.focused = Some(p);
+                    self.tree_scroll.scroll_to_item(i, ScrollStrategy::Center);
+                }
+            }
+            "enter" => {
+                // Back to the tree, opened down to the focused row; a file opens.
+                self.find = None;
+                if let Some(p) = self.tree.focused.clone() {
+                    self.tree.reveal(&self.tree.folder_for(Some(&p)));
+                    if p.is_file() {
+                        self.open(p, false, true, window, cx);
+                    }
+                }
+                self.reveal_focused(&self.view_rows());
+            }
+            _ => match text {
+                Some(t) if !mods.cmd && !mods.alt && !t.is_empty() && t.chars().all(|c| !c.is_control()) => {
+                    query.push_str(t);
+                    // Focus the first match of the new query.
+                    let view = self.view_rows();
+                    if let Some(i) = find::next_match(&view, None, true) {
+                        let p = view[i].row.node.path.clone();
+                        self.tree.selected = [p.clone()].into();
+                        self.tree.anchor = Some(p.clone());
+                        self.tree.focused = Some(p);
+                        self.tree_scroll.scroll_to_item(i, ScrollStrategy::Center);
+                    }
+                }
+                _ => return false,
+            },
+        }
+        self.changed(cx);
+        true
     }
 
     fn start_inline(&mut self, what: Inline, window: &mut Window, cx: &mut Context<Self>) {
@@ -656,6 +705,13 @@ impl CodePane {
             Inline::NewFolder(_) => (String::new(), "Folder name..."),
             Inline::Rename(p) => (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), ""),
         };
+        if let Inline::NewFile(dir) | Inline::NewFolder(dir) = &what {
+            // The new row shows inside its folder: open it, and the tree, not a find.
+            self.find = None;
+            if dir != &self.tree.root {
+                self.tree.reveal(dir);
+            }
+        }
         self.menu = None;
         self.inline = Some(what);
         self.inline_input.update(cx, |i, cx| {
@@ -664,6 +720,12 @@ impl CodePane {
             i.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// New File / New Folder from the header: in the focused folder, or the focused file's folder.
+    fn new_here(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.tree.folder_for(self.tree.focused.as_deref());
+        self.start_inline(if folder { Inline::NewFolder(dir) } else { Inline::NewFile(dir) }, window, cx);
     }
 
     fn commit_inline(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -691,21 +753,22 @@ impl CodePane {
                 }
                 let r = std::fs::rename(old, &p);
                 if r.is_ok() {
-                    for t in self.tabs.iter_mut().filter(|t| t.path.starts_with(old)) {
-                        t.path = p.join(t.path.strip_prefix(old).unwrap_or(Path::new("")));
-                    }
+                    self.retarget_tabs(&[(old.clone(), p.clone())]);
                 }
                 (r, parent, p, false)
             }
         };
         if let Err(e) = result {
-            log::error!("{}: {e}", target.display());
+            self.report(vec![format!("{}: {e}", target.display())]);
             return;
         }
         self.tree.load(&parent);
         self.tree.refresh(&parent);
-        self.tree.expanded.insert(parent);
+        if parent != self.tree.root {
+            self.tree.expanded.insert(parent);
+        }
         self.tree.selected = [target.clone()].into();
+        self.tree.anchor = Some(target.clone());
         self.tree.focused = Some(target.clone());
         if open {
             self.open(target, false, true, window, cx);
@@ -713,17 +776,111 @@ impl CodePane {
         self.changed(cx);
     }
 
-    fn delete(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for p in &paths {
-            if let Err(e) = trash::delete(p) {
-                log::error!("trash {}: {e}", p.display());
+    /// Open tabs follow moved or renamed paths.
+    fn retarget_tabs(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        for t in &mut self.tabs {
+            if let Some(p) = moves.iter().find_map(|(from, to)| ops::retarget(&t.path, from, to)) {
+                t.path = p;
             }
+        }
+    }
+
+    fn delete(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let paths = keys::outermost(paths);
+        let errors = ops::trash(&paths);
+        for p in &paths {
             if let Some(parent) = p.parent() {
                 self.tree.refresh(parent);
             }
         }
+        self.report(errors);
         self.menu = None;
         self.changed(cx);
+    }
+
+    /// ⌘V: the copied or cut paths into `dir`.
+    fn paste(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.clipboard.paths.is_empty() {
+            return;
+        }
+        let outcome = ops::paste(&self.clipboard, &dir);
+        if self.clipboard.cut {
+            // A cut pastes once.
+            self.clipboard = Clipboard::default();
+        }
+        self.applied(outcome, cx);
+    }
+
+    /// Dropped rows: move them into `dir`.
+    fn drop_rows(&mut self, paths: &[PathBuf], dir: PathBuf, cx: &mut Context<Self>) {
+        self.drag_hover = None;
+        self.drop_dir = None;
+        self._drag_expand = None;
+        if ops::can_drop(paths, &dir) {
+            self.applied(ops::move_into(paths, &dir), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// After a paste or move: the folders involved re-read, the target opened, the new paths selected, open tabs
+    /// moved along, failures shown.
+    fn applied(&mut self, o: Outcome, cx: &mut Context<Self>) {
+        let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        for (from, to) in &o.done {
+            dirs.extend(from.parent().map(Path::to_path_buf));
+            dirs.extend(to.parent().map(Path::to_path_buf));
+        }
+        for d in &dirs {
+            self.tree.refresh(d);
+        }
+        self.retarget_tabs(&o.done);
+        if let Some((_, last)) = o.done.last() {
+            let dir = self.tree.folder_for(Some(last));
+            if dir != self.tree.root {
+                self.tree.reveal(&dir);
+            }
+            self.tree.selected = o.done.iter().map(|(_, to)| to.clone()).collect();
+            self.tree.anchor = o.done.first().map(|(_, to)| to.clone());
+            self.tree.focused = Some(last.clone());
+            self.reveal_focused(&self.view_rows());
+        }
+        self.report(o.errors);
+        self.changed(cx);
+    }
+
+    /// The pointer is over `row` (or left it) while rows are dragged: the drop folder, and after a while a
+    /// collapsed folder under it opens.
+    fn drag_over_row(&mut self, row: &Row, over: bool, dragged: &DraggedRows, cx: &mut Context<Self>) {
+        let path = &row.node.path;
+        if !over {
+            if self.drag_hover.as_ref() == Some(path) {
+                self.drag_hover = None;
+                self.drop_dir = None;
+                self._drag_expand = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.drag_hover.as_ref() == Some(path) {
+            return;
+        }
+        self.drag_hover = Some(path.clone());
+        let dir = ops::drop_dir(path, row.node.is_dir);
+        self.drop_dir = ops::can_drop(&dragged.paths, &dir).then_some(dir);
+        self._drag_expand = (row.node.is_dir && !self.tree.expanded.contains(path)).then(|| {
+            let path = path.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ops::DRAG_EXPAND_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.drag_hover.as_ref() == Some(&path) && cx.has_active_drag() {
+                        this.tree.expand(&path);
+                        this.changed(cx);
+                    }
+                });
+            })
+        });
+        cx.notify();
     }
 
     // ── SFTP sync (driven by the app, which owns the workspace's sync) ──────
@@ -785,6 +942,31 @@ impl CodePane {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
+/// Explorer rows being dragged (the selection when a selected row was picked up).
+#[derive(Clone)]
+struct DraggedRows {
+    paths: Vec<PathBuf>,
+}
+
+impl Render for DraggedRows {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match self.paths.as_slice() {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            many => format!("{} items", many.len()),
+        };
+        div()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .bg(bg_surface())
+            .border_1()
+            .border_color(border())
+            .text_size(px(12.))
+            .text_color(TEXT_PRIMARY)
+            .child(label)
+    }
+}
+
 fn file_icon(path: &Path, size: f32) -> Div {
     let (glyph, color) = files::icon(path);
     div()
@@ -804,6 +986,12 @@ impl Render for CodePane {
         if !self.pending_reload.is_empty() {
             let paths = std::mem::take(&mut self.pending_reload);
             self.reload_changed(&paths, window, cx);
+        }
+        // A drag that ended outside the tree leaves no drop target behind.
+        if !cx.has_active_drag() && (self.drag_hover.is_some() || self.drop_dir.is_some()) {
+            self.drag_hover = None;
+            self.drop_dir = None;
+            self._drag_expand = None;
         }
         let explorer = (!self.sidebar_collapsed).then(|| self.render_explorer(window, cx));
         let menu = self.menu.clone().map(|(m, at)| self.render_menu(m, at, cx));
@@ -887,7 +1075,7 @@ impl CodePane {
     }
 
     fn render_explorer(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let rows = std::rc::Rc::new(self.tree.rows());
+        let view = Rc::new(self.view_rows());
         let fs = self.font_size;
         let row_h = (fs * 1.7).round();
         let header_btn = |id: &'static str, name: &'static str, tip: &'static str| {
@@ -903,8 +1091,6 @@ impl CodePane {
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                 .child(svg().path(icon(name)).size(px(14.)).text_color(TEXT_MUTED).group_hover(group, |s| s.text_color(TEXT_PRIMARY)))
         };
-        let root = self.tree.root.clone();
-        let (r1, r2) = (root.clone(), root.clone());
         let header = div()
             .px(px(12.))
             .pt(px(8.))
@@ -919,33 +1105,59 @@ impl CodePane {
                 div()
                     .flex()
                     .gap(px(2.))
-                    .child(header_btn("ide-new-file", "new-file", "New File").on_click(cx.listener(move |this, _, window, cx| this.start_inline(Inline::NewFile(r1.clone()), window, cx))))
-                    .child(header_btn("ide-new-folder", "new-folder", "New Folder").on_click(cx.listener(move |this, _, window, cx| this.start_inline(Inline::NewFolder(r2.clone()), window, cx))))
+                    .child(header_btn("ide-new-file", "new-file", "New File").on_click(cx.listener(|this, _, window, cx| this.new_here(false, window, cx))))
+                    .child(header_btn("ide-new-folder", "new-folder", "New Folder").on_click(cx.listener(|this, _, window, cx| this.new_here(true, window, cx))))
                     .child(header_btn("ide-refresh", "refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| {
                         this.tree.refresh_all();
                         cx.notify();
                     }))),
             );
 
-        let new_inline = matches!(self.inline, Some(Inline::NewFile(_)) | Some(Inline::NewFolder(_))).then(|| {
+        // The find field, while finding.
+        let find_field = self.find.clone().map(|q| {
+            let none = !q.is_empty() && !view.iter().any(FindRow::is_match);
             div()
                 .flex_none()
-                .px(px(12.))
+                .mx(px(8.))
+                .mb(px(4.))
+                .px(px(6.))
                 .py(px(2.))
-                .child(self.render_inline_field(cx))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(3.))
+                .bg(hex(0x1e1e1e))
+                .border_1()
+                .border_color(if none { c(ACCENT_RED) } else { c(ACCENT) })
+                .text_size(px(12.))
+                .child(div().flex_none().text_size(px(11.)).text_color(TEXT_MUTED).child("Find"))
+                .child(div().flex_1().min_w_0().truncate().child(if q.is_empty() { SharedString::from(" ") } else { q.into() }))
+                .when(none, |d| d.child(div().flex_none().text_color(TEXT_MUTED).child("No results")))
         });
 
+        // Where a new file or folder's name is typed: a row just inside its folder.
+        let inline_at = match &self.inline {
+            Some(Inline::NewFile(dir) | Inline::NewFolder(dir)) if dir != &self.tree.root => {
+                view.iter().position(|r| &r.row.node.path == dir).map_or((0, 0), |i| (i + 1, view[i].row.depth + 1))
+            }
+            Some(Inline::NewFile(_) | Inline::NewFolder(_)) => (0, 0),
+            _ => (usize::MAX, 0),
+        };
+        let inline_folder = matches!(self.inline, Some(Inline::NewFolder(_)));
         let focused_tree = self.tree_focus.is_focused(window);
-        let count = rows.len();
-        let rows_for_list = rows.clone();
+        let count = view.len() + usize::from(inline_at.0 != usize::MAX);
+        let rows_for_list = view.clone();
         let tree_list = uniform_list(
             "ide-tree-list",
             count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: Range<usize>, _, cx| {
                 range
                     .map(|i| {
-                        let (depth, node) = &rows_for_list[i];
-                        this.render_tree_row(*depth, node, row_h, focused_tree, cx)
+                        if i == inline_at.0 {
+                            return this.render_inline_row(inline_at.1, inline_folder, row_h, cx);
+                        }
+                        let r = &rows_for_list[if i > inline_at.0 { i - 1 } else { i }];
+                        this.render_tree_row(&r.row, r.hits.as_deref(), row_h, focused_tree, cx)
                     })
                     .collect::<Vec<_>>()
             }),
@@ -955,6 +1167,8 @@ impl CodePane {
 
         let left_cell = self.explorer_left.clone();
         let recorder = canvas(move |b, _, _| left_cell.set(crate::ui::unpx(b.left())), |_, _, _, _| {}).absolute().size_full();
+        let height_cell = self.tree_height.clone();
+        let height = canvas(move |b, _, _| height_cell.set(crate::ui::unpx(b.size.height)), |_, _, _, _| {}).absolute().size_full();
         div()
             .relative()
             .w(px(self.sidebar_width))
@@ -966,14 +1180,20 @@ impl CodePane {
             .text_size(px(fs))
             .child(recorder)
             .child(header)
-            .children(new_inline)
+            .children(find_field)
             .child(
                 div()
                     .id("ide-tree")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .track_focus(&self.tree_focus)
                     .on_key_down(cx.listener(Self::tree_key))
+                    // Below the rows: into the root.
+                    .on_drop(cx.listener(|this, d: &DraggedRows, _, cx| {
+                        let root = this.tree.root.clone();
+                        this.drop_rows(&d.paths, root, cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                         let target = this
                             .tree
@@ -989,6 +1209,7 @@ impl CodePane {
                         this.menu = Some((Menu::Tree(target), ev.position));
                         cx.notify();
                     }))
+                    .child(height)
                     .child(tree_list),
             )
             .into_any_element()
@@ -1012,42 +1233,106 @@ impl CodePane {
             .child(Input::new(&self.inline_input).appearance(false).xsmall())
     }
 
-    fn render_tree_row(&self, depth: usize, node: &crate::ide::tree::Node, row_h: f32, focused_tree: bool, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.tree.selected.contains(&node.path) || (focused_tree && self.tree.focused.as_ref() == Some(&node.path));
-        let renaming = self.inline == Some(Inline::Rename(node.path.clone()));
-        let expanded = self.tree.expanded.contains(&node.path);
-        let (p_click, p_menu) = (node.path.clone(), node.path.clone());
-        let is_dir = node.is_dir;
-        let icon_el: AnyElement = if is_dir {
-            svg().path(icon(if expanded { "folder-open" } else { "folder" })).size(px(16.)).flex_none().text_color(hexa(0x7a797a, if expanded { 0.9 } else { 0.85 })).into_any_element()
+    /// The row a new file or folder's name is typed in.
+    fn render_inline_row(&self, depth: usize, folder: bool, row_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let icon_el: AnyElement = if folder {
+            svg().path(icon("folder")).size(px(16.)).flex_none().text_color(hexa(0x7a797a, 0.85)).into_any_element()
         } else {
-            file_icon(&node.path, 16.).into_any_element()
+            div().size(px(16.)).flex_none().into_any_element()
         };
         div()
-            .id(SharedString::from(format!("node-{}", node.path.display())))
+            .id("ide-inline-new")
             .h(px(row_h))
             .pl(px(4. + 17. * depth as f32))
             .pr(px(8.))
             .flex()
             .items_center()
             .gap(px(6.))
+            .child(div().w(px(18.)).flex_none())
+            .child(icon_el)
+            .child(self.render_inline_field(cx))
+            .into_any_element()
+    }
+
+    fn render_tree_row(&self, row: &Row, hits: Option<&[Range<usize>]>, row_h: f32, focused_tree: bool, cx: &mut Context<Self>) -> AnyElement {
+        let node = &row.node;
+        let selected = self.tree.selected.contains(&node.path) || (focused_tree && self.tree.focused.as_ref() == Some(&node.path));
+        let renaming = self.inline == Some(Inline::Rename(node.path.clone()));
+        // While finding, every row shown is open as far as it goes.
+        let expanded = if self.find.as_deref().is_some_and(|q| !q.is_empty()) { row.node.is_dir } else { self.tree.expanded.contains(&node.path) };
+        let drop_here = self.drop_dir.as_ref().is_some_and(|d| *d != self.tree.root && node.path.starts_with(d));
+        let (p_click, p_menu, p_chevron) = (node.path.clone(), node.path.clone(), node.path.clone());
+        let is_dir = node.is_dir;
+        let icon_el: AnyElement = if is_dir {
+            svg().path(icon(if expanded { "folder-open" } else { "folder" })).size(px(16.)).flex_none().text_color(hexa(0x7a797a, if expanded { 0.9 } else { 0.85 })).into_any_element()
+        } else {
+            file_icon(&node.path, 16.).into_any_element()
+        };
+        // Dragging a selected row drags the selection.
+        let dragged = if self.tree.selected.contains(&node.path) {
+            DraggedRows { paths: keys::outermost(self.tree.selected.iter().cloned().collect()) }
+        } else {
+            DraggedRows { paths: vec![node.path.clone()] }
+        };
+        let (row_move, row_drop) = (row.clone(), row.clone());
+        let chevron = div()
+            .id(SharedString::from(format!("chev-{}", node.path.display())))
+            .w(px(18.))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .when(row.expandable(), |d| {
+                d.child(svg().path(icon(if expanded { "chevron-down" } else { "chevron-right" })).size(px(12.)).text_color(TEXT_MUTED))
+            })
+            // The arrow of a parent file only opens or closes its nested files (a click on the row also opens it).
+            .when(row.nest_parent, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tree.toggle(&p_chevron);
+                    this.changed(cx);
+                }))
+            });
+        div()
+            .id(SharedString::from(format!("node-{}", node.path.display())))
+            .h(px(row_h))
+            .pl(px(4. + 17. * row.depth as f32))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
             .when(selected, |d| d.bg(bg_hover()))
+            .when(drop_here, |d| d.bg(hexa(0x228df2, 0.16)))
             .hover(|d| d.bg(bg_hover()))
-            .child(
-                div().w(px(18.)).flex_none().flex().justify_center().when(is_dir, |d| {
-                    d.child(svg().path(icon(if expanded { "chevron-down" } else { "chevron-right" })).size(px(12.)).text_color(TEXT_MUTED))
-                }),
-            )
+            .child(chevron)
             .child(icon_el)
             .map(|d| {
                 if renaming {
                     d.child(self.render_inline_field(cx))
                 } else {
                     let synced = !is_dir && self.synced.contains(&node.path);
-                    d.child(div().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(node.name.clone()))
+                    let marks: Vec<(Range<usize>, HighlightStyle)> = hits
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| (r.clone(), HighlightStyle { color: Some(c(ACCENT)), font_weight: Some(FontWeight::BOLD), ..Default::default() }))
+                        .collect();
+                    let name = StyledText::new(node.name.clone()).with_highlights(marks);
+                    d.child(div().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(name))
                 }
             })
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), is_dir, ev, window, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), ev, window, cx)))
+            .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+            .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
+                let over = ev.bounds.contains(&ev.event.position);
+                if !over && this.drag_hover.as_ref() != Some(&row_move.node.path) {
+                    return;
+                }
+                let dragged = ev.drag(cx).clone();
+                this.drag_over_row(&row_move, over, &dragged, cx);
+            }))
+            .on_drop(cx.listener(move |this, d: &DraggedRows, _, cx| {
+                let dir = ops::drop_dir(&row_drop.node.path, row_drop.node.is_dir);
+                this.drop_rows(&d.paths, dir, cx);
+            }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 this.tree_focus.focus(window, cx);
