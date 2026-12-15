@@ -11,9 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod brackets;
 pub mod buffer;
 pub mod comment;
+pub mod display_map;
+pub mod editor;
 pub mod find;
+pub mod folding;
 pub mod history;
 pub mod lines;
 pub mod movement;
@@ -25,8 +29,12 @@ pub mod typing;
 #[cfg(test)]
 mod test_util;
 
+pub use brackets::{BracketPair, matching_bracket};
 pub use buffer::{Buffer, ChangeEdit, Edit, LineEnding, Point};
+pub use display_map::{DisplayMap, DisplayRow, LineWrap, wrap_line};
+pub use editor::{Command, Editor, Outcome};
 pub use find::{CancelToken, Count, Query, SearchError, Searcher};
+pub use folding::{FoldRange, FoldRanges, FoldState, compute_fold_ranges, indent_ranges};
 pub use history::{EditKind, History};
 pub use movement::{LineLayout, Movement, PlainLayout};
 pub use selection::{Selection, Selections};

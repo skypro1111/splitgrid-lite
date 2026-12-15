@@ -47,6 +47,9 @@ fn clamp_snaps_to_char_boundaries() {
     assert_eq!(b.char_at(1), Some('ж'));
     assert_eq!(b.char_before(3), Some('ж'));
     assert_eq!(b.char_before(0), None);
+    assert!(b.has_at(1, "ж"));
+    assert!(!b.has_at(2, "ж"), "mid-char: just no match");
+    assert!(!b.has_at(3, "x"));
 }
 
 #[test]

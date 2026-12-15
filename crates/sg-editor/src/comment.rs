@@ -56,8 +56,7 @@ fn toggle_lines(buf: &Buffer, sels: &Selections, prefix: &str) -> Plan {
         if content.is_empty() {
             continue;
         }
-        let starts_with = |at: usize, s: &str| buf.rope().slice(at..(at + s.len()).min(buf.len())) == *s;
-        if content.iter().all(|&(_, f)| starts_with(f, prefix)) {
+        if content.iter().all(|&(_, f)| buf.has_at(f, prefix)) {
             for &(_, f) in &content {
                 let space = usize::from(buf.char_at(f + prefix.len()) == Some(' '));
                 batch.delete(f..f + prefix.len() + space);
@@ -128,9 +127,7 @@ pub fn toggle_block_comment(buf: &Buffer, sels: &Selections, language: &str) -> 
             continue;
         }
         // Delimiters right around the selection, with or without a space.
-        let around = |o: &str, c: &str| {
-            start >= o.len() && buf.rope().slice(start - o.len()..start) == *o && buf.rope().slice(end..(end + c.len()).min(buf.len())) == *c
-        };
+        let around = |o: &str, c: &str| start >= o.len() && buf.has_at(start - o.len(), o) && buf.has_at(end, c);
         let (o_sp, c_sp) = (format!("{open} "), format!(" {close}"));
         let found = if around(&o_sp, &c_sp) { Some((o_sp.len(), c_sp.len())) } else if around(open, close) { Some((open.len(), close.len())) } else { None };
         if let Some((ol, cl)) = found {

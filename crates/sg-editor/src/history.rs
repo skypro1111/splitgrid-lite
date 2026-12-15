@@ -7,7 +7,7 @@
 //! (the selections before the new step are the ones the entry ended with) and less than the group timeout
 //! has passed. A non-word char starts a new typing entry that later word chars join (`foo bar` undoes as
 //! ` bar`, then `foo`). Runs of backspaces or forward deletes group the same way. IME composition steps
-//! always join their entry. Anything else (newline, paste, line commands, …) is an entry of its own, and
+//! join their entry however slowly they come. Anything else (newline, paste, line commands, …) is an entry of its own, and
 //! [`History::break_group`] closes the open entry (the editor calls it on cursor jumps and saves).
 //! The clock is passed in, so tests never sleep.
 
@@ -108,7 +108,7 @@ impl History {
             && top.open
             && kind.joins(top.kind)
             && top.after == *before
-            && now.saturating_duration_since(top.at) <= self.group_timeout
+            && (kind == EditKind::Ime || now.saturating_duration_since(top.at) <= self.group_timeout)
         {
             top.steps.push(changes);
             top.after = after.clone();

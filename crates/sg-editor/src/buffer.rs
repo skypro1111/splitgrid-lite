@@ -332,6 +332,11 @@ impl Buffer {
         self.rope.slice(s..e).to_string()
     }
 
+    /// Whether the text at byte `at` starts with `s` (byte comparison: `at` needn't be a char boundary).
+    pub fn has_at(&self, at: usize, s: &str) -> bool {
+        at + s.len() <= self.len() && self.rope.bytes_at(at).take(s.len()).eq(s.bytes())
+    }
+
     /// The char starting at `offset`.
     pub fn char_at(&self, offset: usize) -> Option<char> {
         self.rope.get_char(offset).ok()
