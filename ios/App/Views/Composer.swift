@@ -1,3 +1,4 @@
+import PhotosUI
 import SplitGridKit
 import SwiftUI
 
@@ -24,6 +25,9 @@ struct Composer: View {
     /// The draft the menu was closed on; the next edit opens it again.
     @State private var dismissed: String?
     @FocusState private var focused: Bool
+    @State private var showPhotos = false
+    @State private var showFiles = false
+    @State private var photoItems: [PhotosPickerItem] = []
 
     private var resumable: [Resumable]? { producer.resumable?[session.id] }
     private var commands: [SlashCommand] { withModel(withResume(producer.commands?[session.id] ?? [], resumable), agent: session.agent) }
@@ -41,6 +45,11 @@ struct Composer: View {
         let menuOpen = canControl && !resumeOpen && !modelOpen && !matches.isEmpty && dismissed != draft
         let lastPrompt = model.lastCmd(for: sel)
         let sending = lastPrompt?.state.state == .pending && lastPrompt?.state.action == .prompt
+        let attachments = model.uploads.attachments(sel.key)
+        let attachOn = model.canAttach(producer, session)
+        let hasText = !jsTrim(draft).isEmpty
+        // Send waits until every attachment has its path on the Mac.
+        let canSend = canControl && (hasText || !attachments.isEmpty) && attachmentsReady(attachments)
 
         VStack(spacing: 0) {
             if menuOpen {
@@ -55,7 +64,14 @@ struct Composer: View {
                 if let e = composerErr {
                     StatusLine(kind: .error("\(actionWord[e.action] ?? "Command") failed: \(cmdErrorText(e.error))"))
                 }
+                if !attachments.isEmpty {
+                    AttachmentChips(items: attachments) { model.uploads.remove(key: sel.key, id: $0) } retry: { model.uploads.retry(key: sel.key, id: $0) }
+                }
                 HStack(alignment: .bottom, spacing: 8) {
+                    if attachOn {
+                        AttachMenu(photos: { showPhotos = true }, files: { showFiles = true }, paste: { model.pasteFromClipboard(sel) })
+                            .disabled(!canControl)
+                    }
                     if !commands.isEmpty {
                         Button {
                             if menuOpen || resumeOpen || modelOpen {
@@ -86,7 +102,7 @@ struct Composer: View {
                     .accessibilityLabel("Prompt")
                     // One button: Stop while the agent works and nothing is typed, otherwise Send. Typing while it works
                     // turns it into Send (the prompt queues in the agent); clearing the text brings Stop back.
-                    if working && jsTrim(draft).isEmpty && !sending {
+                    if working && !hasText && attachments.isEmpty && !sending {
                         Button {
                             model.sendFromChat(.interrupt, sel)
                         } label: {
@@ -106,10 +122,10 @@ struct Composer: View {
                             }
                             .frame(width: 36, height: 36)
                             .foregroundStyle(.white)
-                            .background(Circle().fill(canControl && !jsTrim(draft).isEmpty ? Color.accentColor : Color.secondary.opacity(0.4)))
+                            .background(Circle().fill(canSend ? Color.accentColor : Color.secondary.opacity(0.4)))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!canControl || jsTrim(draft).isEmpty)
+                        .disabled(!canSend)
                         .accessibilityLabel("Send")
                         .transition(.scale.combined(with: .opacity))
                     }
@@ -117,7 +133,7 @@ struct Composer: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .animation(.snappy(duration: 0.2), value: working && jsTrim(draft).isEmpty)
+            .animation(.snappy(duration: 0.2), value: working && !hasText && attachments.isEmpty)
         }
         .background(.bar)
         .onAppear {
@@ -126,12 +142,45 @@ struct Composer: View {
                 model.debugDraft = nil
             }
         }
+        .onChange(of: model.composerEvent) { _, e in
+            guard let e, e.key == sel.key else { return }
+            switch e.kind {
+            case .insert(let t): draft += t
+            case .send: submit()
+            }
+        }
+        .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images, preferredItemEncoding: .current)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            Task {
+                for item in items {
+                    if let data = try? await item.loadTransferable(type: Data.self) { await model.attachImage(data, name: "Photo", sel) }
+                }
+            }
+        }
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            Task {
+                for url in urls { await model.attachFile(url, sel) }
+            }
+        }
     }
 
     private func jsTrim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func submit() {
         let text = jsTrim(draft)
+        let attachments = model.uploads.attachments(sel.key)
+        if !attachments.isEmpty {
+            guard canControl, attachmentsReady(attachments) else { return }
+            if model.sendFromChat(.prompt(text: attachmentPrompt(text: text, paths: attachments.compactMap(\.path))), sel) != nil {
+                draft = ""
+                dismissed = nil
+                model.uploads.clear(key: sel.key)
+            }
+            return
+        }
         guard !text.isEmpty, canControl else { return }
         // A bare `/resume` would open Claude Code's picker dialog in the pane, which can't be driven from here.
         if text == "/resume" && commands.contains(where: { $0.name == resumeCommand.name }) { return }

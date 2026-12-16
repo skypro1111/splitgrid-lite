@@ -464,10 +464,12 @@ public struct Hello: Sendable, Equatable {
     public var launchers: [Launcher]?
     /// The window lets viewers open the files items list.
     public var files: Bool
+    /// The window takes attachments (`POST /api/upload`); false from an older Lite.
+    public var uploads: Bool
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil,
-        files: Bool = false
+        files: Bool = false, uploads: Bool = false
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -477,6 +479,7 @@ public struct Hello: Sendable, Equatable {
         self.control = control
         self.launchers = launchers
         self.files = files
+        self.uploads = uploads
     }
 }
 
@@ -510,6 +513,8 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
     public var resumable: [String: [Resumable]]?
     /// The window lets viewers open the files items list.
     public var files: Bool = false
+    /// The window takes attachments; the snapshot may leave it out (then the next hello brings it).
+    public var uploads: Bool = false
     public var id: String { producerId }
 
     public init(
@@ -532,7 +537,7 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files
+        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files, uploads
     }
 
     public init(from decoder: Decoder) throws {
@@ -550,6 +555,7 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
         commands = c.lenient([String: [Lossy<SlashCommand>]].self, .commands)?.mapValues { $0.compactMap(\.value) }
         resumable = c.lenient([String: [Lossy<Resumable>]].self, .resumable)?.mapValues { $0.compactMap(\.value) }
         files = c.lenient(Bool.self, .files) == true
+        uploads = c.lenient(Bool.self, .uploads) == true
     }
 }
 
@@ -567,7 +573,7 @@ public enum ToViewer: Sendable, Equatable {
 extension ToViewer {
     private enum K: String, CodingKey {
         case t, producers, producerId, sessionId, items, append, msg, id, ok, error, data
-        case v, deviceId, deviceName, envId, envName, control, launchers, workspaces, session, reset, commands, resumable, files
+        case v, deviceId, deviceName, envId, envName, control, launchers, workspaces, session, reset, commands, resumable, files, uploads
     }
 
     /// One frame from the relay; nil for an unknown `t`, an unknown forwarded message or a malformed frame.
@@ -617,7 +623,8 @@ extension ToViewer {
                         producerId: pid, deviceId: try c.decode(String.self, forKey: .deviceId),
                         deviceName: c.lenient(String.self, .deviceName) ?? "", envId: try c.decode(String.self, forKey: .envId),
                         envName: c.lenient(String.self, .envName) ?? "", control: c.lenient(Bool.self, .control) == true,
-                        launchers: c.strictListOrNil(Launcher.self, .launchers), files: c.lenient(Bool.self, .files) == true))
+                        launchers: c.strictListOrNil(Launcher.self, .launchers), files: c.lenient(Bool.self, .files) == true,
+                        uploads: c.lenient(Bool.self, .uploads) == true))
             case "tree":
                 msg = .tree(c.lossyList(Workspace.self, .workspaces))
             case "session":

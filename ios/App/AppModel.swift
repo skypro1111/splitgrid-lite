@@ -81,6 +81,10 @@ final class AppModel {
 
     /// Files the agents named, being fetched or shown (FileViews.swift).
     let files = FileFetcher()
+    /// The composers' attachments and their uploads, by `itemKey` (Attach.swift).
+    let uploads: UploadQueue
+    /// Text a paste puts into a composer, or a debug send.
+    var composerEvent: ComposerEvent?
     /// The relay's Bark setting, once asked (Settings).
     private(set) var bark: BarkInfo?
     /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
@@ -89,7 +93,7 @@ final class AppModel {
 
     @ObservationIgnored private var relay: RelayClient?
     /// Where the socket goes, for `/api/file` on the same relay.
-    @ObservationIgnored private var target: RelayTarget?
+    @ObservationIgnored private(set) var target: RelayTarget?
     @ObservationIgnored private var follower = PaneFollower()
     @ObservationIgnored private var backlog = BacklogRequests()
     @ObservationIgnored private var ticker: Task<Void, Never>?
@@ -101,9 +105,16 @@ final class AppModel {
         self.settings = settings
         auth = AuthClient(store: store)
         notifier = Notifier()
+        let ref = ModelRef()
+        uploads = UploadQueue(
+            uploader: HTTPUploader { t, ext, size, force in
+                await ref.model?.signedUpload(t, ext: ext, size: size, forceRefresh: force)
+            })
         notifier.onOpen = { [weak self] sel in self?.openFromNotification(sel) }
         files.model = self
         FileFetcher.removeLeftovers()
+        Self.removeAttachLeftovers()
+        ref.model = self
     }
 
     /// A request for a file an item lists (`/api/file`), signed like the socket; nil when not connected to a relay
@@ -113,7 +124,7 @@ final class AppModel {
         return await signed(url, forceRefresh: forceRefresh)
     }
 
-    private func signed(_ url: URL, forceRefresh: Bool = false) async -> URLRequest? {
+    func signed(_ url: URL, forceRefresh: Bool = false) async -> URLRequest? {
         guard let target else { return nil }
         let token: String
         switch target {

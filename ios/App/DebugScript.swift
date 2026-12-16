@@ -1,5 +1,6 @@
 import Foundation
 import SplitGridKit
+import UIKit
 
 /// Debug builds only: drives the app from launch arguments, for checking it in the Simulator without tapping
 /// (`simctl` can't tap). It calls the same model methods the screens' buttons call.
@@ -10,7 +11,9 @@ import SplitGridKit
 /// Steps run one after another, 1.5 s apart, once the first snapshot arrived:
 /// `open:window`, `open:workspace[=name]`, `open:session=<state or title words>`, `back`, `prompt:<text>`,
 /// `resume` (the first earlier session), `interrupt`, `permission:<n>`, `answer:<pick>[,<pick>…]` (one pick per question), `other:<text>`,
-/// `file:<name words>` (open a file a message names), `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
+/// `file:<name words>` (open a file a message names), `attach:<path>` (a photo as from the gallery when it is an
+/// image, else a file as from Files), `paste:<text>` (puts the text on the clipboard and pastes it),
+/// `pasteLong:<text>` (the text repeated to 5000 characters), `pasteImage:<path>` (an image), `send` (the composer's Send), `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
 @MainActor
 final class DebugScript {
     private var steps: [String]
@@ -81,6 +84,29 @@ final class DebugScript {
             {
                 m.files.open(f, sel)
             }
+        case "attach":
+            guard let sel = m.selection else { return }
+            let url = URL(fileURLWithPath: arg)
+            if let data = try? Data(contentsOf: url), prepareImage(data, maxSide: 8) != nil {
+                await m.attachImage(data, name: url.deletingPathExtension().lastPathComponent, sel)
+            } else {
+                await m.attachFile(url, sel)
+            }
+        case "paste":
+            guard let sel = m.selection else { return }
+            UIPasteboard.general.string = arg.replacingOccurrences(of: "\\n", with: "\n")
+            m.pasteFromClipboard(sel)
+        case "pasteLong":
+            // A paste over the limit: `arg` repeated to 5000 characters.
+            guard let sel = m.selection else { return }
+            UIPasteboard.general.string = String(String(repeating: arg.isEmpty ? "x" : arg, count: 5000).prefix(5000))
+            m.pasteFromClipboard(sel)
+        case "pasteImage":
+            guard let sel = m.selection, let image = UIImage(contentsOfFile: arg) else { return }
+            UIPasteboard.general.image = image
+            m.pasteFromClipboard(sel)
+        case "send":
+            if let sel = m.selection { m.debugComposerSend(sel) }
         case "back":
             if !m.path.isEmpty { m.path.removeLast() }
         case "prompt":

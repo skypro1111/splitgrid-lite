@@ -118,6 +118,7 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
             control: h.control, workspaces: fresh ? [] : prev!.workspaces, sessions: fresh ? [] : prev!.sessions)
         p.launchers = h.launchers
         p.files = h.files
+        p.uploads = h.uploads
         if !fresh {
             p.commands = prev!.commands
             p.resumable = prev!.resumable

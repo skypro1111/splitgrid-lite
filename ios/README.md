@@ -2,7 +2,10 @@
 
 A native SwiftUI viewer for SplitGrid Remote. It does what the web viewer in `../remote` does: it lists your windows,
 workspaces, panes and agent sessions, shows a session's chat, and lets you send prompts, interrupt, answer permission
-prompts and questions, run slash commands and `/resume`, start agents, close panes, and manage workspaces. It speaks
+prompts and questions, run slash commands and `/resume`, start agents, close panes, and manage workspaces. The
+composer's "+" attaches photos, files and clipboard contents (PROTOCOL.md, "Attachments"): each is uploaded to the
+Mac at once (`POST /api/upload`, three at a time; photos become JPEG at most 2048 px on the long side), and Send names
+their paths in the prompt. It shows only for windows whose hello says `uploads` and `control`. It speaks
 protocol v1 (`../remote/PROTOCOL.md`) to the relay at `wss://<relay>/ws/viewer`.
 
 - `SplitGridKit/`: a Swift package with no UI. It holds the protocol models and lenient decoding, the view-state
@@ -70,6 +73,8 @@ Steps run after the first snapshot, in order. These are the steps:
 
 - Navigation: `open:window[=name]`, `open:workspace[=name]`, `open:session=<state or title>`, `back`, `wait:<s>`.
 - Chat: `prompt:<text>`, `resume`, `interrupt`, `permission:<n>`, `answer:<picks>`, `other:<text>`, `close`.
+- Attachments: `attach:<path>` (an image goes the gallery's way, anything else the Files way), `paste:<text>`,
+  `pasteLong:<text>` (repeated to 5000 characters, so it is attached), `pasteImage:<path>`, `send`.
 - Workspaces: `spawn:<launcher>`, `present:folder|rename|new|settings`, `wsActivate`, `wsCreate:<name>`.
 
 Screenshots: `xcrun simctl io booted screenshot shot.png`. You can switch the appearance with
