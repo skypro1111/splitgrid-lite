@@ -12,6 +12,7 @@ import { MAX_FRAME_BYTES } from './lib/protocol';
 import { alertText, sessionLink } from './lib/alerts';
 import { barkInfo, parseBarkConfig, PushStore, Pusher } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
+import { chunkSource, parseUploadRequest } from './lib/upload';
 
 const dev = process.env.NODE_ENV !== 'production';
 nextEnv.loadEnvConfig(process.cwd(), dev);
@@ -115,6 +116,36 @@ async function serveFile(req: IncomingMessage, res: ServerResponse) {
   });
 }
 
+/**
+ * `POST /api/upload?producer=&session=&ext=`: an attachment, streamed to the window as `upload` chunks (PROTOCOL.md,
+ * "Attachments"); answers `{path, size}`, where the window put it. Native viewers only (a bearer token), as files.
+ * Everything that can be checked before the body is, and a refused request's body is never read.
+ */
+async function serveUpload(req: IncomingMessage, res: ServerResponse) {
+  let finished = false;
+  const send = (status: number, body: unknown) => {
+    finished = true;
+    if (res.headersSent || res.destroyed) return void res.destroy();
+    // The body may be unread (or half read): close the connection rather than drain it.
+    if (status !== 200) res.setHeader('connection', 'close');
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(body));
+  };
+  const answer = (status: number, error: string) => send(status, { error });
+  if (req.method !== 'POST') return answer(405, 'POST only');
+  const userId = await bearerUser(req, answer);
+  if (!userId) return;
+  const parsed = parseUploadRequest(new URL(req.url ?? '', 'http://x').searchParams, req.headers);
+  if (!parsed.ok) return answer(parsed.status, parsed.error);
+  const cancel = relay.pushUpload(userId, parsed.req, chunkSource(req), {
+    done: (path, size) => send(200, { path, size }),
+    fail: answer,
+  });
+  res.on('close', () => {
+    if (!finished) cancel();
+  });
+}
+
 /** The signed-in user of a native viewer's request (a bearer token), or null after answering it. */
 async function bearerUser(req: IncomingMessage, answer: (status: number, error: string) => void): Promise<string | null> {
   if (req.headers.authorization === undefined) return answer(401, 'a bearer token is needed'), null;
@@ -208,6 +239,13 @@ const server = createServer((req, res) => {
   if (path === '/api/file') {
     serveFile(req, res).catch((e) => {
       console.error('[remote] file failed', e);
+      res.destroy();
+    });
+    return;
+  }
+  if (path === '/api/upload') {
+    serveUpload(req, res).catch((e) => {
+      console.error('[remote] upload failed', e);
       res.destroy();
     });
     return;

@@ -7,6 +7,7 @@ import {
   BACKLOG_CAP,
   MAX_FILE_BYTES,
   MAX_FRAME_BYTES,
+  MAX_UPLOAD_BYTES,
   parseProducerMsg,
   parseViewerMsg,
   type FwdMsg,
@@ -20,7 +21,9 @@ import {
   type ToViewer,
   type ViewerCmd,
   type Workspace,
+  UPLOAD_CHUNK_BYTES,
 } from './protocol';
+import type { ChunkSource, UploadRequest } from './upload';
 
 export interface Conn {
   send(data: string): void;
@@ -42,6 +45,8 @@ export interface RelayOptions {
   backlogFrameBytes?: number;
   /** Files being sent to viewers at once, per room. */
   maxPulls?: number;
+  /** Attachments being uploaded to windows at once, per room (apart from `maxPulls`). */
+  maxUploads?: number;
   /** A session started needing the person (or finished) while no app of theirs is in front: push it. */
   onAlert?: (userId: string, alert: AlertEvent) => void;
   /** How long an app's `focus` (active) counts without being repeated. */
@@ -88,6 +93,28 @@ interface FilePull extends FileRequest {
   done: boolean;
 }
 
+/** Where an upload's outcome goes (an HTTP response in server.ts); exactly one of them is called, once. */
+export interface UploadSink {
+  done(path: string, size: number): void;
+  /** `status` is an HTTP status, `error` the code answered (Lite's own for a 502). */
+  fail(status: number, error: string): void;
+}
+
+interface Upload extends UploadRequest {
+  uploadId: string;
+  sink: UploadSink;
+  /** Bytes the window has confirmed. */
+  offset: number;
+  /** The chunk sent and not answered yet (its relay id), if any. */
+  asking: string | null;
+  deadline: number;
+  done: boolean;
+  /** Settles the chunk waiting for its `cmdResult`: the answer, or null when the upload ended meanwhile. */
+  answered: ((msg: ChunkAnswer | null) => void) | null;
+}
+
+type ChunkAnswer = { ok: boolean; error?: string; data?: unknown };
+
 /** Lite's `file` refusals as HTTP statuses. */
 const FILE_STATUS: Record<string, number> = { unknown_file: 404, unknown_session: 404, files_disabled: 403, too_large: 413 };
 
@@ -128,10 +155,13 @@ class Room {
   /** Files being pulled for viewers, by the relay id of the chunk each one waits for. */
   readonly pulls = new Map<string, FilePull>();
   readonly activePulls = new Set<FilePull>();
+  /** Attachments being pushed to windows, by the relay id of the chunk each one waits for. */
+  readonly uploads = new Map<string, Upload>();
+  readonly activeUploads = new Set<Upload>();
   /** Open producer sockets, counted before their hello so a sweep doesn't drop the room under them. */
   readonly producerLinks = new Set<ProducerLink>();
   get empty() {
-    return this.producers.size === 0 && this.viewers.size === 0 && this.producerLinks.size === 0 && this.activePulls.size === 0;
+    return this.producers.size === 0 && this.viewers.size === 0 && this.producerLinks.size === 0 && this.activePulls.size === 0 && this.activeUploads.size === 0;
   }
 }
 
@@ -187,6 +217,7 @@ export class Relay {
   private readonly listDirRate: { count: number; windowMs: number };
   private readonly backlogFrameBytes: number;
   private readonly maxPulls: number;
+  private readonly maxUploads: number;
   private readonly onAlert: ((userId: string, alert: AlertEvent) => void) | null;
   private readonly focusTtlMs: number;
 
@@ -200,6 +231,7 @@ export class Relay {
     this.listDirRate = opts.listDirRateLimit ?? { count: 30, windowMs: 10_000 };
     this.backlogFrameBytes = opts.backlogFrameBytes ?? MAX_FRAME_BYTES - 64 * 1024;
     this.maxPulls = opts.maxPulls ?? 3;
+    this.maxUploads = opts.maxUploads ?? 3;
     this.onAlert = opts.onAlert ?? null;
     this.focusTtlMs = opts.focusTtlMs ?? 70_000;
   }
@@ -245,6 +277,7 @@ export class Relay {
         }
       }
       for (const pull of room.activePulls) if (now >= pull.deadline) this.endPull(room, pull, 504, 'no answer from the window');
+      for (const up of room.activeUploads) if (now >= up.deadline) this.endUpload(room, up, 504, 'timeout');
       if (room.empty) this.rooms.delete(userId);
     }
   }
@@ -320,6 +353,17 @@ export class Relay {
         if (pull) {
           if (pull.producerId !== pid) return;
           return this.pullAnswer(room, pull, msg);
+        }
+        const up = room.uploads.get(msg.id);
+        if (up) {
+          if (up.producerId !== pid) return;
+          room.uploads.delete(msg.id);
+          up.asking = null;
+          // Until the next chunk is sent the relay reads the viewer's body: not the window's time.
+          up.deadline = Number.POSITIVE_INFINITY;
+          const answered = up.answered;
+          up.answered = null;
+          return answered?.(msg);
         }
         const p = room.pending.get(msg.id);
         // Only the producer the command went to may answer it.
@@ -423,6 +467,7 @@ export class Relay {
 
   private failPending(room: Room, producerId: string, error: string) {
     for (const pull of room.activePulls) if (pull.producerId === producerId) this.endPull(room, pull, 503, error);
+    for (const up of room.activeUploads) if (up.producerId === producerId) this.endUpload(room, up, 503, 'offline');
     for (const [cid, p] of room.pending) {
       if (p.producerId !== producerId) continue;
       room.pending.delete(cid);
@@ -688,6 +733,96 @@ export class Relay {
     }
   }
 
+  // ── attachments ────────────────────────────────────────────────────────────
+
+  /**
+   * Pushes an attachment from `body` to the window as `upload` chunks (PROTOCOL.md, "Attachments"): a chunk is read
+   * from the body only once the window answered the one before, so at most one is held. The last chunk's answer
+   * (`{path, size}`) goes to `sink.done`. Only to a main session of a window whose hello said `uploads` and whose
+   * control is on. `req.size` is the whole body's (checked against the cap before). Returns a function that stops
+   * it (the viewer went away); the window drops the partial file on its own.
+   */
+  pushUpload(userId: string, req: UploadRequest, body: ChunkSource, sink: UploadSink): () => void {
+    const room = this.room(userId);
+    const rec = room.producers.get(req.producerId);
+    const refuse = (status: number, error: string) => {
+      sink.fail(status, error);
+      return () => {};
+    };
+    const sess = rec?.sessions.get(req.sessionId);
+    if (!rec || !sess || sess.parentId !== undefined) return refuse(404, 'unknown_session');
+    if (rec.hello.uploads !== true) return refuse(409, 'uploads_unsupported');
+    if (!rec.control) return refuse(403, 'control_off');
+    if (!rec.link) return refuse(503, 'offline');
+    if (!Number.isSafeInteger(req.size) || req.size < 0 || req.size > MAX_UPLOAD_BYTES) return refuse(413, 'too_large');
+    if (room.activeUploads.size >= this.maxUploads) return refuse(429, 'too_many_uploads');
+    const up: Upload = { ...req, uploadId: randomUUID(), sink, offset: 0, asking: null, deadline: Number.POSITIVE_INFINITY, done: false, answered: null };
+    room.activeUploads.add(up);
+    this.runUpload(room, up, body).catch(() => this.endUpload(room, up, 400, 'body_failed'));
+    return () => this.endUpload(room, up, 0, '');
+  }
+
+  private async runUpload(room: Room, up: Upload, body: ChunkSource) {
+    for (;;) {
+      // An empty file is one chunk with empty data, sent without reading the body.
+      const want = Math.min(UPLOAD_CHUNK_BYTES, up.size - up.offset);
+      const buf = want === 0 ? Buffer.alloc(0) : await body.next(want);
+      if (up.done) return;
+      if (buf === null || buf.length !== want) return this.endUpload(room, up, 400, 'short_body');
+      const last = up.offset + buf.length === up.size;
+      const ans = await this.sendUploadChunk(room, up, buf);
+      if (!ans || up.done) return;
+      if (!ans.ok) return this.endUpload(room, up, 502, ans.error || 'refused');
+      up.offset += buf.length;
+      const d = ans.data as { received?: unknown; path?: unknown; size?: unknown } | undefined;
+      if (!last) {
+        if (d?.received !== undefined && d.received !== up.offset) return this.endUpload(room, up, 502, 'bad_answer');
+        continue;
+      }
+      if (typeof d?.path !== 'string' || d.size !== up.size) return this.endUpload(room, up, 502, 'bad_answer');
+      up.done = true;
+      room.activeUploads.delete(up);
+      return up.sink.done(d.path, d.size);
+    }
+  }
+
+  /** Sends one chunk and resolves with the window's answer (null if the upload ended first). */
+  private sendUploadChunk(room: Room, up: Upload, buf: Buffer): Promise<ChunkAnswer | null> {
+    const link = room.producers.get(up.producerId)?.link;
+    if (!link) {
+      this.endUpload(room, up, 503, 'offline');
+      return Promise.resolve(null);
+    }
+    const id = this.newId();
+    const answer = new Promise<ChunkAnswer | null>((resolve) => (up.answered = resolve));
+    up.asking = id;
+    up.deadline = this.now() + this.cmdTimeoutMs;
+    room.uploads.set(id, up);
+    const out: RelayCmd = { t: 'cmd', id, sessionId: up.sessionId, action: 'upload', uploadId: up.uploadId, ext: up.ext, size: up.size, offset: up.offset, data: buf.toString('base64') };
+    try {
+      link.conn.send(JSON.stringify(out));
+    } catch {
+      this.endUpload(room, up, 503, 'offline');
+    }
+    return answer;
+  }
+
+  /** Stops an upload; `status` 0: the viewer left, nothing to tell it. */
+  private endUpload(room: Room, up: Upload, status: number, error: string) {
+    if (up.done) return;
+    up.done = true;
+    room.activeUploads.delete(up);
+    if (up.asking) room.uploads.delete(up.asking);
+    up.asking = null;
+    const answered = up.answered;
+    up.answered = null;
+    answered?.(null);
+    if (status) {
+      this.log(`upload failed: ${status} ${error}`);
+      up.sink.fail(status, error);
+    }
+  }
+
   // ── fan-out ───────────────────────────────────────────────────────────────
 
   private fwd(room: Room, producerId: string, msg: FwdMsg) {
@@ -745,6 +880,7 @@ function producerState(rec: ProducerRec): ProducerState {
   };
   if (h.launchers) out.launchers = h.launchers;
   if (h.files) out.files = true;
+  if (h.uploads) out.uploads = true;
   if (rec.commands.size) out.commands = Object.fromEntries(rec.commands);
   if (rec.resumable.size) out.resumable = Object.fromEntries(rec.resumable);
   return out;

@@ -143,6 +143,8 @@ export const HelloSchema = z.object({
   launchers: z.array(LauncherSchema).max(MAX_LAUNCHERS).optional().catch(undefined),
   // The window lets viewers open the files items list (`/api/file`). Anything but `true` reads as off.
   files: z.literal(true).optional().catch(undefined),
+  // The window takes attachments (`/api/upload`, cmd `upload`). Anything but `true` reads as off (an older Lite).
+  uploads: z.literal(true).optional().catch(undefined),
 });
 export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
 export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
@@ -195,7 +197,16 @@ export const FileChunkSchema = z.object({
   offset: z.number().int().min(0),
   data: z.string().max(Math.ceil(FILE_CHUNK_BYTES / 3) * 4),
 });
-export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id }), FileChunkSchema]);
+/** The largest attachment a viewer may upload (`/api/upload`), and the most raw bytes of one `upload` chunk. */
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const UPLOAD_CHUNK_BYTES = 512 * 1024;
+/** An attachment's extension (`ext`), and the relay's id of one upload. */
+export const UPLOAD_EXT_RE = /^[a-z0-9]{1,10}$/;
+export const UPLOAD_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+// Lite's answer to an `upload` chunk: the bytes it has so far, or (the last chunk) where it put the file.
+export const UploadAckSchema = z.object({ received: z.number().int().min(0) });
+export const UploadDoneSchema = z.object({ path: z.string().min(1).max(4096), size: z.number().int().min(0) });
+export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id }), FileChunkSchema, UploadDoneSchema, UploadAckSchema]);
 export const CmdResultSchema = z.object({
   t: z.literal('cmdResult'),
   id,
@@ -280,7 +291,8 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsClose'; workspaceId: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsActivate'; workspaceId: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'listDir'; path?: string }
-  | { t: 'cmd'; id: string; sessionId: string; action: 'file'; path: string; offset: number };
+  | { t: 'cmd'; id: string; sessionId: string; action: 'file'; path: string; offset: number }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'upload'; uploadId: string; ext: string; size: number; offset: number; data: string };
 
 export type ProducerState = {
   producerId: string;
@@ -300,6 +312,8 @@ export type ProducerState = {
   resumable?: Record<string, Resumable[]>;
   /** The window lets viewers open the files items list (`/api/file`). */
   files?: true;
+  /** The window takes attachments (`/api/upload`). */
+  uploads?: true;
 };
 
 export type ToViewer =

@@ -4,13 +4,16 @@
 //
 //   npm run fake-producer                       # ws://localhost:3000, user dev-user
 //   RELAY_URL=ws://localhost:3100 npm run fake-producer
+//   FAKE_UPLOADS_DIR=/tmp/x npm run fake-producer  # where attachments go (default: a new temp dir)
 //
 // Everything here is synthetic: no real transcripts, paths or user data.
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync, mkdtempSync, openSync, closeSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import WebSocket from 'ws';
-import { FILE_CHUNK_BYTES, MAX_FILE_BYTES } from '../lib/protocol';
+import { FILE_CHUNK_BYTES, MAX_FILE_BYTES, MAX_UPLOAD_BYTES, UPLOAD_EXT_RE, UPLOAD_ID_RE } from '../lib/protocol';
 import type { DirListing, Item, ItemFile, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
@@ -89,6 +92,19 @@ function wav(seconds: number): Buffer {
   for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
   return b;
 }
+// Attachments (`/api/upload`): kept in FAKE_UPLOADS_DIR, or a new temp dir, as Lite keeps them in its data dir.
+// FAKE_UPLOADS=0: the windows say nothing about uploads (an older Lite).
+const UPLOADS_ON = process.env.FAKE_UPLOADS !== '0';
+const UPLOADS_DIR = process.env.FAKE_UPLOADS_DIR || mkdtempSync(join(tmpdir(), 'fake-producer-uploads-'));
+if (UPLOADS_ON) console.log(`attachments go to ${UPLOADS_DIR}`);
+interface PartialUpload {
+  path: string;
+  received: number;
+  size: number;
+  timer?: NodeJS.Timeout;
+}
+const B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 const DEMO_FILES: ItemFile[] = [];
 {
   const add = (path: string, kind: string, bytes: () => Buffer, size?: number) => {
@@ -228,6 +244,7 @@ class FakeWindow {
   /** Sessions switched by `/resume`: their scripted runs stop, so the resumed transcript stays. */
   resumed = new Set<string>();
   spawned = 0;
+  uploads = new Map<string, PartialUpload>();
   constructor(
     readonly envId: string,
     readonly envName: string,
@@ -261,7 +278,7 @@ class FakeWindow {
   }
 
   sendAll() {
-    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS, ...(FILES_ON ? { files: true as const } : {}) });
+    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS, ...(FILES_ON ? { files: true as const } : {}), ...(UPLOADS_ON ? { uploads: true as const } : {}) });
     this.send({ t: 'tree', workspaces: this.workspaces });
     for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
     for (const sid of this.commands.keys()) this.sendCommands(sid);
@@ -409,6 +426,60 @@ class FakeWindow {
     this.send({ t: 'cmdResult', id: cmd.id, ok: true, data: { size: all.length, offset: cmd.offset, data } });
   }
 
+  /** A chunk of an attachment, checked and stored as Lite does it (PROTOCOL.md "Attachments", storing). */
+  uploadChunk(cmd: Extract<RelayCmd, { action: 'upload' }>) {
+    const part = this.uploads.get(cmd.uploadId);
+    const drop = () => {
+      if (!part) return;
+      clearTimeout(part.timer);
+      this.uploads.delete(cmd.uploadId);
+      rmSync(part.path, { force: true });
+    };
+    const fail = (error: string) => {
+      drop();
+      console.log(`[${this.envName}] upload ${cmd.uploadId}: ${error}`);
+      this.send({ t: 'cmdResult', id: cmd.id, ok: false, error });
+    };
+    if (!this.control) return fail('control_off');
+    if (!UPLOADS_ON) return fail('uploads_disabled');
+    const s = this.sessions.get(cmd.sessionId);
+    if (!s || s.parentId) return fail('unknown_session');
+    if (!UPLOAD_ID_RE.test(cmd.uploadId) || !UPLOAD_EXT_RE.test(cmd.ext) || !Number.isSafeInteger(cmd.size) || cmd.size < 0) return fail('bad_upload');
+    if (cmd.size > MAX_UPLOAD_BYTES) return fail('too_large');
+    if (cmd.offset !== (part?.received ?? 0) || (part && part.size !== cmd.size) || !B64_RE.test(cmd.data)) return fail('bad_upload');
+    const bytes = Buffer.from(cmd.data, 'base64');
+    if (cmd.offset + bytes.length > cmd.size || (bytes.length === 0 && cmd.size > 0)) return fail('bad_upload');
+    let p = part;
+    try {
+      if (!p) {
+        const dir = join(UPLOADS_DIR, cmd.sessionId.replace(/[^A-Za-z0-9._-]/g, '_'));
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const path = join(dir, `${Date.now()}-${randomBytes(6).toString('hex')}.${cmd.ext}`);
+        closeSync(openSync(path, 'wx', 0o600));
+        p = { path, received: 0, size: cmd.size };
+        this.uploads.set(cmd.uploadId, p);
+      }
+      appendFileSync(p.path, bytes);
+    } catch {
+      return fail('write_failed');
+    }
+    p.received += bytes.length;
+    clearTimeout(p.timer);
+    const done = p.received === p.size;
+    if (done) {
+      this.uploads.delete(cmd.uploadId);
+      console.log(`[${this.envName}] upload ${cmd.uploadId}: ${p.size} bytes → ${p.path}`);
+      return this.send({ t: 'cmdResult', id: cmd.id, ok: true, data: { path: p.path, size: p.size } });
+    }
+    // As Lite: a partial file is dropped when no chunk came for 60 s.
+    const path = p.path;
+    p.timer = setTimeout(() => {
+      this.uploads.delete(cmd.uploadId);
+      rmSync(path, { force: true });
+    }, 60_000);
+    this.send({ t: 'cmdResult', id: cmd.id, ok: true, data: { received: p.received } });
+  }
+
   setControl(c: boolean) {
     this.control = c;
     this.send({ t: 'control', control: c });
@@ -417,6 +488,7 @@ class FakeWindow {
   onCmd(cmd: RelayCmd) {
     if (cmd.t !== 'cmd') return;
     if (cmd.action === 'file') return this.fileChunk(cmd);
+    if (cmd.action === 'upload') return this.uploadChunk(cmd);
     if (cmd.action === 'spawn') return this.spawn(cmd);
     if (cmd.action === 'close') return this.closePane(cmd.paneId, cmd.id);
     if (cmd.action === 'wsCreate' || cmd.action === 'wsRename' || cmd.action === 'wsFolder' || cmd.action === 'wsClose' || cmd.action === 'wsActivate' || cmd.action === 'listDir') {
