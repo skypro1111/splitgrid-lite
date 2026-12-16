@@ -128,7 +128,8 @@ type SlashCommand = { name: string;                            // without the sl
 type Gone = { t: "gone"; sessionId: string };                  // session no longer shown (pane closed, etc.)
 type Control = { t: "control"; control: boolean };             // the window's "allow control" switch changed
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
-                   data?: DirListing | { workspaceId: string } | FileChunk };  // listDir's listing; wsCreate's new workspace; a file chunk
+                   data?: DirListing | { workspaceId: string } | FileChunk   // listDir's listing; wsCreate's new workspace; a file chunk
+                        | { received: number } | { path: string; size: number } };  // upload: a chunk taken; the last one
 type FileChunk = { size: number; offset: number; data: string /* base64, ≤256 KiB raw */ };
 type DirListing = { path: string; parent?: string; home: string; dirs: string[] /* names, sorted, ≤1000 */; truncated?: true };
 ```
@@ -312,8 +313,12 @@ uploads only while the window's control switch is on (as for `prompt`); there is
   `too_large`, checked against `Content-Length` before reading), 3 uploads at once per user (429). The session
   must be a main session (not a subagent's) of a window in the user's room whose hello said `control` and
   `uploads` (else 404 `unknown_session`, 403 `control_off`, 409 `uploads_unsupported`). The answer is JSON
-  `{ path, size }` (200), the file's absolute path on the Mac; errors are JSON `{ error }` with 400, 401, 403,
-  404, 409, 413, 429, 502 (the window refused: `error` is its code), 503 (offline) or 504 (no answer in 30 s).
+  `{ path, size }` (200), the file's absolute path on the Mac; errors are JSON `{ error }` with 400 (`bad_ext`,
+  `content_length_required` for a missing or bad `Content-Length` or any `Transfer-Encoding`, `short_body`,
+  `body_failed`), 401, 403, 404, 405 (not POST), 409, 413, 429 (`too_many_uploads`; uploads have their own limit,
+  apart from file fetches), 502 (the window refused: `error` is its code; `bad_answer` when its answer doesn't
+  fit), 503 (`offline`) or 504 (`timeout`, no answer in 30 s). A whole upload must finish within Node's 300 s
+  request limit. Behind nginx, `/api/upload` needs `client_max_body_size 26m` and `proxy_request_buffering off`.
 - **Pushing (relay → Lite).** The relay streams the body to the window in order: `cmd` `upload` with the same
   `uploadId` (the relay's random id for this upload, `[A-Za-z0-9-]{8,64}`), `ext`, `size` (the whole file's,
   from `Content-Length`, the same in every chunk), the chunk's `offset` and its bytes as base64 (at most 512 KiB
@@ -346,7 +351,8 @@ type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame 
 type ProducerState = { producerId: string; deviceId: string; deviceName: string; envId: string; envName: string;
                        online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[];
                        launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */;
-                       resumable?: Record<string, Resumable[]> /* by session id, from `commands` frames that had one */ };
+                       resumable?: Record<string, Resumable[]> /* by session id, from `commands` frames that had one */;
+                       files?: true; uploads?: true /* as the window's hello said */ };
 type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Item[];  // on "open"
                  append?: true };   // a big backlog is split: the first frame replaces, later ones append
 // plus every producer message, wrapped:
