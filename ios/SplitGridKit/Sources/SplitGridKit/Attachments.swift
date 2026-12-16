@@ -199,6 +199,9 @@ public final class UploadQueue {
     @ObservationIgnored private let uploader: any Uploader
     @ObservationIgnored private var seq = 0
     @ObservationIgnored private let limit: Int
+    /// The current relay and account (`uploadOriginKey`); nil while there is none. `add` takes only attachments made
+    /// for it, so one prepared while the user signed out or switched is dropped.
+    @ObservationIgnored public var origin: String? = ""
 
     public init(uploader: any Uploader, limit: Int = maxConcurrentUploads) {
         self.uploader = uploader
@@ -208,9 +211,13 @@ public final class UploadQueue {
     public func attachments(_ key: String) -> [Attachment] { lists[key] ?? [] }
 
     /// Attaches a file the queue now owns (it deletes it once sent or removed); its upload starts when a slot is free.
-    /// A file over 25 MB shows as failed at once.
+    /// A file over 25 MB shows as failed at once. One made for another origin is deleted and not attached (nil).
     @discardableResult
-    public func add(key: String, target: UploadTarget, name: String, kind: AttachmentKind, ext: String, file: URL?, size: Int64) -> String {
+    public func add(key: String, target: UploadTarget, name: String, kind: AttachmentKind, ext: String, file: URL?, size: Int64) -> String? {
+        guard let origin, target.origin == origin else {
+            if let file { try? FileManager.default.removeItem(at: file) }
+            return nil
+        }
         seq += 1
         let id = "a\(seq)"
         let tooBig = size > maxUploadBytes

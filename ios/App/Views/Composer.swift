@@ -153,16 +153,18 @@ struct Composer: View {
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
+            let dest = model.attachDest(sel)
             Task {
                 for item in items {
-                    if let data = try? await item.loadTransferable(type: Data.self) { await model.attachImage(data, name: "Photo", sel) }
+                    if let data = try? await item.loadTransferable(type: Data.self) { await model.attachImage(data, name: "Photo", dest) }
                 }
             }
         }
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
+            let dest = model.attachDest(sel)
             Task {
-                for url in urls { await model.attachFile(url, sel) }
+                for url in urls { await model.attachFile(url, dest) }
             }
         }
     }

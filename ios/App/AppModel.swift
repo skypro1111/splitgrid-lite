@@ -118,6 +118,7 @@ final class AppModel {
         FileFetcher.removeLeftovers()
         Self.removeAttachLeftovers()
         ref.model = self
+        uploads.origin = nil
     }
 
     /// A request for a file an item lists (`/api/file`), signed like the socket; nil when not connected to a relay

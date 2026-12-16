@@ -193,6 +193,28 @@ func settle(_ until: @MainActor () async -> Bool) async {
         #expect(q.lists.isEmpty)
     }
 
+    @Test func refusesAttachmentsMadeForAnotherOrigin() async throws {
+        let up = FakeUploader()
+        let q = UploadQueue(uploader: up)
+        q.origin = "relay-a\nuser:1"
+        let f = try tempFile("late.jpg")
+        // Picked while signed in as user 1; the user switched before the photo was ready.
+        let picked = UploadTarget(producerId: "p", sessionId: "s", origin: "relay-a\nuser:1")
+        q.clearAll()
+        q.origin = "relay-a\nuser:2"
+        #expect(q.add(key: "k", target: picked, name: "late.jpg", kind: .image, ext: "jpg", file: f, size: 3) == nil)
+        #expect(q.lists.isEmpty && !FileManager.default.fileExists(atPath: f.path))
+        q.origin = nil
+        let g = try tempFile("none.jpg")
+        #expect(q.add(key: "k", target: UploadTarget(producerId: "p", sessionId: "s", origin: ""), name: "none.jpg", kind: .image, ext: "jpg", file: g, size: 3) == nil)
+        #expect(!FileManager.default.fileExists(atPath: g.path))
+        q.origin = "relay-a\nuser:2"
+        let h = try tempFile("ok.jpg")
+        #expect(q.add(key: "k", target: UploadTarget(producerId: "p", sessionId: "s", origin: "relay-a\nuser:2"), name: "ok.jpg", kind: .image, ext: "jpg", file: h, size: 3) != nil)
+        await settle { await up.started == ["ok.jpg"] }
+        #expect(await up.started == ["ok.jpg"])
+    }
+
     @Test func originsTellRelaysAndAccountsApart() throws {
         let real = try relayTarget("https://relay.example", devMode: false)
         let other = try relayTarget("https://other.example", devMode: false)

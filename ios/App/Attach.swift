@@ -17,6 +17,12 @@ struct ComposerEvent: Equatable {
     var kind: Kind
 }
 
+/// The composer and the window and session (with relay and account) an attachment is for.
+struct AttachDest {
+    var key: String
+    var target: UploadTarget
+}
+
 /// Lets the uploader's request builder reach the model, which is made after it.
 @MainActor final class ModelRef {
     weak var model: AppModel?
@@ -34,6 +40,7 @@ extension AppModel {
     func setUploadOrigin(_ origin: String?) {
         if origin != uploadOrigin || origin == nil { uploads.clearAll() }
         uploadOrigin = origin
+        uploads.origin = origin
     }
 
     /// The signed `POST /api/upload` request; nil when not connected to a relay, signed out, or the attachment was
@@ -57,27 +64,29 @@ extension AppModel {
         return dir.appending(path: "\(UUID().uuidString).\(ext)")
     }
 
-    private func uploadTarget(_ sel: Selection) -> UploadTarget {
-        UploadTarget(producerId: sel.producerId, sessionId: sel.sessionId, origin: uploadOrigin ?? "")
+    /// Where a pick or paste goes, taken when it is made (before any waiting), so that an attachment prepared while
+    /// the account or relay changed is dropped instead of going to the new one (`UploadQueue.add` checks the origin).
+    func attachDest(_ sel: Selection) -> AttachDest {
+        AttachDest(key: sel.key, target: UploadTarget(producerId: sel.producerId, sessionId: sel.sessionId, origin: uploadOrigin ?? ""))
     }
 
     /// An image from the gallery or the clipboard: converted and scaled down off the main thread, then uploaded.
-    func attachImage(_ data: Data, name: String, _ sel: Selection) async {
+    func attachImage(_ data: Data, name: String, _ d: AttachDest) async {
         let prepared = await Task.detached(priority: .userInitiated) { () -> (URL, PreparedImage)? in
             guard let p = prepareImage(data), let url = try? Self.newAttachFile(ext: p.ext), (try? p.data.write(to: url)) != nil else { return nil }
             return (url, p)
         }.value
         guard let (url, p) = prepared else {
-            uploads.add(key: sel.key, target: uploadTarget(sel), name: name, kind: .image, ext: "jpg", file: nil, size: 0)
+            uploads.add(key: d.key, target: d.target, name: name, kind: .image, ext: "jpg", file: nil, size: 0)
             return
         }
         let base = (name as NSString).deletingPathExtension
-        uploads.add(key: sel.key, target: uploadTarget(sel), name: "\(base).\(p.ext)", kind: .image, ext: p.ext, file: url, size: Int64(p.data.count))
+        uploads.add(key: d.key, target: d.target, name: "\(base).\(p.ext)", kind: .image, ext: p.ext, file: url, size: Int64(p.data.count))
     }
 
     /// A file picked in Files: copied as it is (inside its security scope), then uploaded. Over 25 MB is refused
     /// without copying.
-    func attachFile(_ picked: URL, _ sel: Selection) async {
+    func attachFile(_ picked: URL, _ d: AttachDest) async {
         let name = picked.lastPathComponent
         let ext = uploadExt(forName: name)
         let copied = await Task.detached(priority: .userInitiated) { () -> (URL?, Int64) in
@@ -90,16 +99,16 @@ extension AppModel {
             return (dst, real)
         }.value
         let isImage = UTType(filenameExtension: ext)?.conforms(to: .image) == true
-        uploads.add(key: sel.key, target: uploadTarget(sel), name: name, kind: isImage ? .image : .file, ext: ext, file: copied.0, size: copied.1)
+        uploads.add(key: d.key, target: d.target, name: name, kind: isImage ? .image : .file, ext: ext, file: copied.0, size: copied.1)
     }
 
     /// Long pasted text, as a `txt` file.
-    func attachText(_ data: Data, _ sel: Selection) {
+    func attachText(_ data: Data, _ d: AttachDest) {
         guard let url = try? Self.newAttachFile(ext: "txt"), (try? data.write(to: url)) != nil else {
-            uploads.add(key: sel.key, target: uploadTarget(sel), name: "Pasted text.txt", kind: .text, ext: "txt", file: nil, size: 0)
+            uploads.add(key: d.key, target: d.target, name: "Pasted text.txt", kind: .text, ext: "txt", file: nil, size: 0)
             return
         }
-        uploads.add(key: sel.key, target: uploadTarget(sel), name: "Pasted text.txt", kind: .text, ext: "txt", file: url, size: Int64(data.count))
+        uploads.add(key: d.key, target: d.target, name: "Pasted text.txt", kind: .text, ext: "txt", file: url, size: Int64(data.count))
     }
 
     /// Paste (the menu's item; only then is the clipboard read): an image is attached, text goes into the composer,
@@ -110,14 +119,15 @@ extension AppModel {
             let types: [UTType] = [.png, .heic, .jpeg, .tiff, .gif, .webP]
             let raw = types.lazy.compactMap { pb.data(forPasteboardType: $0.identifier) }.first ?? pb.image?.pngData()
             if let raw {
-                Task { await attachImage(raw, name: "Pasted image", sel) }
+                let dest = attachDest(sel)
+                Task { await attachImage(raw, name: "Pasted image", dest) }
                 return
             }
         }
         guard let text = pb.string, !text.isEmpty else { return }
         switch pastedText(text) {
         case .insert(let t): composerEvent = ComposerEvent(seq: (composerEvent?.seq ?? 0) + 1, key: sel.key, kind: .insert(t))
-        case .attach(let d): attachText(d, sel)
+        case .attach(let data): attachText(data, attachDest(sel))
         }
     }
 

@@ -87,10 +87,11 @@ final class DebugScript {
         case "attach":
             guard let sel = m.selection else { return }
             let url = URL(fileURLWithPath: arg)
+            let dest = m.attachDest(sel)
             if let data = try? Data(contentsOf: url), prepareImage(data, maxSide: 8) != nil {
-                await m.attachImage(data, name: url.deletingPathExtension().lastPathComponent, sel)
+                await m.attachImage(data, name: url.deletingPathExtension().lastPathComponent, dest)
             } else {
-                await m.attachFile(url, sel)
+                await m.attachFile(url, dest)
             }
         case "paste":
             guard let sel = m.selection else { return }
