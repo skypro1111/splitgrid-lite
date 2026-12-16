@@ -83,6 +83,9 @@ final class AppModel {
     let files = FileFetcher()
     /// The composers' attachments and their uploads, by `itemKey` (Attach.swift).
     let uploads: UploadQueue
+    /// The relay and account attachments are uploaded for (`uploadOrigin(_:_:)`); nil while not connected. Pending
+    /// attachments are dropped when it changes, and an upload is signed only for its own origin.
+    @ObservationIgnored var uploadOrigin: String?
     /// Text a paste puts into a composer, or a debug send.
     var composerEvent: ComposerEvent?
     /// The relay's Bark setting, once asked (Settings).
@@ -236,6 +239,7 @@ final class AppModel {
         } catch {
             settingsError = error.description
             authPhase = await auth.isSignedIn ? .signedIn(await auth.user) : .signedOut
+            setUploadOrigin(nil)
             return
         }
         switch target {
@@ -244,11 +248,17 @@ final class AppModel {
         case .authenticated:
             guard await auth.isSignedIn else {
                 authPhase = .signedOut
+                setUploadOrigin(nil)
                 return
             }
             authPhase = .signedIn(await auth.user)
         }
         self.target = target
+        if case .signedIn(let user) = authPhase {
+            setUploadOrigin(uploadOriginKey(target, userId: user?.id ?? ""))
+        } else {
+            setUploadOrigin(uploadOriginKey(target, userId: nil))
+        }
         let auth = self.auth
         let client = RelayClient(
             credentials: { force in
@@ -307,6 +317,7 @@ final class AppModel {
     }
 
     func signOut() async {
+        setUploadOrigin(nil)
         await auth.signOut()
         resetPaths()
         await reconfigure()
@@ -328,6 +339,7 @@ final class AppModel {
         case .status(let st):
             if st == .signedOut {
                 authPhase = .signedOut
+                setUploadOrigin(nil)
                 loginError = "Your sign-in ended. Sign in again."
             }
             apply(.status(st))

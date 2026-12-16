@@ -19,16 +19,15 @@ public struct PreparedImage: Sendable, Equatable {
 }
 
 /// The image in `data` (any format ImageIO reads: HEIC, JPEG, PNG, GIF, TIFF, …) as an attachment, or nil when it
-/// isn't one. A PNG that already fits is kept byte for byte; anything else is drawn again upright (so camera
-/// metadata such as the location is not sent), scaled down to fit and encoded as JPEG, or PNG for a PNG.
+/// isn't one. It is always decoded and encoded again, upright and scaled down to fit, as JPEG (PNG for a PNG). The
+/// original bytes never pass through and no source properties are copied, so no metadata (EXIF, GPS, PNG text
+/// chunks, times) reaches the Mac.
 public func prepareImage(_ data: Data, maxSide: Int = attachImageMaxSide, quality: Double = attachImageQuality) -> PreparedImage? {
     guard let src = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(src) > 0,
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
         let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0
     else { return nil }
     let isPNG = (CGImageSourceGetType(src) as String?) == UTType.png.identifier
-    let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
-    if isPNG && max(w, h) <= maxSide && orientation == 1 { return PreparedImage(data: data, ext: "png", width: w, height: h) }
     let opts: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
         kCGImageSourceThumbnailMaxPixelSize: min(maxSide, max(w, h)), kCGImageSourceShouldCacheImmediately: true,

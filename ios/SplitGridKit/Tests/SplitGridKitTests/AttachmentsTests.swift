@@ -177,6 +177,31 @@ func settle(_ until: @MainActor () async -> Bool) async {
         #expect(files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
+    @Test func clearAllStopsUploadsAndDeletesCopies() async throws {
+        let up = FakeUploader()
+        let q = UploadQueue(uploader: up)
+        let f1 = try tempFile("one.txt"), f2 = try tempFile("two.txt")
+        q.add(key: "a", target: UploadTarget(producerId: "p", sessionId: "s1", origin: "o"), name: "one.txt", kind: .file, ext: "txt", file: f1, size: 3)
+        q.add(key: "b", target: UploadTarget(producerId: "p", sessionId: "s2", origin: "o"), name: "two.txt", kind: .file, ext: "txt", file: f2, size: 3)
+        await settle { await up.started.count == 2 }
+        q.clearAll()
+        #expect(q.lists.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: f1.path) && !FileManager.default.fileExists(atPath: f2.path))
+        // A late answer for a dropped upload changes nothing.
+        await up.finish("one.txt", .uploaded(path: "/m/1"))
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(q.lists.isEmpty)
+    }
+
+    @Test func originsTellRelaysAndAccountsApart() throws {
+        let real = try relayTarget("https://relay.example", devMode: false)
+        let other = try relayTarget("https://other.example", devMode: false)
+        let dev = try relayTarget("http://localhost:3217", devMode: true)
+        let keys = [uploadOriginKey(real, userId: "u1"), uploadOriginKey(real, userId: "u2"), uploadOriginKey(other, userId: "u1"), uploadOriginKey(dev, userId: nil)]
+        #expect(Set(keys).count == 4)
+        #expect(uploadOriginKey(real, userId: "u1") == uploadOriginKey(real, userId: "u1"))
+    }
+
     @Test func tooLargeFailsAtOnce() async throws {
         let up = FakeUploader()
         let q = UploadQueue(uploader: up)
@@ -271,7 +296,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
 // ── Images ──────────────────────────────────────────────────────────────────
 
-func encodedImage(width: Int, height: Int, type: UTType, orientation: Int? = nil) throws -> Data {
+func encodedImage(width: Int, height: Int, type: UTType, orientation: Int? = nil, extra: [CFString: Any] = [:]) throws -> Data {
     let ctx = try #require(
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -280,7 +305,7 @@ func encodedImage(width: Int, height: Int, type: UTType, orientation: Int? = nil
     let img = try #require(ctx.makeImage())
     let out = NSMutableData()
     let dst = try #require(CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil))
-    var props: [CFString: Any] = [:]
+    var props = extra
     if let orientation { props[kCGImagePropertyOrientation] = orientation }
     CGImageDestinationAddImage(dst, img, props as CFDictionary)
     #expect(CGImageDestinationFinalize(dst))
@@ -288,10 +313,40 @@ func encodedImage(width: Int, height: Int, type: UTType, orientation: Int? = nil
 }
 
 @Suite struct AttachImagesTests {
-    @Test func smallPNGIsKept() throws {
+    @Test func smallPNGIsEncodedAgain() throws {
         let png = try encodedImage(width: 300, height: 200, type: .png)
         let p = try #require(prepareImage(png))
-        #expect(p.ext == "png" && p.data == png && p.width == 300 && p.height == 200)
+        #expect(p.ext == "png" && p.data != png && p.width == 300 && p.height == 200)
+    }
+
+    /// Location, camera and text metadata of the source never reach the output.
+    @Test func metadataIsDropped() throws {
+        let gps: [CFString: Any] = [kCGImagePropertyGPSLatitude: 50.45, kCGImagePropertyGPSLatitudeRef: "N", kCGImagePropertyGPSLongitude: 30.52,
+            kCGImagePropertyGPSLongitudeRef: "E"]
+        let exif: [CFString: Any] = [kCGImagePropertyExifUserComment: "secret comment", kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:05"]
+        let pngText: [CFString: Any] = [kCGImagePropertyPNGDescription: "secret description", kCGImagePropertyPNGAuthor: "someone"]
+        let tiff: [CFString: Any] = [kCGImagePropertyTIFFMake: "Phone", kCGImagePropertyTIFFModel: "X"]
+        let extra: [CFString: Any] = [kCGImagePropertyGPSDictionary: gps, kCGImagePropertyExifDictionary: exif, kCGImagePropertyTIFFDictionary: tiff,
+            kCGImagePropertyPNGDictionary: pngText]
+        for type in [UTType.png, .jpeg] {
+            let src = try encodedImage(width: 300, height: 200, type: type, extra: extra)
+            // The fixture really carries GPS, else the check below proves nothing.
+            let inSrc = try #require(CGImageSourceCreateWithData(src as CFData, nil))
+            let inProps = try #require(CGImageSourceCopyPropertiesAtIndex(inSrc, 0, nil) as? [CFString: Any])
+            #expect(inProps[kCGImagePropertyGPSDictionary] != nil, "fixture \(type) has no GPS")
+            let p = try #require(prepareImage(src))
+            let out = try #require(CGImageSourceCreateWithData(p.data as CFData, nil))
+            let props = try #require(CGImageSourceCopyPropertiesAtIndex(out, 0, nil) as? [CFString: Any])
+            #expect(props[kCGImagePropertyGPSDictionary] == nil)
+            #expect(props[kCGImagePropertyTIFFDictionary] == nil)
+            let exifOut = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+            #expect(exifOut[kCGImagePropertyExifUserComment] == nil && exifOut[kCGImagePropertyExifDateTimeOriginal] == nil)
+            let pngOut = props[kCGImagePropertyPNGDictionary] as? [CFString: Any] ?? [:]
+            #expect(pngOut[kCGImagePropertyPNGDescription] == nil && pngOut[kCGImagePropertyPNGAuthor] == nil)
+            for needle in ["secret", "Phone", "someone", "2026:01:02"] {
+                #expect(p.data.range(of: Data(needle.utf8)) == nil, "\(needle) left in \(type)")
+            }
+        }
     }
 
     @Test func largePNGIsScaledDownAndStaysPNG() throws {

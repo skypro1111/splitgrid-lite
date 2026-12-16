@@ -108,14 +108,27 @@ public func uploadRequest(_ url: URL, size: Int64) -> URLRequest {
 
 // ── State ───────────────────────────────────────────────────────────────────
 
-/// Which window and session an attachment goes to.
+/// Which window and session an attachment goes to, and through which relay and account (`uploadOriginKey`): the
+/// app signs an upload only while that is still the current one.
 public struct UploadTarget: Hashable, Sendable {
     public var producerId: String
     public var sessionId: String
-    public init(producerId: String, sessionId: String) {
+    public var origin: String
+    public init(producerId: String, sessionId: String, origin: String = "") {
         self.producerId = producerId
         self.sessionId = sessionId
+        self.origin = origin
     }
+}
+
+/// The relay and account an attachment belongs to: the socket's address and the signed-in user's id (nil: dev mode).
+public func uploadOriginKey(_ target: RelayTarget, userId: String?) -> String {
+    let who: String
+    switch target {
+    case .dev: who = "dev"
+    case .authenticated: who = "user:" + (userId ?? "")
+    }
+    return target.socketURL.absoluteString + "\n" + who
 }
 
 public enum AttachmentKind: String, Sendable, Equatable {
@@ -231,6 +244,14 @@ public final class UploadQueue {
     /// After the prompt went out: drops the session's attachments and their copies.
     public func clear(key: String) {
         for a in lists[key] ?? [] { remove(key: key, id: a.id) }
+    }
+
+    /// Sign-out, or another relay or account: stops every upload and drops every attachment and its copy.
+    public func clearAll() {
+        for t in tasks.values { t.cancel() }
+        tasks = [:]
+        for a in lists.values.joined() { if let u = a.localURL { try? FileManager.default.removeItem(at: u) } }
+        lists = [:]
     }
 
     private func update(_ key: String, _ id: String, _ f: (inout Attachment) -> Void) {

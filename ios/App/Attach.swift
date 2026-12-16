@@ -30,10 +30,18 @@ extension AppModel {
         try? FileManager.default.removeItem(at: attachFolder)
     }
 
-    /// The signed `POST /api/upload` request; nil when not connected to a relay or signed out.
+    /// Drops every pending attachment (uploads stopped, copies deleted) when the relay or the account changes.
+    func setUploadOrigin(_ origin: String?) {
+        if origin != uploadOrigin || origin == nil { uploads.clearAll() }
+        uploadOrigin = origin
+    }
+
+    /// The signed `POST /api/upload` request; nil when not connected to a relay, signed out, or the attachment was
+    /// made for another relay or account.
     func signedUpload(_ t: UploadTarget, ext: String, size: Int64, forceRefresh: Bool) async -> URLRequest? {
-        guard let url = target?.uploadURL(producerId: t.producerId, sessionId: t.sessionId, ext: ext),
-            let signed = await signed(url, forceRefresh: forceRefresh)
+        guard let origin = uploadOrigin, t.origin == origin,
+            let url = target?.uploadURL(producerId: t.producerId, sessionId: t.sessionId, ext: ext),
+            let signed = await signed(url, forceRefresh: forceRefresh), uploadOrigin == origin
         else { return nil }
         var req = SplitGridKit.uploadRequest(url, size: size)
         req.setValue(signed.value(forHTTPHeaderField: "Authorization"), forHTTPHeaderField: "Authorization")
@@ -49,7 +57,9 @@ extension AppModel {
         return dir.appending(path: "\(UUID().uuidString).\(ext)")
     }
 
-    private func uploadTarget(_ sel: Selection) -> UploadTarget { UploadTarget(producerId: sel.producerId, sessionId: sel.sessionId) }
+    private func uploadTarget(_ sel: Selection) -> UploadTarget {
+        UploadTarget(producerId: sel.producerId, sessionId: sel.sessionId, origin: uploadOrigin ?? "")
+    }
 
     /// An image from the gallery or the clipboard: converted and scaled down off the main thread, then uploaded.
     func attachImage(_ data: Data, name: String, _ sel: Selection) async {
