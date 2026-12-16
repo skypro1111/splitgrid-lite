@@ -65,7 +65,8 @@ Names (`envName`, workspace `name`, pane `title`) are display only; group by ids
 type Hello = { t: "hello"; v: 1; producerId: string; deviceId: string; deviceName: string;
                envId: string; envName: string; control: boolean /* window allows commands */;
                launchers?: Launcher[] /* what `spawn` may start; absent: none */;
-               files?: true /* viewers may open the files items list (see Files) */ };
+               files?: true /* viewers may open the files items list (see Files) */;
+               uploads?: true /* viewers may attach files to prompts (see Attachments); absent: older Lite */ };
 type Launcher = { cmd: string; agent?: "claude" | "antigravity" | "codex" | string };  // e.g. { cmd: "ccc", agent: "claude" }
 
 type Tree = { t: "tree"; workspaces: Workspace[] };          // full snapshot; on connect and on any change
@@ -190,7 +191,9 @@ type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: st
          | { t: "cmd"; id: string; sessionId: ""; action: "wsClose"; workspaceId: string }
          | { t: "cmd"; id: string; sessionId: ""; action: "wsActivate"; workspaceId: string }
          | { t: "cmd"; id: string; sessionId: ""; action: "listDir"; path?: string }
-         | { t: "cmd"; id: string; sessionId: string; action: "file"; path: string; offset: number };  // relay's own, see Files
+         | { t: "cmd"; id: string; sessionId: string; action: "file"; path: string; offset: number }  // relay's own, see Files
+         | { t: "cmd"; id: string; sessionId: string; action: "upload"; uploadId: string; ext: string;
+             size: number; offset: number; data: string /* base64 */ };                       // relay's own, see Attachments
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
@@ -293,6 +296,43 @@ is on; then its `hello` says `files: true`.
   `unknown_session`, `unknown_file`, `too_large`, `bad_offset` or `unreadable`. Lite reads it on the producer
   thread and checks every chunk again: the switch, a published main session, the path among those its items
   listed, still the same canonical path, an allowed kind, at most 100 MB. These results never reach viewers.
+
+## Attachments
+
+Viewers can attach files to a prompt: photos from the phone's gallery, images or text pasted from its clipboard,
+any file from Files. A file is first uploaded to the Mac, which keeps it and answers with its path there; the
+viewer then sends an ordinary `prompt` whose text names the paths (the agent reads them like any file; Claude
+Code turns a pasted image path into an image). Lite announces support with `hello.uploads: true`, and accepts
+uploads only while the window's control switch is on (as for `prompt`); there is no separate switch.
+
+- **Uploading (viewer → relay).** `POST /api/upload?producer=<producerId>&session=<sessionId>&ext=<ext>` with
+  `Authorization: Bearer <token>` (native viewers only, as `/api/file`; no cookie), `Content-Length` required, the
+  body the file's bytes (`application/octet-stream`). `ext` is the file's extension without the dot, lower case,
+  1–10 of `[a-z0-9]` (else 400 `bad_ext`; `bin` when the viewer doesn't know one). At most 25 MB a file (413
+  `too_large`, checked against `Content-Length` before reading), 3 uploads at once per user (429). The session
+  must be a main session (not a subagent's) of a window in the user's room whose hello said `control` and
+  `uploads` (else 404 `unknown_session`, 403 `control_off`, 409 `uploads_unsupported`). The answer is JSON
+  `{ path, size }` (200), the file's absolute path on the Mac; errors are JSON `{ error }` with 400, 401, 403,
+  404, 409, 413, 429, 502 (the window refused: `error` is its code), 503 (offline) or 504 (no answer in 30 s).
+- **Pushing (relay → Lite).** The relay streams the body to the window in order: `cmd` `upload` with the same
+  `uploadId` (the relay's random id for this upload, `[A-Za-z0-9-]{8,64}`), `ext`, `size` (the whole file's,
+  from `Content-Length`, the same in every chunk), the chunk's `offset` and its bytes as base64 (at most 512 KiB
+  raw a chunk). It sends the next chunk only after the previous one's `cmdResult`, and never buffers more than a
+  chunk. An empty file is one chunk with empty `data`. When the body ends short, fails or the viewer goes away,
+  the relay stops sending (Lite drops the partial file on its own, below).
+- **Storing (Lite).** Lite checks every chunk again: control on, `uploads` on, a published main session,
+  `ext` and `uploadId` well formed, `size` ≤ 25 MB, `offset` equal to the bytes it has for that `uploadId` (the
+  first chunk at 0; a new `uploadId` must start at 0), the data valid base64 that doesn't run past `size`. It
+  writes to `<data dir>/remote-uploads/<sessionId>/<time>-<random>.<ext>` (folders 0700, the file 0600, created
+  exclusively, never following links); the name is Lite's own, nothing of the viewer's but `ext`. Each chunk's
+  `cmdResult` is `ok: true` with `data: { received }` until the last, which answers `data: { path, size }` once the
+  file is complete and flushed. Errors: `control_off`, `uploads_disabled`, `unknown_session`, `bad_upload`
+  (bad id, ext, size, offset or data), `too_large`, `quota` (more than 200 MB or 500 files kept for the window),
+  `write_failed`. A partial file is deleted when an error ends it, and when no chunk arrived for 60 s. Files
+  older than 7 days are deleted at startup and once a day. These results never reach viewers.
+- **Sending (viewer).** Once every upload of a prompt has its path, the viewer sends `prompt` with its text and,
+  after a blank line, one line per file: `[Attached: <path>]`. A paste of long text from the clipboard is
+  uploaded as a `txt` file the same way when it is over 4000 characters, else it goes into the text itself.
 
 ## Viewer ↔ relay
 
