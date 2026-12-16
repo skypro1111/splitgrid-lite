@@ -84,6 +84,15 @@ location / {
     proxy_read_timeout 1h;                          # idle sockets; the relay pings every 30 s
     client_max_body_size 2m;
 }
+# Attachments (PROTOCOL.md, "Attachments"): up to 25 MB, streamed to the window as it arrives.
+location = /api/upload {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    client_max_body_size 26m;
+    proxy_request_buffering off;                    # keep the relay's backpressure end to end
+}
 ```
 
 State is in memory (one process, one node): a restart drops it and Lite windows re-send everything on reconnect.
