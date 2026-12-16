@@ -707,21 +707,24 @@ impl AppView {
         )
     }
 
-    /// "⇢ Claude" in an Antigravity terminal's header: continue its conversation in Claude Code (agent::handoff).
+    /// "⇢ Claude" in an Antigravity terminal's header, "⇢ Antigravity" in a Claude Code one: continue its
+    /// conversation in the other agent (agent::handoff).
     /// It reads "Handing over…" while Sonnet writes the hand-over, and "Hand-over failed" (the reason in its
     /// tooltip, a click tries again) when that went wrong.
     fn render_handoff_button(&self, pid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::agent::handoff::Handoff;
-        self.agy_session(pid)?;
+        use crate::agent::handoff::{Handoff, To};
+        let (to, _) = self.handoff_target(pid)?;
         let state = self.handoffs.get(pid).cloned();
         let (label, tip) = match &state {
             None => (
-                "⇢ Claude",
-                concat!(
-                    "Continue this Antigravity conversation in Claude Code: Claude Sonnet writes a hand-over from it ",
-                    "(about a minute), then Claude Code starts beside this pane, reads it and waits for you"
-                )
-                .to_owned(),
+                if to == To::Claude { "⇢ Claude" } else { "⇢ Antigravity" },
+                format!(
+                    "Continue this {} conversation in {}: Claude Sonnet writes a hand-over from it (about a minute), \
+                     then {} starts beside this pane, reads it and waits for you",
+                    if to == To::Claude { "Antigravity" } else { "Claude Code" },
+                    to.name(),
+                    to.name()
+                ),
             ),
             Some(Handoff::Running) => ("Handing over…", "Claude Sonnet is writing the hand-over".to_owned()),
             Some(Handoff::Failed(e)) => ("Hand-over failed", format!("{e}\n\nClick to try again")),
@@ -746,7 +749,7 @@ impl AppView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.handoff_to_claude(&id, window, cx);
+                    this.hand_over(&id, window, cx);
                 }))
                 .into_any_element(),
         )

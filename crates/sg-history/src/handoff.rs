@@ -1,4 +1,8 @@
-//! Handing an Antigravity conversation over to Claude Code.
+//! Handing a conversation from one coding agent to another: Antigravity → Claude Code, and Claude Code →
+//! Antigravity.
+//!
+//! The Claude Code side reads the session's own transcript (`<projects>/<project>/<session>.jsonl`) into the same
+//! turns ([`claude_turns`]); the rest (condensing, the Sonnet summary) is shared.
 //!
 //! Antigravity keeps its live conversation in a closed format that nothing else can resume, and a long one would
 //! not fit Claude's context anyway. So the hand-over is a document: the conversation's transcript
@@ -19,7 +23,7 @@ use serde_json::Value;
 
 use crate::antigravity::{APP_DIRS, tool_marker, user_request};
 use crate::distill::{CliRun, claude_env, distill_env, run_cli};
-use crate::transcripts::{redact_secrets, str_field};
+use crate::transcripts::{UserTextKind, classify_user_text, redact_secrets, str_field, tool_marker as claude_tool_marker, user_texts};
 use crate::util::{CancelToken, js_trim, one_line};
 
 /// The model that writes the hand-over (the CLI's alias).
@@ -40,8 +44,9 @@ const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const BUDGET_USD: &str = "3";
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
-const SYSTEM_PROMPT: &str = "You write a hand-over document so that Claude Code can continue a coding session that \
-another agent, Google Antigravity, started. The input is a condensed log of that session: the user's requests, \
+const SYSTEM_PROMPT: &str = "You write a hand-over document so that one coding agent can continue a coding session \
+that another agent started (Google Antigravity and Claude Code hand over to each other; the log's header says \
+which agent wrote it). The input is a condensed log of that session: the user's requests, \
 the agent's replies, one line per tool call ([tool] detail) and the calls that failed (↳). Older turns are \
 shortened and may be left out.
 
@@ -90,6 +95,101 @@ pub fn find_agy_transcript(home: &Path, conversation: &str) -> Option<PathBuf> {
         let logs = home.join(".gemini").join(app).join("brain").join(conversation).join(".system_generated/logs");
         ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
     })
+}
+
+/// `<projects>/<project>/<session>.jsonl`: Claude Code's transcript of session `session`, in whichever project
+/// folder holds it.
+pub fn find_claude_transcript(projects: &Path, session: &str) -> Option<PathBuf> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let name = format!("{session}.jsonl");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(projects)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&name))
+        .filter(|p| p.is_file())
+        .collect();
+    // A session resumed in another folder can leave a copy behind: the one written last.
+    found.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    found.pop()
+}
+
+/// Claude Code's transcript as turns, secrets redacted: each prompt of the user (a slash command too) starts a
+/// turn; the assistant's text replies, one line per tool call and the tool results marked as errors follow it.
+/// Thinking, system reminders and meta records are left out; a compaction's summary of the earlier conversation
+/// is a turn of its own. Lines that are not JSON (a truncated tail) and repeated records are skipped.
+pub fn claude_turns(content: &[u8]) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    let push = |turns: &mut Vec<Turn>, item: Item| match turns.last_mut() {
+        Some(t) => t.items.push(item),
+        None => turns.push(Turn { request: String::new(), items: vec![item] }),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for line in content.split(|&b| b == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+        if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(uuid) = str_field(&record, "uuid")
+            && !seen.insert(uuid.to_owned())
+        {
+            continue;
+        }
+        let content = record.get("message").and_then(|m| m.get("content"));
+        match str_field(&record, "type") {
+            Some("user") => {
+                if record.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+                    let summary = redact_secrets(js_trim(&user_texts(content).join("\n\n")));
+                    if !summary.is_empty() {
+                        let request = "(Claude Code compacted the conversation here; its summary of what came before follows.)";
+                        turns.push(Turn { request: request.into(), items: vec![Item::Reply(summary)] });
+                    }
+                    continue;
+                }
+                for block in content.and_then(Value::as_array).into_iter().flatten() {
+                    if str_field(block, "type") == Some("tool_result") && block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        let text = match block.get("content") {
+                            Some(Value::String(t)) => t.clone(),
+                            c => user_texts(c).join(" "),
+                        };
+                        push(&mut turns, Item::Failed(one_line(&tail(&redact_secrets(js_trim(&text)), FAILURE_CHARS), FAILURE_CHARS)));
+                    }
+                }
+                if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                for text in user_texts(content) {
+                    let request = match classify_user_text(&text) {
+                        UserTextKind::Prompt(p) => p,
+                        UserTextKind::Command(c) => format!("/{}", c.trim_start_matches('/')),
+                        UserTextKind::Notification(_) | UserTextKind::Ignore => continue,
+                    };
+                    turns.push(Turn { request: redact_secrets(&request), items: vec![] });
+                }
+            }
+            Some("assistant") => {
+                for block in content.and_then(Value::as_array).into_iter().flatten() {
+                    match str_field(block, "type") {
+                        Some("text") => {
+                            let reply = redact_secrets(js_trim(str_field(block, "text").unwrap_or("")));
+                            if !reply.is_empty() {
+                                push(&mut turns, Item::Reply(reply));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = str_field(block, "name").filter(|n| !n.is_empty()).unwrap_or("tool").to_owned();
+                            let line = claude_tool_marker(&name, block.get("input"));
+                            push(&mut turns, Item::Tool(redact_secrets(&line), name));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
 }
 
 /// The transcript's turns, secrets redacted. Steps are one JSON object per line; a step written again under the

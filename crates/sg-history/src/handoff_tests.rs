@@ -204,3 +204,60 @@ fn summarize_returns_stdout_and_turns_failures_into_messages() {
     assert_eq!(summarize(silent, dir.path(), "x", &cancel), Err("Claude Code exited (0)".into()));
     assert!(summarize(dir.path().join("missing"), dir.path(), "x", &cancel).unwrap_err().starts_with("could not start Claude Code"));
 }
+
+// ─── Claude Code → Antigravity ──────────────────────────────────────────────
+
+fn record(kind: &str, uuid: &str, content: Value, extra: Value) -> String {
+    let mut v = json!({ "type": kind, "uuid": uuid, "message": { "role": kind, "content": content } });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string() + "\n"
+}
+
+#[test]
+fn claude_turns_hold_prompts_replies_tool_lines_and_errors_but_not_thinking_or_noise() {
+    let content = [
+        record("user", "u1", json!("Fix the reconnect loop<system-reminder>be careful</system-reminder>"), json!({})),
+        record("assistant", "a1", json!([{ "type": "thinking", "thinking": "private" }, { "type": "text", "text": "Looking at the client." }]), json!({})),
+        record("assistant", "a2", json!([{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "cargo test reconnect" } }]), json!({})),
+        record("user", "u2", json!([{ "type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "test failed: timeout" }]), json!({})),
+        record("user", "u3", json!([{ "type": "tool_result", "tool_use_id": "t2", "content": "ok" }]), json!({})),
+        // A repeated record, a meta one, a sidechain one and a broken line are skipped.
+        record("assistant", "a1", json!([{ "type": "text", "text": "Looking at the client." }]), json!({})),
+        record("user", "u4", json!("<local-command-caveat>x</local-command-caveat>"), json!({ "isMeta": true })),
+        record("user", "u5", json!("side"), json!({ "isSidechain": true })),
+        "{not json\n".into(),
+        record("user", "u6", json!("<command-name>/branch</command-name>\n<command-args>vsrust</command-args>"), json!({})),
+        record("user", "u7", json!("Earlier: the loop was found in client.rs."), json!({ "isCompactSummary": true })),
+        record("user", "u8", json!([{ "type": "text", "text": "Now the token is sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }]), json!({})),
+    ]
+    .concat();
+    let turns = claude_turns(content.as_bytes());
+    assert_eq!(turns.len(), 4, "{turns:#?}");
+    assert_eq!(turns[0].request, "Fix the reconnect loop");
+    assert_eq!(
+        turns[0].items,
+        vec![
+            Item::Reply("Looking at the client.".into()),
+            Item::Tool("[Bash] cargo test reconnect".into(), "Bash".into()),
+            Item::Failed("test failed: timeout".into()),
+        ]
+    );
+    assert_eq!(turns[1].request, "/branch vsrust");
+    assert!(turns[2].request.contains("compacted") && turns[2].items == vec![Item::Reply("Earlier: the loop was found in client.rs.".into())]);
+    assert!(!turns[3].request.contains("AAAAAAAAAAAAAAAA"), "{}", turns[3].request);
+}
+
+#[test]
+fn the_claude_transcript_is_found_in_any_project_folder_and_ids_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = "22222222-aaaa-4bbb-8ccc-000000000002";
+    assert_eq!(find_claude_transcript(dir.path(), sid), None);
+    let project = dir.path().join("-w-repo");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    assert_eq!(find_claude_transcript(dir.path(), sid), Some(project.join(format!("{sid}.jsonl"))));
+    assert_eq!(find_claude_transcript(dir.path(), "../-w-repo/x"), None);
+    assert_eq!(find_claude_transcript(dir.path(), ""), None);
+}
