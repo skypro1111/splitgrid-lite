@@ -38,6 +38,9 @@ fn attached_lines_are_whole_paths() {
     let text = "What is on these?\n\n[Attached: /Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101500-abc123.heic]\n\
                 [Attached: /Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101501-def456.txt]";
     assert_eq!(candidates(text), ["/Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101500-abc123.heic"], "text stays out");
+    // Mid-line, two on a line (a prompt whose newlines were lost), with words around them.
+    let text = "see [Attached: /a b/x.png] and [Attached: /c d/y.pdf], then ./z.mp4";
+    assert_eq!(candidates(text), ["/a b/x.png", "/c d/y.pdf", "./z.mp4"]);
 }
 
 #[test]

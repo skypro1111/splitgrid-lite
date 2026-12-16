@@ -120,12 +120,18 @@ pub fn init(dir: PathBuf, mut urls: UnboundedReceiver<String>, cx: &mut App) {
     // Attachments are kept a week: pruned now and once a day, whether or not Remote is on.
     let uploads = dir.join(uploads::DIR);
     let pruner = std::thread::Builder::new().name("remote-uploads-prune".into()).spawn(move || {
+        // Checked hourly against the wall clock: a sleeping Mac doesn't advance a 24 h sleep.
+        let mut last: Option<std::time::SystemTime> = None;
         loop {
-            let n = uploads::prune(&uploads, std::time::SystemTime::now());
-            if n > 0 {
-                log::info!("[remote] deleted {n} attachment(s) older than a week");
+            let now = std::time::SystemTime::now();
+            if last.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= uploads::PRUNE_EVERY)) {
+                last = Some(now);
+                let n = uploads::prune(&uploads, now);
+                if n > 0 {
+                    log::info!("[remote] deleted {n} attachment(s) older than a week");
+                }
             }
-            std::thread::sleep(uploads::PRUNE_EVERY);
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
         }
     });
     if let Err(e) = pruner {

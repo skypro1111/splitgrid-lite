@@ -91,11 +91,18 @@ pub fn candidates(text: &str) -> Vec<String> {
     // A viewer's `[Attached: <path>]` line (remote/PROTOCOL.md, "Attachments") is one path, spaces and all.
     let mut outside = String::with_capacity(text.len());
     for line in text.lines() {
-        if let Some(path) = line.trim().strip_prefix("[Attached: ").and_then(|l| l.strip_suffix(']')) {
-            push(path);
-            continue;
+        let mut rest_of_line = String::with_capacity(line.len());
+        let mut tail = line;
+        while let Some(i) = tail.find("[Attached: ") {
+            let after = &tail[i + "[Attached: ".len()..];
+            let Some(end) = after.find(']') else { break };
+            rest_of_line.push_str(&tail[..i]);
+            rest_of_line.push(' ');
+            push(&after[..end]);
+            tail = &after[end + 1..];
         }
-        let parts: Vec<&str> = line.split('`').collect();
+        rest_of_line.push_str(tail);
+        let parts: Vec<&str> = rest_of_line.split('`').collect();
         for (i, part) in parts.iter().enumerate() {
             if i % 2 == 1 && i + 1 < parts.len() {
                 push(part);
