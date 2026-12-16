@@ -28,6 +28,7 @@ use super::resume::{self, Resumable};
 use super::slash::{self, SlashCommand};
 use super::tail::{self, Tail};
 use super::tasks::{Kind, TaskState};
+use super::uploads::Uploads;
 use super::{ConnStatus, Event};
 use crate::secrets::SecretBox;
 
@@ -90,6 +91,8 @@ pub struct Producer {
     home: PathBuf,
     /// Cached canonicalized `[.claude, .gemini, .codex]` roots for `home` (avoids 3× `canonicalize` per hook).
     agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Attachments being uploaded (`cmd` `upload`), in the data dir.
+    uploads: Uploads,
 }
 
 /// A session's slash commands (super::slash) and, for Claude Code, the sessions it can resume (super::resume):
@@ -190,7 +193,8 @@ impl Producer {
         let (sessions, tails, subagents, commands) = (BTreeMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let resume_cache = resume::Cache::default();
         let agent_roots = None;
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home, agent_roots }
+        let uploads = Uploads::new(dir.clone());
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home, agent_roots, uploads }
     }
 
     fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
@@ -238,6 +242,8 @@ impl Producer {
                             self.status(ConnStatus::Connected);
                             let up = Instant::now();
                             let exit = self.connected(ws, token);
+                            // The relay fails the uploads of a socket that went: their partial files go too.
+                            self.uploads.abort_all();
                             // A relay that accepts and then closes at once must not be hammered.
                             if up.elapsed() >= STABLE_AFTER {
                                 backoff = Duration::from_secs(1);
@@ -693,6 +699,7 @@ impl Producer {
                 }
             }
             let now = Instant::now();
+            self.uploads.expire(now);
             if now.duration_since(last_heard) > SILENT_LIMIT {
                 return Exit::Lost("the relay went silent".into());
             }
@@ -736,6 +743,12 @@ impl Producer {
             let _ = ws.send(Message::text(messages::cmd_result_data(id, self.file_chunk(&v)).to_string()));
             return;
         }
+        // A chunk of an attachment: written here too.
+        if v.get("action").and_then(Value::as_str) == Some("upload") {
+            let Some(id) = v.get("id").and_then(Value::as_str).filter(|i| !i.is_empty()) else { return };
+            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.upload_chunk(&v, Instant::now())).to_string()));
+            return;
+        }
         match messages::parse_cmd(&v) {
             Ok(cmd) => {
                 let _ = self.events.unbounded_send(Event::Cmd { env: self.env.clone(), cmd });
@@ -761,6 +774,34 @@ impl Producer {
         let path = v.get("path").and_then(Value::as_str).ok_or("bad_command")?;
         let offset = v.get("offset").and_then(Value::as_u64).ok_or("bad_command")?;
         super::media::read_chunk(path, offset, tail.files())
+    }
+
+    /// `cmd` `upload`: a chunk of an attachment for a published main session, while the window allows control
+    /// (remote/PROTOCOL.md, "Attachments"). Any error ends the upload and deletes its partial file.
+    fn upload_chunk(&mut self, v: &Value, now: Instant) -> Result<Value, &'static str> {
+        let result = self.upload_checked(v, now);
+        if result.is_err()
+            && let Some(upload_id) = v.get("uploadId").and_then(Value::as_str)
+        {
+            self.uploads.abort(upload_id);
+        }
+        result
+    }
+
+    fn upload_checked(&mut self, v: &Value, now: Instant) -> Result<Value, &'static str> {
+        let hello = |k: &str| self.hello.as_ref().and_then(|h| h.get(k)).and_then(Value::as_bool) == Some(true);
+        if !hello("control") {
+            return Err("control_off");
+        }
+        if !hello("uploads") {
+            return Err("uploads_disabled");
+        }
+        let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        if !self.sessions.get(sid).is_some_and(|s| s.get("parentId").is_none()) {
+            return Err("unknown_session");
+        }
+        let up = messages::parse_upload(v)?;
+        self.uploads.chunk(sid, up, now)
     }
 }
 
@@ -906,6 +947,66 @@ mod tests {
         assert_eq!(p.file_chunk(&ask(&listed, "s2")), Err("unknown_session"));
         let other = listed.replace("plot.png", "other.png");
         assert_eq!(p.file_chunk(&ask(&other, "s1")), Err("unknown_file"), "never named");
+    }
+
+    /// Attachments: chunks checked against the window's switch and its sessions, stored in the data dir, and the
+    /// path, once named in the prompt, listed like any media file an agent named.
+    #[test]
+    fn attachments_are_stored_and_then_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let data = dir.path().join("Library/Application Support/SplitGrid");
+        std::fs::create_dir_all(&data).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), data.clone(), keys, rx, etx);
+        p.home = dir.path().join("home");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut hello = messages::hello("d", "Mac", "env-a", "Work", false, &[]);
+        assert_eq!(hello["uploads"], true, "always announced");
+        p.apply(ToProducer::Hello(hello.clone()));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done", "cwd": cwd.to_string_lossy() })));
+        p.apply(ToProducer::Session("s1/a1".into(), json!({ "id": "s1/a1", "parentId": "s1", "state": "working" })));
+        let now = Instant::now();
+        let chunk = |sid: &str, id: &str, offset: u64, b64: &str| {
+            json!({ "t": "cmd", "id": "k1", "sessionId": sid, "action": "upload", "uploadId": id, "ext": "png", "size": 4, "offset": offset, "data": b64 })
+        };
+        let kept = || std::fs::read_dir(data.join("remote-uploads/s1")).map(|r| r.count()).unwrap_or(0);
+
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 0, "UE4="), now), Err("control_off"));
+        p.apply(ToProducer::Control(true));
+        assert_eq!(p.upload_chunk(&chunk("s2", "up-00001", 0, "UE4="), now), Err("unknown_session"));
+        assert_eq!(p.upload_chunk(&chunk("s1/a1", "up-00001", 0, "UE4="), now), Err("unknown_session"), "not a subagent's");
+        assert_eq!(p.upload_chunk(&chunk("s1", "bad id", 0, "UE4="), now), Err("bad_upload"));
+
+        // Control goes off mid-upload: the partial file goes with it.
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 0, "UE4="), now), Ok(json!({ "received": 2 })));
+        assert_eq!(kept(), 1);
+        p.apply(ToProducer::Control(false));
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 2, "RyE="), now), Err("control_off"));
+        assert_eq!(kept(), 0);
+        p.apply(ToProducer::Control(true));
+
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00002", 0, "UE4="), now), Ok(json!({ "received": 2 })));
+        let done = p.upload_chunk(&chunk("s1", "up-00002", 2, "RyE="), now).unwrap();
+        let stored = done["path"].as_str().unwrap().to_owned();
+        assert_eq!((done["size"].as_u64(), std::fs::read(&stored).unwrap()), (Some(4), b"PNG!".to_vec()));
+
+        // The viewer's prompt names it; the item lists it, and the phone may open it like any listed file.
+        let text = format!("What is this?\n\n[Attached: {stored}]");
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, json!({ "type": "user", "uuid": "u1", "message": { "content": text } }).to_string() + "\n").unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        let items = frames.iter().find(|f| f["t"] == "items").expect("items");
+        assert_eq!(items["items"][0]["text"].as_str(), Some(text.as_str()), "the path is not redacted");
+        let listed = items["items"][0]["files"][0]["path"].as_str().expect("the upload is listed").to_owned();
+        assert_eq!(PathBuf::from(&listed), PathBuf::from(&stored).canonicalize().unwrap());
+        hello["control"] = true.into();
+        hello["files"] = true.into();
+        p.apply(ToProducer::Hello(hello));
+        let ask = json!({ "t": "cmd", "id": "f1", "sessionId": "s1", "action": "file", "path": listed, "offset": 0 });
+        assert_eq!(p.file_chunk(&ask).unwrap()["data"], "UE5HIQ==");
     }
 
     /// A working session's transcript is read between hooks once it grows; others are left alone.

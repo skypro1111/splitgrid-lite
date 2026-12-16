@@ -36,6 +36,8 @@ pub fn hello(device_id: &str, device_name: &str, env_id: &str, env_name: &str, c
     let mut h = json!({
         "t": "hello", "v": 1, "producerId": format!("{device_id}:{env_id}"), "deviceId": device_id, "deviceName": device_name,
         "envId": env_id, "envName": env_name, "control": control,
+        // Viewers may attach files (super::uploads); refused per chunk while control is off.
+        "uploads": true,
     });
     if !launchers.is_empty() {
         h["launchers"] = super::launch::to_json(launchers);
@@ -677,6 +679,59 @@ pub fn parse_cmd_in(v: &Value, home: &std::path::Path) -> Result<Cmd, (Option<St
         _ => return Err((Some(id), "unknown_action")),
     };
     Ok(Cmd { id, session_id, action })
+}
+
+// ── Attachments ─────────────────────────────────────────────────────────────
+
+/// The largest file a viewer may upload.
+pub const UPLOAD_MAX: u64 = 25 * 1024 * 1024;
+/// The most raw bytes one `upload` chunk carries.
+pub const UPLOAD_CHUNK_MAX: usize = 512 * 1024;
+
+/// One chunk of a `cmd` `upload` (remote/PROTOCOL.md, "Attachments"), well formed; super::uploads stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upload {
+    pub upload_id: String,
+    pub ext: String,
+    /// The whole file's, the same in every chunk.
+    pub size: u64,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+/// The relay's id for an upload: `[A-Za-z0-9-]{8,64}`.
+pub fn upload_id_ok(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A file's extension as sent: 1–10 of `[a-z0-9]`.
+pub fn upload_ext_ok(ext: &str) -> bool {
+    (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The upload fields of a `cmd` `upload` (its id and session are the caller's): `too_large` for a file over
+/// [`UPLOAD_MAX`], else `bad_upload` for anything malformed, a chunk over [`UPLOAD_CHUNK_MAX`] or one that runs
+/// past `size`.
+pub fn parse_upload(v: &Value) -> Result<Upload, &'static str> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str);
+    let upload_id = s("uploadId").filter(|i| upload_id_ok(i)).ok_or("bad_upload")?.to_owned();
+    let ext = s("ext").filter(|e| upload_ext_ok(e)).ok_or("bad_upload")?.to_owned();
+    let size = v.get("size").and_then(Value::as_u64).ok_or("bad_upload")?;
+    if size > UPLOAD_MAX {
+        return Err("too_large");
+    }
+    let offset = v.get("offset").and_then(Value::as_u64).filter(|o| *o <= size).ok_or("bad_upload")?;
+    let b64 = s("data").ok_or("bad_upload")?;
+    // Checked before decoding: what a full chunk encodes to, at most.
+    if b64.len() > UPLOAD_CHUNK_MAX.div_ceil(3) * 4 {
+        return Err("bad_upload");
+    }
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| "bad_upload")?;
+    if data.len() > UPLOAD_CHUNK_MAX || offset + data.len() as u64 > size || (data.is_empty() && size > 0) {
+        return Err("bad_upload");
+    }
+    Ok(Upload { upload_id, ext, size, offset, data })
 }
 
 /// The workspace commands (no session); None: not one of them. An optional field that is absent, null or empty is

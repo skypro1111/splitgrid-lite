@@ -22,6 +22,7 @@ pub mod resume;
 pub mod slash;
 pub mod tail;
 pub mod tasks;
+pub mod uploads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,20 @@ fn keys(dir: &Path) -> Option<Arc<SecretBox>> {
 /// Start routing events and `workos-auth://` URLs (from the app's open-URLs hook) to the windows.
 pub fn init(dir: PathBuf, mut urls: UnboundedReceiver<String>, cx: &mut App) {
     let (tx, mut rx) = unbounded::<Event>();
+    // Attachments are kept a week: pruned now and once a day, whether or not Remote is on.
+    let uploads = dir.join(uploads::DIR);
+    let pruner = std::thread::Builder::new().name("remote-uploads-prune".into()).spawn(move || {
+        loop {
+            let n = uploads::prune(&uploads, std::time::SystemTime::now());
+            if n > 0 {
+                log::info!("[remote] deleted {n} attachment(s) older than a week");
+            }
+            std::thread::sleep(uploads::PRUNE_EVERY);
+        }
+    });
+    if let Err(e) = pruner {
+        log::warn!("[remote] attachment pruning: {e}");
+    }
     cx.set_global(Hub { events: tx, dir, logins: Arc::default() });
     cx.spawn(async move |cx| {
         while let Some(ev) = rx.next().await {

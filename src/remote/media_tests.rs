@@ -34,6 +34,13 @@ fn candidates_from_links_code_and_words() {
 }
 
 #[test]
+fn attached_lines_are_whole_paths() {
+    let text = "What is on these?\n\n[Attached: /Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101500-abc123.heic]\n\
+                [Attached: /Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101501-def456.txt]";
+    assert_eq!(candidates(text), ["/Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-101500-abc123.heic"], "text stays out");
+}
+
+#[test]
 fn resolves_only_existing_allowed_files() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

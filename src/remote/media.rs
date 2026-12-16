@@ -2,7 +2,7 @@
 //!
 //! When an item is made from a user or assistant message, the paths in its text that name an existing image,
 //! audio, video or document file are resolved (`~/`, `file://`, relative to the session's folder), and the item
-//! carries them as `files`. Only a file listed so is ever read for the relay, a chunk at a time, and only while
+//! carries them as `files` (the attachments a viewer uploaded and named in its prompt among them). Only a file listed so is ever read for the relay, a chunk at a time, and only while
 //! the window's "Let the phone open files" switch is on: the path is checked against the list, resolved again,
 //! and its type and size checked again on every chunk.
 
@@ -88,8 +88,13 @@ pub fn candidates(text: &str) -> Vec<String> {
         }
     }
     // Code spans: `…` on one line. What is outside them (and outside link targets) is read word by word.
+    // A viewer's `[Attached: <path>]` line (remote/PROTOCOL.md, "Attachments") is one path, spaces and all.
     let mut outside = String::with_capacity(text.len());
     for line in text.lines() {
+        if let Some(path) = line.trim().strip_prefix("[Attached: ").and_then(|l| l.strip_suffix(']')) {
+            push(path);
+            continue;
+        }
         let parts: Vec<&str> = line.split('`').collect();
         for (i, part) in parts.iter().enumerate() {
             if i % 2 == 1 && i + 1 < parts.len() {

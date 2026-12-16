@@ -22,7 +22,7 @@ fn cut_keeps_char_boundaries_and_marks_the_cut() {
 fn hello_tree_and_session_shapes() {
     let h = hello("dev-1", "Mac", "env-a", "Work", false, &[]);
     assert_eq!(h, json!({ "t": "hello", "v": 1, "producerId": "dev-1:env-a", "deviceId": "dev-1", "deviceName": "Mac",
-                          "envId": "env-a", "envName": "Work", "control": false }));
+                          "envId": "env-a", "envName": "Work", "control": false, "uploads": true }));
     let launchers = crate::remote::launch::launchers(None, &[("claude".into(), "ccc".into())]);
     let h = hello("dev-1", "Mac", "env-a", "Work", true, &launchers);
     assert_eq!(h["launchers"][0], json!({ "cmd": "ccc", "agent": "claude" }));
@@ -637,4 +637,39 @@ fn model_labels() {
     assert_eq!(model_label("claude-fable-5-2[1m]"), "Fable 5.2 (1M)");
     assert_eq!(model_label("Sonnet 5.5"), "Sonnet 5.5");
     assert_eq!(model_label("gemini-3-pro"), "gemini-3-pro");
+}
+
+#[test]
+fn upload_chunks_are_checked_before_they_are_stored() {
+    let chunk = |id: &str, ext: &str, size: u64, offset: u64, data: &str| {
+        json!({ "t": "cmd", "id": "k1", "sessionId": "s1", "action": "upload", "uploadId": id, "ext": ext, "size": size, "offset": offset, "data": data })
+    };
+    let ok = parse_upload(&chunk("up-12345", "png", 6, 0, "UE5HIQ==")).unwrap();
+    assert_eq!(ok, Upload { upload_id: "up-12345".into(), ext: "png".into(), size: 6, offset: 0, data: b"PNG!".to_vec() });
+    // An empty file is one empty chunk.
+    assert_eq!(parse_upload(&chunk("up-12345", "txt", 0, 0, "")).unwrap().data, Vec::<u8>::new());
+
+    for id in ["short", "has space1", "under_score", "../../etc1", &"a".repeat(65)] {
+        assert_eq!(parse_upload(&chunk(id, "png", 4, 0, "UE5HIQ==")), Err("bad_upload"), "id {id:?}");
+    }
+    for ext in ["", "PNG", "p.ng", "/png", "abcdefghijk", "jp-g"] {
+        assert_eq!(parse_upload(&chunk("up-12345", ext, 4, 0, "UE5HIQ==")), Err("bad_upload"), "ext {ext:?}");
+    }
+    assert_eq!(parse_upload(&chunk("up-12345", "png", UPLOAD_MAX + 1, 0, "UE5HIQ==")), Err("too_large"));
+    assert!(parse_upload(&chunk("up-12345", "png", UPLOAD_MAX, 0, "UE5HIQ==")).is_ok());
+    assert_eq!(parse_upload(&chunk("up-12345", "png", 3, 0, "UE5HIQ==")), Err("bad_upload"), "runs past size");
+    assert_eq!(parse_upload(&chunk("up-12345", "png", 6, 4, "UE5HIQ==")), Err("bad_upload"), "runs past size");
+    assert_eq!(parse_upload(&chunk("up-12345", "png", 6, 7, "")), Err("bad_upload"), "offset past size");
+    assert_eq!(parse_upload(&chunk("up-12345", "png", 6, 4, "")), Err("bad_upload"), "an empty chunk of a non-empty file");
+    assert_eq!(parse_upload(&chunk("up-12345", "png", 6, 0, "not base64!")), Err("bad_upload"));
+    let mut v = chunk("up-12345", "png", 6, 0, "UE5HIQ==");
+    v["size"] = json!(-1);
+    assert_eq!(parse_upload(&v), Err("bad_upload"));
+    v["size"] = json!("6");
+    assert_eq!(parse_upload(&v), Err("bad_upload"));
+
+    use base64::Engine as _;
+    let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
+    assert_eq!(parse_upload(&chunk("up-12345", "bin", UPLOAD_MAX, 0, &b64(UPLOAD_CHUNK_MAX))).unwrap().data.len(), UPLOAD_CHUNK_MAX);
+    assert_eq!(parse_upload(&chunk("up-12345", "bin", UPLOAD_MAX, 0, &b64(UPLOAD_CHUNK_MAX + 1))), Err("bad_upload"), "over a chunk");
 }
