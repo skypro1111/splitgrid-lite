@@ -57,6 +57,20 @@ public func attachmentPrompt(text: String, paths: [String]) -> String {
     return t.isEmpty ? lines : t + "\n\n" + lines
 }
 
+/// A prompt's text as its bubble shows it: the `[Attached: <path>]` lines of files listed under it are left out, as
+/// their chips stand for them. A line whose file isn't listed (gone, or not a media file) stays.
+public func promptDisplayText(_ text: String, files: [ItemFile]) -> String {
+    let names = Set(files.map(\.name))
+    guard !names.isEmpty else { return text }
+    let kept = text.components(separatedBy: "\n").filter { line in
+        let l = jsTrim(line)
+        guard l.hasPrefix("[Attached: /"), l.hasSuffix("]") else { return true }
+        let path = l.dropFirst("[Attached: ".count).dropLast()
+        return !names.contains(String(path.split(separator: "/").last ?? ""))
+    }
+    return jsTrim(kept.joined(separator: "\n"))
+}
+
 /// The relay's answer to an upload: the file's absolute path on the Mac.
 public struct UploadAnswer: Decodable, Equatable, Sendable {
     public var path: String

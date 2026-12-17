@@ -73,10 +73,13 @@ struct MessageRow: View, Equatable {
                 .padding(.vertical, 2)
         case "user":
             VStack(alignment: .trailing, spacing: 3) {
-                MarkdownText(text: item.text ?? "")
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                let text = promptDisplayText(item.text ?? "", files: item.files ?? [])
+                if !text.isEmpty {
+                    MarkdownText(text: text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+                }
                 files
                 time
             }

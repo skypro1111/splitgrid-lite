@@ -69,6 +69,15 @@ impl Uploads {
         self.data_dir.join(DIR)
     }
 
+    /// `path` if it names one of `session`'s attachments: a file right in `<data dir>/remote-uploads/<session>/`.
+    /// The phone sent those bytes itself, so it may read them back while opening other files is off;
+    /// media::read_chunk still refuses a link or anything that isn't a media file.
+    pub fn own_file(&self, session: &str, path: &str) -> Option<PathBuf> {
+        let listed = PathBuf::from(path);
+        let dir = self.root().join(session).canonicalize().ok()?;
+        (session_ok(session) && listed.parent() == Some(dir.as_path())).then_some(listed)
+    }
+
     /// How many uploads are in progress.
     #[cfg(test)]
     pub fn in_progress(&self) -> usize {

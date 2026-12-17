@@ -413,6 +413,16 @@ func encodedImage(width: Int, height: Int, type: UTType, orientation: Int? = nil
         #expect(p.width == 300 && p.height == 400)
     }
 
+    @Test func listedAttachmentsLeaveTheBubble() {
+        let up = "/Users/me/Library/Application Support/SplitGrid/remote-uploads/s1/20261217-145631-vedcb9.jpg"
+        let chip = ItemFile(path: up, name: "20261217-145631-vedcb9.jpg", size: 1, kind: "image")
+        let text = attachmentPrompt(text: "What is this?", paths: [up, "/tmp/gone.png"])
+        #expect(promptDisplayText(text, files: [chip]) == "What is this?\n\n[Attached: /tmp/gone.png]")
+        #expect(promptDisplayText(attachmentPrompt(text: "", paths: [up]), files: [chip]) == "")
+        #expect(promptDisplayText(text, files: []) == text, "no chips: the text as sent")
+        #expect(promptDisplayText("see [Attached: \(up)] here", files: [chip]) == "see [Attached: \(up)] here", "only whole lines")
+    }
+
     @Test func notAnImage() {
         #expect(prepareImage(Data("hello".utf8)) == nil)
     }

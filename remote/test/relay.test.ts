@@ -1284,6 +1284,12 @@ describe('files', () => {
     const s1 = new Sink();
     off.relay.pullFile('user_a', req, s1);
     expect(s1.failed?.[0]).toBe(403);
+    // Files off but attachments on: Lite decides (it serves only the session's own uploads).
+    const up = ready(false);
+    up.p.send({ ...hello(), uploads: true });
+    up.p.conn.take();
+    up.relay.pullFile('user_a', req, new Sink());
+    expect(up.p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: 's1', action: 'file', path: FILE.path, offset: 0 }]);
     const { relay, p } = ready();
     const cases: [Partial<typeof req>, number][] = [[{ path: '/etc/passwd' }, 404], [{ sessionId: 'nope' }, 404], [{ producerId: 'x:y' }, 404]];
     for (const [over, status] of cases) {

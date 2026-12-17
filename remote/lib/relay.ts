@@ -647,7 +647,8 @@ export class Relay {
 
   /**
    * Sends `req.path` from the window to `sink`, a chunk at a time: the next is asked for only once the last is
-   * written out. Only a file an item of the session lists, from a window whose hello said `files`. Returns a
+   * written out. Only a file an item of the session lists, from a window whose hello said `files` (or `uploads`, for
+   * which Lite serves only the session's attachments). Returns a
    * function that stops it (the viewer went away).
    */
   pullFile(userId: string, req: FileRequest, sink: FileSink): () => void {
@@ -659,7 +660,9 @@ export class Relay {
     };
     if (!rec) return refuse(404, 'unknown window');
     if (!rec.link) return refuse(503, 'the window is offline');
-    if (rec.hello.files !== true) return refuse(403, 'opening files is off in this window');
+    // A window that takes attachments lets the phone read its own back even with files off: Lite answers only for
+    // a file in the session's upload folder, `files_disabled` for any other.
+    if (rec.hello.files !== true && rec.hello.uploads !== true) return refuse(403, 'opening files is off in this window');
     const sess = rec.sessions.get(req.sessionId);
     if (!sess || sess.parentId !== undefined) return refuse(404, 'unknown session');
     if (!rec.items.get(req.sessionId)?.some((i) => i.files?.some((f) => f.path === req.path))) return refuse(404, 'unknown_file');

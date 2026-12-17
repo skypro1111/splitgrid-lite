@@ -291,7 +291,9 @@ is on; then its `hello` says `files: true`.
   413 (over 100 MB), 429 (more than 3 files at once per user), 502/503/504 (the window refused, went offline or
   didn't answer in 30 s). A failure after the headers ends the body short of `Content-Length`.
 - **Pulling (relay → Lite).** Only for a main session of a window whose hello said `files`, and a `path` that an
-  item the relay holds for that session lists. The relay sends `cmd` `file` with the next `offset` and asks for the
+  item the relay holds for that session lists. A window whose hello said `uploads` but not `files` still answers
+  for the session's own attachments (files right in its upload folder, "Attachments"), `files_disabled` for any
+  other, so the phone can show what it sent. The relay sends `cmd` `file` with the next `offset` and asks for the
   following chunk only once the last one is written to the viewer; Lite answers each with `cmdResult` carrying a
   `FileChunk` (`size` the whole file's, the same in every chunk), or `ok:false` with `files_disabled`,
   `unknown_session`, `unknown_file`, `too_large`, `bad_offset` or `unreadable`. Lite reads it on the producer

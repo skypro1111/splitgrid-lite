@@ -763,9 +763,11 @@ impl Producer {
 
 impl Producer {
     /// `cmd` `file`: a chunk of a file an item of a published main session listed, while the window lets the phone
-    /// open files (its hello says `files`).
+    /// open files (its hello says `files`); or, while it takes attachments (`uploads`), of one of the session's own.
     fn file_chunk(&self, v: &Value) -> Result<Value, &'static str> {
-        if self.hello.as_ref().and_then(|h| h.get("files")).and_then(Value::as_bool) != Some(true) {
+        let hello = |k: &str| self.hello.as_ref().and_then(|h| h.get(k)).and_then(Value::as_bool) == Some(true);
+        let (files, uploads) = (hello("files"), hello("uploads"));
+        if !files && !uploads {
             return Err("files_disabled");
         }
         let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
@@ -773,7 +775,11 @@ impl Producer {
         let tail = self.tails.get(sid).filter(|_| published).ok_or("unknown_session")?;
         let path = v.get("path").and_then(Value::as_str).ok_or("bad_command")?;
         let offset = v.get("offset").and_then(Value::as_u64).ok_or("bad_command")?;
-        super::media::read_chunk(path, offset, tail.files())
+        if files {
+            return super::media::read_chunk(path, offset, tail.files());
+        }
+        let own = self.uploads.own_file(sid, path).ok_or("files_disabled")?;
+        super::media::read_chunk(path, offset, &HashSet::from([own]))
     }
 
     /// `cmd` `upload`: a chunk of an attachment for a published main session, while the window allows control
@@ -1002,11 +1008,24 @@ mod tests {
         assert_eq!(items["items"][0]["text"].as_str(), Some(text.as_str()), "the path is not redacted");
         let listed = items["items"][0]["files"][0]["path"].as_str().expect("the upload is listed").to_owned();
         assert_eq!(PathBuf::from(&listed), PathBuf::from(&stored).canonicalize().unwrap());
+
+        // Opening files is off: the phone still reads back its own attachment, and nothing else.
+        let ask = |path: &str, sid: &str| json!({ "t": "cmd", "id": "f1", "sessionId": sid, "action": "file", "path": path, "offset": 0 });
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s2")), Err("unknown_session"));
+        let elsewhere = PathBuf::from(&listed).parent().unwrap().parent().unwrap().join("s9");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("x.png"), b"PNG!").unwrap();
+        assert_eq!(p.file_chunk(&ask(&elsewhere.join("x.png").to_string_lossy(), "s1")), Err("files_disabled"), "another session's");
+        assert_eq!(p.file_chunk(&ask(&format!("{listed}/../{}", PathBuf::from(&listed).file_name().unwrap().to_string_lossy()), "s1")), Err("files_disabled"));
+        let link = PathBuf::from(&listed).with_file_name("link.png");
+        std::os::unix::fs::symlink(elsewhere.join("x.png"), &link).unwrap();
+        assert_eq!(p.file_chunk(&ask(&link.to_string_lossy(), "s1")), Err("unknown_file"), "a link is never followed");
+
         hello["control"] = true.into();
         hello["files"] = true.into();
         p.apply(ToProducer::Hello(hello));
-        let ask = json!({ "t": "cmd", "id": "f1", "sessionId": "s1", "action": "file", "path": listed, "offset": 0 });
-        assert_eq!(p.file_chunk(&ask).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
     }
 
     /// A working session's transcript is read between hooks once it grows; others are left alone.
