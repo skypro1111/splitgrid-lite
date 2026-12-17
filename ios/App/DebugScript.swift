@@ -96,16 +96,16 @@ final class DebugScript {
         case "paste":
             guard let sel = m.selection else { return }
             UIPasteboard.general.string = arg.replacingOccurrences(of: "\\n", with: "\n")
-            m.pasteFromClipboard(sel)
+            m.paste(UIPasteboard.general.itemProviders, sel)
         case "pasteLong":
             // A paste over the limit: `arg` repeated to 5000 characters.
             guard let sel = m.selection else { return }
             UIPasteboard.general.string = String(String(repeating: arg.isEmpty ? "x" : arg, count: 5000).prefix(5000))
-            m.pasteFromClipboard(sel)
+            m.paste(UIPasteboard.general.itemProviders, sel)
         case "pasteImage":
             guard let sel = m.selection, let image = UIImage(contentsOfFile: arg) else { return }
             UIPasteboard.general.image = image
-            m.pasteFromClipboard(sel)
+            m.paste(UIPasteboard.general.itemProviders, sel)
         case "send":
             if let sel = m.selection { m.debugComposerSend(sel) }
         case "back":

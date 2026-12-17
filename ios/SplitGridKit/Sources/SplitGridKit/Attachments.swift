@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 // Attachments (PROTOCOL.md, "Attachments"): a file the composer attaches is uploaded to the Mac at once
 // (`POST /api/upload` on the relay), which answers with its path there; Send then names the paths in the prompt.
@@ -350,4 +351,35 @@ final class ProgressDelegate: NSObject, URLSessionTaskDelegate, Sendable {
         guard totalBytesExpectedToSend > 0 else { return }
         progress(Double(totalBytesSent) / Double(totalBytesExpectedToSend))
     }
+}
+
+/// What the composer does with a clipboard item, and the type to read it as.
+public enum PasteKind: Equatable, Sendable {
+    case image(UTType), text(UTType), file(UTType)
+    public var isText: Bool { if case .text = self { true } else { false } }
+}
+
+/// An item offers the same thing in several types, the best first: the first picture or text wins (a copied table
+/// may also offer a picture of itself), then a link, as text; anything else is a file. Styled text alone is a file.
+public func pasteKind(_ types: [UTType]) -> PasteKind? {
+    for t in types {
+        if t.conforms(to: .image) { return .image(t) }
+        if t.conforms(to: .plainText) { return .text(t) }
+    }
+    if let url = types.first(where: { $0.conforms(to: .url) && !$0.conforms(to: .fileURL) }) { return .text(url) }
+    return types.first { $0.conforms(to: .data) && !$0.conforms(to: .url) }.map(PasteKind.file)
+}
+
+/// Pasted text's characters: UTF-16 types as such, the rest as UTF-8.
+public func pastedString(_ data: Data, _ type: UTType) -> String? {
+    if type.conforms(to: .utf16PlainText) || type.conforms(to: .utf16ExternalPlainText) { return String(data: data, encoding: .utf16) }
+    return String(data: data, encoding: .utf8)
+}
+
+/// A pasted file's name, with its type's extension when it has none; never a path.
+public func pastedFileName(_ suggested: String?, _ type: UTType) -> String {
+    let name = (suggested ?? "").split(separator: "/").last.map(String.init) ?? ""
+    let base = name.isEmpty || name == "." || name == ".." ? "Pasted file" : name
+    if !(base as NSString).pathExtension.isEmpty { return base }
+    return type.preferredFilenameExtension.map { "\(base).\($0)" } ?? base
 }

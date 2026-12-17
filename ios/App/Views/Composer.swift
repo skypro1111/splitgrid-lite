@@ -24,7 +24,7 @@ struct Composer: View {
     @State private var forced = false
     /// The draft the menu was closed on; the next edit opens it again.
     @State private var dismissed: String?
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -69,7 +69,7 @@ struct Composer: View {
                 }
                 HStack(alignment: .bottom, spacing: 8) {
                     if attachOn {
-                        AttachMenu(photos: { showPhotos = true }, files: { showFiles = true }, paste: { model.pasteFromClipboard(sel) })
+                        AttachMenu(photos: { showPhotos = true }, files: { showFiles = true }, paste: { model.paste($0, sel) })
                             .disabled(!canControl)
                     }
                     if !commands.isEmpty {
@@ -89,17 +89,14 @@ struct Composer: View {
                         .disabled(!canControl)
                         .accessibilityLabel("Slash commands")
                     }
-                    TextField(
-                        canControl ? "Message \(agentLabel(session.agent))…" : "Sending is disabled", text: $draft, axis: .vertical
+                    PromptField(
+                        text: $draft, focused: $focused, placeholder: canControl ? "Message \(agentLabel(session.agent))…" : "Sending is disabled",
+                        enabled: canControl, onPaste: attachOn && canControl ? { model.paste($0, sel) } : nil
                     )
-                    .lineLimit(1...6)
-                    .focused($focused)
-                    .disabled(!canControl)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 18).fill(Color.secondary.opacity(0.12)))
                     .onChange(of: draft) { _, _ in forced = false }
-                    .accessibilityLabel("Prompt")
                     // One button: Stop while the agent works and nothing is typed, otherwise Send. Typing while it works
                     // turns it into Send (the prompt queues in the agent); clearing the text brings Stop back.
                     if working && !hasText && attachments.isEmpty && !sending {

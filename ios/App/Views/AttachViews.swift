@@ -1,24 +1,142 @@
 import SplitGridKit
 import SwiftUI
 
-/// The composer's "+": photos, files, or what the clipboard holds. The clipboard is read only when Paste is picked.
+/// The composer's "+": photos, files, or what the clipboard holds. A popover and not a menu, because only the system's
+/// paste button, which a menu can't hold, reads the clipboard without asking; it is grey when there is nothing to paste.
 struct AttachMenu: View {
     let photos: () -> Void
     let files: () -> Void
-    let paste: () -> Void
+    let paste: ([NSItemProvider]) -> Void
+    @State private var open = false
 
     var body: some View {
-        Menu {
-            Button("Photo Library", systemImage: "photo.on.rectangle", action: photos)
-            Button("Files", systemImage: "folder", action: files)
-            Button("Paste", systemImage: "doc.on.clipboard", action: paste)
-        } label: {
+        Button { open = true } label: {
             Image(systemName: "plus").font(.body.weight(.semibold)).frame(width: 36, height: 36)
                 .background(Circle().fill(Color.secondary.opacity(0.15)))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Attach")
         .accessibilityHint("Attach a photo, a file or what you copied")
+        .popover(isPresented: $open) {
+            VStack(alignment: .leading, spacing: 4) {
+                row("Photo Library", "photo.on.rectangle", photos)
+                row("Files", "folder", files)
+                PasteButton(supportedContentTypes: [.item]) { items in
+                    open = false
+                    paste(items)
+                }
+                .labelStyle(.titleAndIcon)
+                .buttonBorderShape(.capsule)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+            }
+            .padding(12)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func row(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button {
+            open = false
+            // A picker asked for while the popover is still closing never opens.
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                action()
+            }
+        } label: {
+            Label(title, systemImage: symbol).padding(.horizontal, 8).frame(minWidth: 180, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The prompt's text field: grows to six lines, and its own Paste (hold the field, or ⌘V) also takes pictures, files
+/// and long text, which SwiftUI's TextField doesn't offer. `onPaste` nil: text only.
+struct PromptField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    let placeholder: String
+    let enabled: Bool
+    let onPaste: (([NSItemProvider]) -> Void)?
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> PasteTextView {
+        let v = PasteTextView()
+        v.delegate = context.coordinator
+        v.font = .preferredFont(forTextStyle: .body)
+        v.adjustsFontForContentSizeCategory = true
+        v.backgroundColor = .clear
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        v.hint.font = v.font
+        v.hint.adjustsFontForContentSizeCategory = true
+        v.hint.textColor = .placeholderText
+        v.hint.isAccessibilityElement = false
+        v.addSubview(v.hint)
+        v.accessibilityLabel = "Prompt"
+        return v
+    }
+
+    func updateUIView(_ v: PasteTextView, context: Context) {
+        context.coordinator.parent = self
+        // Not while a word is being composed (marked text): setting the text would end it.
+        if v.text != text, v.markedTextRange == nil { v.text = text }
+        v.hint.text = placeholder
+        v.hint.isHidden = !v.text.isEmpty
+        v.accessibilityHint = placeholder
+        v.onPaste = onPaste
+        v.isEditable = enabled
+        v.isSelectable = enabled
+        v.setNeedsLayout()
+        if focused != v.isFirstResponder {
+            let want = focused && enabled
+            Task { @MainActor in
+                if want, !v.isFirstResponder { v.becomeFirstResponder() } else if !want, v.isFirstResponder { v.resignFirstResponder() }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView v: PasteTextView, context: Context) -> CGSize? {
+        guard let w = proposal.width, w > 0, w.isFinite else { return nil }
+        let line = v.font?.lineHeight ?? 20
+        let full = v.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: w, height: ceil(min(max(full, line), line * 6)))
+    }
+
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: PromptField
+        init(_ p: PromptField) { parent = p }
+        func textViewDidChange(_ v: UITextView) {
+            (v as? PasteTextView)?.hint.isHidden = !v.text.isEmpty
+            parent.text = v.text
+        }
+        func textViewDidBeginEditing(_ v: UITextView) { if !parent.focused { parent.focused = true } }
+        func textViewDidEndEditing(_ v: UITextView) { if parent.focused { parent.focused = false } }
+    }
+}
+
+final class PasteTextView: UITextView {
+    let hint = UILabel()
+    var onPaste: (([NSItemProvider]) -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        hint.frame = CGRect(x: 0, y: 0, width: bounds.width, height: ceil(hint.font.lineHeight))
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        // Counting the items doesn't read them, so iOS doesn't ask.
+        if action == #selector(paste(_:)), onPaste != nil, isEditable, UIPasteboard.general.numberOfItems > 0 { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        let items = UIPasteboard.general.itemProviders
+        if let onPaste, items.contains(where: { pasteKind($0.registeredContentTypes)?.isText == false }) { return onPaste(items) }
+        if let onPaste, let t = UIPasteboard.general.string, case .attach = pastedText(t) { return onPaste(items) }
+        super.paste(sender)
     }
 }
 

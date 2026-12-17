@@ -111,23 +111,56 @@ extension AppModel {
         uploads.add(key: d.key, target: d.target, name: "Pasted text.txt", kind: .text, ext: "txt", file: url, size: Int64(data.count))
     }
 
-    /// Paste (the menu's item; only then is the clipboard read): an image is attached, text goes into the composer,
-    /// or is attached when it is long.
-    func pasteFromClipboard(_ sel: Selection) {
-        let pb = UIPasteboard.general
-        if pb.hasImages {
-            let types: [UTType] = [.png, .heic, .jpeg, .tiff, .gif, .webP]
-            let raw = types.lazy.compactMap { pb.data(forPasteboardType: $0.identifier) }.first ?? pb.image?.pngData()
-            if let raw {
-                let dest = attachDest(sel)
-                Task { await attachImage(raw, name: "Pasted image", dest) }
-                return
+    /// What was pasted: images and files are attached, text goes into the composer, or is attached when it is long.
+    /// The items come from the system's Paste (the button in "+", the field's own menu): iOS refuses, without a word,
+    /// to let the app read the clipboard itself when another app filled it.
+    func paste(_ providers: [NSItemProvider], _ sel: Selection) {
+        let dest = attachDest(sel)
+        Task {
+            var texts: [String] = []
+            for p in providers.prefix(10) {
+                switch pasteKind(p.registeredContentTypes) {
+                case .image(let type):
+                    // A failed read still shows a chip, with its error.
+                    await attachImage(await Self.data(p, type) ?? Data(), name: "Pasted image", dest)
+                case .text(let type):
+                    if let d = await Self.data(p, type), let t = pastedString(d, type), !t.isEmpty { texts.append(t) }
+                case .file(let type):
+                    let name = pastedFileName(p.suggestedName, type)
+                    if let url = await Self.file(p, type, name: name) {
+                        await attachFile(url, dest)
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    } else {
+                        uploads.add(key: dest.key, target: dest.target, name: name, kind: .file, ext: uploadExt(forName: name), file: nil, size: 0)
+                    }
+                case nil: break
+                }
+            }
+            guard !texts.isEmpty else { return }
+            switch pastedText(texts.joined(separator: "\n")) {
+            case .insert(let t): composerEvent = ComposerEvent(seq: (composerEvent?.seq ?? 0) + 1, key: sel.key, kind: .insert(t))
+            case .attach(let data): attachText(data, dest)
             }
         }
-        guard let text = pb.string, !text.isEmpty else { return }
-        switch pastedText(text) {
-        case .insert(let t): composerEvent = ComposerEvent(seq: (composerEvent?.seq ?? 0) + 1, key: sel.key, kind: .insert(t))
-        case .attach(let data): attachText(data, attachDest(sel))
+    }
+
+    private static func data(_ p: NSItemProvider, _ type: UTType) async -> Data? {
+        await withCheckedContinuation { c in
+            _ = p.loadDataRepresentation(for: type) { d, _ in c.resume(returning: d) }
+        }
+    }
+
+    /// The pasted file, copied into a folder of its own: the system deletes its file when the handler returns.
+    private static func file(_ p: NSItemProvider, _ type: UTType, name: String) async -> URL? {
+        await withCheckedContinuation { c in
+            _ = p.loadFileRepresentation(for: type, openInPlace: false) { url, _, _ in
+                let dir = attachFolder.appending(path: "paste-\(UUID().uuidString)", directoryHint: .isDirectory)
+                let dst = dir.appending(path: name)
+                guard let url, (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+                    (try? FileManager.default.copyItem(at: url, to: dst)) != nil
+                else { return c.resume(returning: nil) }
+                c.resume(returning: dst)
+            }
         }
     }
 

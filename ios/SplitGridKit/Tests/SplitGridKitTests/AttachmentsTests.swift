@@ -48,6 +48,24 @@ import UniformTypeIdentifiers
         #expect(pastedText(emoji) == .attach(Data(emoji.utf8)))
     }
 
+    @Test func pasteTakesTheFirstPictureOrTextThenALinkThenAFile() {
+        #expect(pasteKind([.png, .url]) == .image(.png))
+        #expect(pasteKind([.html, .utf8PlainText, .png]) == .text(.utf8PlainText))
+        #expect(pasteKind([.url]) == .text(.url))
+        #expect(pasteKind([.fileURL, .pdf]) == .file(.pdf))
+        #expect(pasteKind([.fileURL]) == nil)
+        #expect(pasteKind([]) == nil)
+    }
+
+    @Test func pastedStringsAndNames() {
+        #expect(pastedString(Data("привіт".utf8), .utf8PlainText) == "привіт")
+        #expect(pastedString("привіт".data(using: .utf16)!, .utf16PlainText) == "привіт")
+        #expect(pastedFileName("report", .pdf) == "report.pdf")
+        #expect(pastedFileName("a/b/report.pdf", .pdf) == "report.pdf")
+        #expect(pastedFileName("..", .pdf) == "Pasted file.pdf")
+        #expect(pastedFileName(nil, .pdf) == "Pasted file.pdf")
+    }
+
     @Test func answers() {
         #expect(UploadAnswer.decode(Data(#"{"path":"/Users/me/x/1-a.jpg","size":3}"#.utf8)) == UploadAnswer(path: "/Users/me/x/1-a.jpg", size: 3))
         #expect(UploadAnswer.decode(Data(#"{"path":"relative.jpg","size":3}"#.utf8)) == nil)
