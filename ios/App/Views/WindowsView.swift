@@ -89,6 +89,7 @@ struct RecentRow: View {
         let s = r.session
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             StateDot(state: s.state).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            AgentIcon(agent: s.agent).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(s.title?.isEmpty == false ? s.title! : "\(agentLabel(s.agent)) session").lineLimit(2)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -98,6 +99,7 @@ struct RecentRow: View {
         }
         .opacity(s.state == "ended" || !r.online ? 0.55 : 1)
         .accessibilityElement(children: .combine)
+        .accessibilityValue(agentLabel(s.agent))
     }
 
     /// "Window · Workspace · state", one text so it wraps as a whole.

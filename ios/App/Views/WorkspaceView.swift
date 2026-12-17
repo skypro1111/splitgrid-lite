@@ -58,7 +58,8 @@ struct WorkspaceView: View {
                                 Button {
                                     model.spawn(producerId: producerId, workspaceId: w.id, launcher: l.cmd)
                                 } label: {
-                                    Label(l.agent.map { "\(l.cmd) · \(agentLabel($0))" } ?? l.cmd, systemImage: "terminal")
+                                    let name = l.agent.map { "\(l.cmd) · \(agentLabel($0))" } ?? l.cmd
+                                    if let a = l.agent, agentMarks.contains(a) { Label(name, image: "agent-\(a)") } else { Label(name, systemImage: "terminal") }
                                 }
                             }
                         }
@@ -185,6 +186,7 @@ struct SessionRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             StateDot(state: s.state).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            if !sub { AgentIcon(agent: s.agent).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 } }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     if sub { Image(systemName: "person.crop.square").font(.caption).foregroundStyle(.secondary) }

@@ -32,6 +32,32 @@ struct StateDot: View {
     }
 }
 
+/// Agents with a mark in the asset catalog (`agent-<name>`).
+let agentMarks: Set<String> = ["claude", "codex", "antigravity"]
+
+/// The agent a session runs in, as its mark: Claude Code, Codex or Antigravity, else a terminal. Decorative, as the
+/// agent's name stands beside it or is part of the row's label.
+/// The marks are from lobe-icons (MIT, github.com/lobehub/lobe-icons) and belong to their owners.
+struct AgentIcon: View {
+    let agent: String
+    var size: CGFloat = 16
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+
+    var body: some View {
+        Group {
+            switch agent {
+            case "claude": Image("agent-claude").resizable().foregroundStyle(Color(red: 0.85, green: 0.47, blue: 0.34))
+            case "codex": Image("agent-codex").resizable().foregroundStyle(.primary)
+            case "antigravity": Image("agent-antigravity").resizable().foregroundStyle(Color(red: 0.26, green: 0.52, blue: 0.96))
+            default: Image(systemName: "terminal").resizable().foregroundStyle(.secondary)
+            }
+        }
+        .scaledToFit()
+        .frame(width: size * scale, height: size * scale)
+        .accessibilityHidden(true)
+    }
+}
+
 struct StateBadge: View {
     let state: String
     var body: some View {

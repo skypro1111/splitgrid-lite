@@ -166,6 +166,7 @@ struct ChatBody: View {
                     Text(session.title?.isEmpty == false ? session.title! : "\(agentLabel(session.agent)) session")
                         .font(.headline).lineLimit(1)
                     HStack(spacing: 4) {
+                        AgentIcon(agent: session.agent, size: 12)
                         StateDot(state: session.state)
                         Text(session.state).font(.caption2).foregroundStyle(.secondary)
                     }
@@ -250,6 +251,7 @@ struct ChatHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                AgentIcon(agent: session.agent, size: 18)
                 Text(agentLabel(session.agent)).font(.subheadline.weight(.semibold))
                 if let m = session.model, !m.isEmpty {
                     Text(m).font(.caption.weight(.medium)).foregroundStyle(.secondary)
