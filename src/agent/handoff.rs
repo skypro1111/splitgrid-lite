@@ -4,12 +4,10 @@
 //! Antigravity's conversation can't be resumed by another agent, so it is handed over as a document
 //! (`sg_history::handoff`): off the main thread, the transcript is condensed and Claude Sonnet writes the hand-over
 //! from it; both go to `<data>/handoffs/<conversation>-<time>/` (owner-only). Then a new terminal opens beside the
-//! pane, in the conversation's folder, and starts Claude Code (through the user's wrapper, such as `ccc`, when a
-//! pane has started Claude through one) on a first prompt that points at the hand-over.
+//! pane, in the conversation's folder, and starts Claude Code (through the user's wrapper `ccc`) on a first prompt that points at the hand-over.
 //!
 //! From Claude Code, the session's own transcript (`~/.claude/projects/<project>/<session>.jsonl`) is condensed
-//! the same way, and Antigravity starts beside the pane (through `ggg` or the like, when a pane has started it
-//! through one) with `-i '<first prompt>'`.
+//! the same way, and Antigravity starts beside the pane (through the user's wrapper `ggg`) with `-i '<first prompt>'`.
 
 use std::path::{Path, PathBuf};
 
@@ -84,14 +82,13 @@ pub fn launch_line(to: To, launcher: &str, handoff: &Path) -> String {
     }
 }
 
-/// A wrapper this window's panes started the target agent through (`ccc`, `ggg`; the first one saved), else the
-/// agent's own command.
-pub fn launcher(to: To, saved: &[(String, String)]) -> String {
-    let (agent, command) = match to {
-        To::Claude => ("claude", "claude"),
-        To::Antigravity => ("agy", "agy"),
-    };
-    saved.iter().find(|(a, _)| a == agent).map_or_else(|| command.to_owned(), |(_, l)| l.clone())
+/// The command the target agent starts with: always the user's wrappers, `ccc` for Claude Code and `ggg` for
+/// Antigravity (the user's choice: not whichever wrapper a pane happened to use, nor the bare agent).
+pub fn launcher(to: To) -> &'static str {
+    match to {
+        To::Claude => "ccc",
+        To::Antigravity => "ggg",
+    }
 }
 
 /// Condense conversation `conversation`'s transcript (under `home`), have Claude Code at `exe` write the hand-over,
@@ -196,7 +193,7 @@ impl crate::app::AppView {
         let home = std::env::home_dir().unwrap_or_default();
         let data = self.store.dir().to_path_buf();
         let binary = crate::history::claude_binary(&self.store.app_settings());
-        let launcher = launcher(to, &self.saved_launchers());
+        let launcher = launcher(to);
         let projects = sg_history::default_projects_dir().unwrap_or_else(|| home.join(".claude/projects"));
         let now = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         self.handoffs.insert(pane.to_owned(), Handoff::Running);
@@ -220,7 +217,7 @@ impl crate::app::AppView {
                     Ok(handoff) => {
                         log::info!("[handoff] {pane}: hand-over ready in {took:.0?}");
                         this.handoffs.remove(&pane);
-                        this.open_agent_beside(&pane, session.cwd.clone(), launch_line(to, &launcher, &handoff), window, cx);
+                        this.open_agent_beside(&pane, session.cwd.clone(), launch_line(to, launcher, &handoff), window, cx);
                     }
                     Err(e) => {
                         log::warn!("[handoff] {pane}: failed after {took:.0?}: {e}");
@@ -329,10 +326,8 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_line_uses_the_saved_claude_wrapper_and_quotes_the_prompt() {
-        let saved = |v: &[(&str, &str)]| v.iter().map(|(a, l)| (a.to_string(), l.to_string())).collect::<Vec<_>>();
-        assert_eq!(launcher(To::Claude, &saved(&[("agy", "ggg"), ("claude", "ccc")])), "ccc");
-        assert_eq!(launcher(To::Claude, &saved(&[("agy", "ggg")])), "claude");
+    fn claude_starts_through_ccc_and_the_prompt_is_quoted() {
+        assert_eq!(launcher(To::Claude), "ccc");
         let line = launch_line(To::Claude, "ccc", Path::new("/Users/me/Library/Application Support/SplitGrid/handoffs/x/handoff.md"));
         assert!(line.starts_with("ccc 'We are continuing work started in an Antigravity session. Read the hand-over /Users/me/Library/"));
         assert!(line.contains("Application Support/SplitGrid/handoffs/x/handoff.md, then") && line.ends_with("before changing anything.'"));
@@ -341,9 +336,7 @@ mod tests {
 
     #[test]
     fn antigravity_starts_through_its_wrapper_with_the_prompt_as_its_first_interactive_one() {
-        let saved = vec![("claude".to_owned(), "ccc".to_owned()), ("agy".to_owned(), "ggg".to_owned())];
-        assert_eq!(launcher(To::Antigravity, &saved), "ggg");
-        assert_eq!(launcher(To::Antigravity, &saved[..1]), "agy");
+        assert_eq!(launcher(To::Antigravity), "ggg");
         let line = launch_line(To::Antigravity, "ggg", Path::new("/d/handoff.md"));
         assert!(line.starts_with("ggg -i 'We are continuing work started in a Claude Code session. Read the hand-over /d/handoff.md"), "{line}");
     }
