@@ -72,15 +72,27 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().setBadgeCount(n)
     }
 
+    // Completion-handler forms, finished on the main thread: with the `async` forms the system completed a tap that
+    // launched the app off the main thread, and UIKit stopped the app ("Call must be made on main thread").
     nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
+    ) {
+        DispatchQueue.main.async { completionHandler([.banner, .list, .sound]) }
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
+    ) {
         let info = response.notification.request.content.userInfo
-        guard let pid = info["producerId"] as? String, let sid = info["sessionId"] as? String else { return }
-        await MainActor.run { self.onOpen?(Selection(producerId: pid, sessionId: sid)) }
+        let pid = info["producerId"] as? String
+        let sid = info["sessionId"] as? String
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if let pid, let sid, !pid.isEmpty, !sid.isEmpty { self.onOpen?(Selection(producerId: pid, sessionId: sid)) }
+            }
+            completionHandler()
+        }
     }
 }
