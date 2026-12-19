@@ -1,11 +1,13 @@
-// Push notifications through Bark (https://bark.day.app), an iOS app that shows pushes sent to its own server.
-// The iPhone app can't get pushes of its own (that needs a paid Apple team), so the relay sends Bark one when a
-// session needs the person while the app is not in front; tapping it opens the session in SplitGrid through `url`.
-// The device key (and the optional encryption key) are set from the iPhone app and kept per user in DATA_DIR.
+// Push notifications when a session needs the person while no app of theirs is in front. Natively through APNs
+// (`apns.ts`) to the phones the app registered, when the relay has an APNs key; otherwise through Bark
+// (https://bark.day.app), an iOS app that shows pushes sent to its own server, for an app build that can't get
+// pushes (a free Apple team). Tapping either opens the session in SplitGrid. Bark's device key (and the optional
+// encryption key) and the native device tokens are set from the iPhone app and kept per user in DATA_DIR.
 import { createCipheriv, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AlertText } from './alerts';
+import { TOKEN_RE, type Apns, type ApnsEnv } from './apns';
 
 /** Only Bark's own server: a server URL taken from a user would let the relay be pointed at any host. */
 export const BARK_SERVER = 'https://api.day.app';
@@ -74,9 +76,29 @@ function randomIv(): string {
   return [...randomBytes(16)].map((b) => abc[b % abc.length]).join('');
 }
 
-/** Bark settings by user id, in one JSON file (none: kept in memory only). */
+/** A phone of the user's that takes native pushes. */
+export interface Device {
+  token: string;
+  env: ApnsEnv;
+  /** When the app last sent it (ms). */
+  at: number;
+}
+
+/** Most phones per user: an older token is dropped for a newer one. */
+export const MAX_DEVICES = 10;
+
+const isDevice = (d: unknown): d is Device => {
+  const x = d as Device;
+  return typeof x?.token === 'string' && TOKEN_RE.test(x.token) && (x.env === 'production' || x.env === 'sandbox') && typeof x.at === 'number';
+};
+
+/**
+ * Bark settings and native-push devices by user id, in one JSON file (none: kept in memory only). The file is
+ * `{users: {<id>: Bark}, devices: {<id>: Device[]}}`; files from before native pushes have no `devices`.
+ */
 export class PushStore {
   private readonly users = new Map<string, BarkConfig>();
+  private readonly phones = new Map<string, Device[]>();
 
   constructor(
     private readonly file: string | null,
@@ -84,10 +106,14 @@ export class PushStore {
   ) {
     if (!file) return;
     try {
-      const data = JSON.parse(readFileSync(file, 'utf8')) as { users?: Record<string, unknown> };
+      const data = JSON.parse(readFileSync(file, 'utf8')) as { users?: Record<string, unknown>; devices?: Record<string, unknown> };
       for (const [id, c] of Object.entries(data.users ?? {})) {
         const r = parseBarkConfig(c);
         if (r.ok) this.users.set(id, r.config);
+      }
+      for (const [id, list] of Object.entries(data.devices ?? {})) {
+        const ok = Array.isArray(list) ? list.filter(isDevice).slice(-MAX_DEVICES) : [];
+        if (ok.length) this.phones.set(id, ok);
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.log(`push settings unreadable: ${(e as Error).message}`);
@@ -101,10 +127,55 @@ export class PushStore {
   set(userId: string, c: BarkConfig | null) {
     if (c) this.users.set(userId, c);
     else this.users.delete(userId);
+    this.save();
+  }
+
+  devices(userId: string): Device[] {
+    return this.phones.get(userId) ?? [];
+  }
+
+  /** The app's token for this user; taken away from any other user (the phone signed in as someone else). */
+  addDevice(userId: string, token: string, env: ApnsEnv, at: number) {
+    this.forget(token);
+    const list = [...this.devices(userId), { token, env, at }].slice(-MAX_DEVICES);
+    this.phones.set(userId, list);
+    this.save();
+  }
+
+  /** Removes a token from this user (the app signed out); false if it wasn't theirs. */
+  removeDevice(userId: string, token: string): boolean {
+    const list = this.devices(userId);
+    if (!list.some((d) => d.token === token)) return false;
+    this.setDevices(userId, list.filter((d) => d.token !== token));
+    this.save();
+    return true;
+  }
+
+  /** After a push: a dead token goes, and one that worked in the other environment keeps that one. */
+  updateDevice(userId: string, token: string, change: { gone: true } | { env: ApnsEnv }) {
+    const list = this.devices(userId);
+    const next = 'gone' in change ? list.filter((d) => d.token !== token) : list.map((d) => (d.token === token ? { ...d, env: change.env } : d));
+    if (JSON.stringify(next) === JSON.stringify(list)) return;
+    this.setDevices(userId, next);
+    this.save();
+  }
+
+  private forget(token: string) {
+    for (const [id, list] of this.phones) {
+      if (list.some((d) => d.token === token)) this.setDevices(id, list.filter((d) => d.token !== token));
+    }
+  }
+
+  private setDevices(userId: string, list: Device[]) {
+    if (list.length) this.phones.set(userId, list);
+    else this.phones.delete(userId);
+  }
+
+  private save() {
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ users: Object.fromEntries(this.users) }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ users: Object.fromEntries(this.users), devices: Object.fromEntries(this.phones) }), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
 }
@@ -118,6 +189,8 @@ export interface PusherOptions {
   timeoutMs?: number;
   /** Pushes per user, so a session flapping between states can't flood the phone. */
   rateLimit?: { count: number; windowMs: number };
+  /** Native pushes (null: APNs not configured). */
+  apns?: Apns | null;
 }
 
 export type PushResult = { ok: true } | { ok: false; error: string };
@@ -130,6 +203,7 @@ export class Pusher {
   private readonly timeoutMs: number;
   private readonly rate: { count: number; windowMs: number };
   private readonly sent = new Map<string, number[]>();
+  readonly apns: Apns | null;
 
   constructor(
     readonly store: PushStore,
@@ -141,12 +215,22 @@ export class Pusher {
     this.iconUrl = opts.iconUrl ?? null;
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.rate = opts.rateLimit ?? { count: 30, windowMs: 60_000 };
+    this.apns = opts.apns ?? null;
   }
 
-  /** An alert from the relay: sent if the user set Bark up and is within the rate. Never throws. */
+  /** How the user's alerts would go now: to their phones natively, through Bark, or not at all. */
+  route(userId: string): 'native' | 'bark' | null {
+    if (this.apns && this.store.devices(userId).length) return 'native';
+    return this.store.get(userId) ? 'bark' : null;
+  }
+
+  /**
+   * An alert from the relay, within the rate: to the user's phones natively if any is registered (and APNs is
+   * configured), otherwise through Bark if set up; never both. Never throws.
+   */
   notify(userId: string, t: AlertText): Promise<PushResult> {
-    const c = this.store.get(userId);
-    if (!c) return Promise.resolve({ ok: false, error: 'not set up' });
+    const route = this.route(userId);
+    if (!route) return Promise.resolve({ ok: false, error: 'not set up' });
     const now = this.now();
     const times = (this.sent.get(userId) ?? []).filter((x) => now - x < this.rate.windowMs);
     if (times.length >= this.rate.count) {
@@ -155,10 +239,30 @@ export class Pusher {
     }
     times.push(now);
     this.sent.set(userId, times);
-    return this.send(c, t);
+    return route === 'native' ? this.sendNative(userId, t) : this.send(this.store.get(userId)!, t);
   }
 
-  /** One push, whatever the rate (the app's "Send a test"). */
+  /** One push to each of the user's phones, whatever the rate; ok if any took it. Dead tokens are forgotten. */
+  async sendNative(userId: string, t: AlertText): Promise<PushResult> {
+    const apns = this.apns;
+    const devices = this.store.devices(userId);
+    if (!apns) return { ok: false, error: 'This relay has no APNs key.' };
+    if (!devices.length) return { ok: false, error: 'No phone is registered for pushes.' };
+    const results = await Promise.all(devices.map((d) => apns.send(d.token, d.env, t).then((r) => ({ d, r }))));
+    const errors: string[] = [];
+    for (const { d, r } of results) {
+      if (r.ok) {
+        if (r.env !== d.env) this.store.updateDevice(userId, d.token, { env: r.env });
+        continue;
+      }
+      errors.push(r.error);
+      this.log(`apns push failed (…${d.token.slice(-6)}): ${r.error}`);
+      if (r.gone) this.store.updateDevice(userId, d.token, { gone: true });
+    }
+    return errors.length < results.length ? { ok: true } : { ok: false, error: errors[0] };
+  }
+
+  /** One push through Bark, whatever the rate (the app's "Send a test"). */
   async send(c: BarkConfig, t: AlertText): Promise<PushResult> {
     try {
       const res = await this.fetch(`${BARK_SERVER}/push`, {

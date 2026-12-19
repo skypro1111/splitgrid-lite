@@ -10,6 +10,7 @@ import { AuthError, authenticateProducer, authenticateViewer, createWorkosVerifi
 import { loadServerConfig } from './lib/config';
 import { MAX_FRAME_BYTES } from './lib/protocol';
 import { alertText, sessionLink } from './lib/alerts';
+import { Apns, loadApnsConfig, TOKEN_RE, type ApnsEnv } from './lib/apns';
 import { barkInfo, parseBarkConfig, PushStore, Pusher } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
 import { chunkSource, parseUploadRequest } from './lib/upload';
@@ -29,9 +30,19 @@ if (config.fakeAuth) console.warn('[remote] DEV_FAKE_AUTH=1: authentication is B
 const log = (msg: string) => console.log(`[remote] ${msg}`);
 const ALERT_DELAY_MS = 2000;
 const dataDir = process.env.DATA_DIR || null;
-if (!dataDir && !dev) console.warn('[remote] DATA_DIR is not set: Bark settings are kept in memory only');
+if (!dataDir && !dev) console.warn('[remote] DATA_DIR is not set: push settings are kept in memory only');
+let apns: Apns | null = null;
+try {
+  const c = loadApnsConfig();
+  if (c) apns = new Apns(c);
+  log(c ? `APNs on (topic ${c.topic})` : 'APNs off: no APNS_* settings, pushes go through Bark only');
+} catch (e) {
+  console.error(`[remote] ${(e as Error).message}`);
+  process.exit(1);
+}
 const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), {
   log,
+  apns,
   iconUrl: config.publicUrl && `${config.publicUrl}/notify-icon.png`,
 });
 const relay = new Relay({
@@ -170,11 +181,12 @@ async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
 }
 
 /**
- * `/api/push` (PROTOCOL.md, "Push"): the user's Bark setting, from the iPhone app (a bearer token, like files).
- * GET tells what is set (never the keys), PUT `{key, encryptionKey?}` sets it, DELETE removes it, and
- * POST `/api/push/test` sends a test push now.
+ * `/api/push` (PROTOCOL.md, "Push"): the user's push settings, from the iPhone app (a bearer token, like files).
+ * GET tells what is set (never Bark's keys), PUT `{key, encryptionKey?}` sets Bark, DELETE removes it.
+ * PUT `/api/push/device` `{token, env}` registers the phone for native pushes, DELETE `{token}` removes it.
+ * POST `/api/push/test` `{via?}` sends a test push now, the way alerts would go (or `via` native or bark).
  */
-async function servePush(req: IncomingMessage, res: ServerResponse, test: boolean) {
+async function servePush(req: IncomingMessage, res: ServerResponse, path: string) {
   const send = (status: number, body: unknown) => {
     res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(body));
@@ -183,39 +195,73 @@ async function servePush(req: IncomingMessage, res: ServerResponse, test: boolea
   const userId = await bearerUser(req, answer);
   if (!userId) return;
   const store = pusher.store;
-  if (test) {
+  const state = () => ({
+    bark: barkInfo(store.get(userId)),
+    native: { available: !!pusher.apns, devices: store.devices(userId).length },
+    route: pusher.route(userId),
+  });
+  const body = async (): Promise<Record<string, unknown> | null> => {
+    try {
+      const b = await readJson(req);
+      return typeof b === 'object' && b !== null ? (b as Record<string, unknown>) : {};
+    } catch {
+      answer(400, 'a JSON body is needed');
+      return null;
+    }
+  };
+  if (path === '/api/push/test') {
     if (req.method !== 'POST') return answer(405, 'POST only');
-    const c = store.get(userId);
-    if (!c) return answer(409, 'Bark is not set up');
-    const r = await pusher.send(c, {
+    const b = await body();
+    if (!b) return;
+    const via = b.via === 'native' || b.via === 'bark' ? b.via : pusher.route(userId);
+    const t = {
       title: 'SplitGrid',
       subtitle: '',
-      body: 'Bark works: notifications from your windows come here.',
+      body: 'Notifications from your windows come here.',
       urgent: false,
       url: sessionLink('', ''),
+      producerId: '',
+      sessionId: '',
       thread: 'test',
       group: 'SplitGrid',
-    });
-    return r.ok ? send(200, { ok: true }) : answer(502, r.error);
+    };
+    let r;
+    if (via === 'native') r = await pusher.sendNative(userId, t);
+    else if (via === 'bark') {
+      const c = store.get(userId);
+      if (!c) return answer(409, 'Bark is not set up');
+      r = await pusher.send(c, t);
+    } else return answer(409, 'Pushes are not set up');
+    return r.ok ? send(200, { ok: true, via, ...state() }) : answer(502, r.error);
+  }
+  if (path === '/api/push/device') {
+    if (req.method !== 'PUT' && req.method !== 'DELETE') return answer(405, 'PUT or DELETE');
+    const b = await body();
+    if (!b) return;
+    const token = typeof b.token === 'string' ? b.token.toLowerCase() : '';
+    if (!TOKEN_RE.test(token)) return answer(400, 'token: the device token in hex');
+    if (req.method === 'DELETE') {
+      store.removeDevice(userId, token);
+      return send(200, state());
+    }
+    const env: ApnsEnv = b.env === 'sandbox' ? 'sandbox' : 'production';
+    store.addDevice(userId, token, env, Date.now());
+    return send(200, state());
   }
   switch (req.method) {
     case 'GET':
-      return send(200, { bark: barkInfo(store.get(userId)) });
+      return send(200, state());
     case 'PUT': {
-      let body: unknown;
-      try {
-        body = await readJson(req);
-      } catch {
-        return answer(400, 'a JSON body is needed');
-      }
-      const r = parseBarkConfig(body);
+      const b = await body();
+      if (!b) return;
+      const r = parseBarkConfig(b);
       if (!r.ok) return answer(400, r.error);
       store.set(userId, r.config);
-      return send(200, { bark: barkInfo(r.config) });
+      return send(200, state());
     }
     case 'DELETE':
       store.set(userId, null);
-      return send(200, { bark: null });
+      return send(200, state());
     default:
       return answer(405, 'GET, PUT or DELETE');
   }
@@ -223,8 +269,8 @@ async function servePush(req: IncomingMessage, res: ServerResponse, test: boolea
 
 const server = createServer((req, res) => {
   const path = (req.url ?? '').split('?')[0];
-  if (path === '/api/push' || path === '/api/push/test') {
-    servePush(req, res, path === '/api/push/test').catch((e) => {
+  if (path === '/api/push' || path === '/api/push/test' || path === '/api/push/device') {
+    servePush(req, res, path).catch((e) => {
       console.error('[remote] push settings failed', e);
       if (!res.headersSent) res.writeHead(500);
       res.end();

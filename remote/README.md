@@ -96,8 +96,10 @@ location = /api/upload {
 ```
 
 State is in memory (one process, one node): a restart drops it and Lite windows re-send everything on reconnect.
-The one exception is the Bark settings (PROTOCOL.md, "Push"), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a
-volume (`-v ~/splitgrid-remote/data:/data -e DATA_DIR=/data`) so they survive a redeploy.
+The one exception is the push settings (PROTOCOL.md, "Push": Bark keys and the phones registered for native
+pushes), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a volume (`-v ~/splitgrid-remote/data:/data -e
+DATA_DIR=/data`) so they survive a redeploy. Native pushes also need the APNs key: put the `.p8` in that volume and
+set `APNS_KEY_FILE`, `APNS_KEY_ID` and `APNS_TEAM_ID` (see `.env.example`); the log says `APNs on` at start.
 
 ## Layout
 

@@ -50,8 +50,11 @@ export interface AlertText {
   body: string;
   /** Asks for the person (a permission or a question): may break through Focus. */
   urgent: boolean;
-  /** Opens the session in the app. */
+  /** Opens the session in the app (Bark). */
   url: string;
+  /** The session, for a native push (the app opens it when the push is tapped); empty for a test. */
+  producerId: string;
+  sessionId: string;
   /** The same for every alert of one session, so a newer one replaces the older. */
   thread: string;
   /** Pushes are grouped by window. */
@@ -123,6 +126,8 @@ export function alertText(alert: SessionAlert, ctx: AlertContext, producerId: st
     body: clip(body, BODY_MAX),
     urgent: alert.kind === 'permission' || alert.kind === 'question',
     url: sessionLink(producerId, s.id),
+    producerId,
+    sessionId: s.id,
     thread,
     group: ctx.windowName || 'SplitGrid',
   };
