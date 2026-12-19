@@ -38,6 +38,13 @@ final class RemotePush {
         UIApplication.shared.registerForRemoteNotifications()
     }
 
+    /// Stops pushes to this phone at Apple's end, whatever the relay still keeps (sign-out, another relay, the
+    /// person turned notifications off). `register()` gets a token again.
+    func unregister() {
+        UIApplication.shared.unregisterForRemoteNotifications()
+        token = nil
+    }
+
     fileprivate func arrived(_ hex: String) {
         token = hex
         failure = nil

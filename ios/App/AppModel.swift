@@ -97,6 +97,8 @@ final class AppModel {
     private(set) var nativePushProblem: String?
     /// The token the relay last took for this connection (cleared with it), so it isn't sent again on every resume.
     @ObservationIgnored private var registeredToken: String?
+    /// Counts connections, so a registration answered after a sign-out or a relay switch is ignored.
+    @ObservationIgnored private var connectionGen = 0
     /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
     @ObservationIgnored private var pendingLink: (sel: Selection, until: Date)?
     @ObservationIgnored private var focusSentAt = Date.distantPast
@@ -206,14 +208,10 @@ final class AppModel {
         guard target != nil, relay != nil else { return }
         let push = RemotePush.shared
         guard nativePush?.available == true else { return }
-        guard settings.notify else {
-            if let t = registeredToken ?? push.token { await unregisterDevice(t) }
-            return
-        }
+        guard settings.notify else { return await releaseDevice() }
         guard await notifier.authorize() else {
             nativePushProblem = "Notifications are off for SplitGrid in iOS Settings."
-            if let t = registeredToken ?? push.token { await unregisterDevice(t) }
-            return
+            return await releaseDevice()
         }
         guard let token = push.token else {
             if let f = push.failure {
@@ -225,15 +223,26 @@ final class AppModel {
         }
         nativePushProblem = nil
         guard registeredToken != token else { return }
-        if let error = await pushCall("PUT", device: true, body: ["token": token, "env": push.environment]) {
+        let gen = connectionGen
+        let error = await pushCall("PUT", device: true, body: ["token": token, "env": push.environment])
+        // Signed out or switched relays meanwhile: that teardown already stopped the token.
+        guard gen == connectionGen else { return }
+        if let error {
             nativePushProblem = error
         } else {
             registeredToken = token
         }
     }
 
-    private func unregisterDevice(_ token: String) async {
-        if await pushCall("DELETE", device: true, body: ["token": token]) == nil { registeredToken = nil }
+    /// Takes this phone's token back from the relay (best effort, while still signed in) and stops it at Apple's
+    /// end, so pushes stop even if the relay never heard.
+    private func releaseDevice() async {
+        let push = RemotePush.shared
+        if let t = registeredToken ?? push.token, target != nil {
+            _ = await pushCall("DELETE", device: true, body: ["token": t])
+        }
+        registeredToken = nil
+        if push.token != nil { push.unregister() }
     }
 
     /// Tells the relay whether the app is in front; repeated while it is, since the relay forgets it after a while.
@@ -287,6 +296,7 @@ final class AppModel {
         pushRoute = nil
         nativePushProblem = nil
         registeredToken = nil
+        connectionGen += 1
         view = ViewState()
         follower = PaneFollower()
         backlog = BacklogRequests()
@@ -379,7 +389,7 @@ final class AppModel {
 
     func signOut() async {
         // This phone's pushes are this account's: take the token back while still signed in.
-        if let t = registeredToken { await unregisterDevice(t) }
+        await releaseDevice()
         setUploadOrigin(nil)
         await auth.signOut()
         resetPaths()
@@ -387,6 +397,8 @@ final class AppModel {
     }
 
     func applySettings(relayURL: String, devMode: Bool) async {
+        // The old relay keeps no token of this phone.
+        await releaseDevice()
         settings.relayURL = relayURL
         settings.devMode = devMode
         resetPaths()
@@ -402,6 +414,9 @@ final class AppModel {
         case .status(let st):
             if st == .signedOut {
                 authPhase = .signedOut
+                // No sign-in to take the token back from the relay with: stop it at Apple's end.
+                if RemotePush.shared.token != nil { RemotePush.shared.unregister() }
+                registeredToken = nil
                 setUploadOrigin(nil)
                 loginError = "Your sign-in ended. Sign in again."
             }
