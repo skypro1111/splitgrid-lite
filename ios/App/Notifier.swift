@@ -2,8 +2,8 @@ import Foundation
 import SplitGridKit
 import UserNotifications
 
-/// Local notifications while the app runs (there is no push): a session needs the person, or finished. Permission
-/// is asked for the first time one would be shown, not at launch.
+/// Local notifications while the app runs: a session needs the person, or finished. Permission is asked for the
+/// first time one would be shown, or when the relay can push to this phone natively (then right after sign-in).
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: ((Selection) -> Void)?
@@ -48,19 +48,23 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         content.userInfo = ["producerId": selection.producerId, "sessionId": selection.sessionId]
         let req = UNNotificationRequest(identifier: "\(selection.key)#\(UUID().uuidString)", content: content, trigger: nil)
         Task {
-            if !asked {
-                asked = true
-                let center = UNUserNotificationCenter.current()
-                let st = await center.notificationSettings().authorizationStatus
-                if st == .notDetermined {
-                    allowed = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-                } else {
-                    allowed = st == .authorized || st == .provisional || st == .ephemeral
-                }
-            }
+            if !asked { _ = await authorize() }
             guard allowed else { return }
             try? await UNUserNotificationCenter.current().add(req)
         }
+    }
+
+    /// Asks for permission if never asked, else reads it (the person may have changed it in iOS Settings).
+    func authorize() async -> Bool {
+        asked = true
+        let center = UNUserNotificationCenter.current()
+        let st = await center.notificationSettings().authorizationStatus
+        if st == .notDetermined {
+            allowed = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        } else {
+            allowed = st == .authorized || st == .provisional || st == .ephemeral
+        }
+        return allowed
     }
 
     func setBadge(_ n: Int) {

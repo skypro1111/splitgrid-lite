@@ -32,6 +32,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         INFOPLIST_FILE: App/Info.plist
+        # Push and time-sensitive notifications: needs a paid Apple team (install-device.sh drops it otherwise).
+        CODE_SIGN_ENTITLEMENTS: App/SplitGrid.entitlements
         ENABLE_PREVIEWS: YES
     info:
       path: App/Info.plist

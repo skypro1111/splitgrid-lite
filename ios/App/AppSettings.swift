@@ -12,14 +12,15 @@ final class AppSettings {
     var relayURL: String { didSet { defaults.set(relayURL, forKey: "relayURL") } }
     var devMode: Bool { didSet { defaults.set(devMode, forKey: "devMode") } }
     var notify: Bool { didSet { defaults.set(notify, forKey: "notify") } }
-    /// The relay pushes through Bark (as last seen): the app then leaves background notifications to it.
-    var barkOn: Bool { didSet { defaults.set(barkOn, forKey: "barkOn") } }
+    /// The relay pushes this user's alerts, natively or through Bark (as last seen): the app then leaves background
+    /// notifications to it.
+    var relayPushes: Bool { didSet { defaults.set(relayPushes, forKey: "relayPushes") } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         relayURL = defaults.string(forKey: "relayURL") ?? defaultRelayURL
         devMode = defaults.bool(forKey: "devMode")
         notify = defaults.object(forKey: "notify") == nil ? true : defaults.bool(forKey: "notify")
-        barkOn = defaults.bool(forKey: "barkOn")
+        relayPushes = defaults.object(forKey: "relayPushes") == nil ? defaults.bool(forKey: "barkOn") : defaults.bool(forKey: "relayPushes")
     }
 }

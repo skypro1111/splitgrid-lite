@@ -98,8 +98,16 @@ From the command line: `SG_TEAM=<team id> SG_DEVICE=<udid> scripts/install-devic
 launches it (run it again to renew). The first launch needs the developer trusted on the phone: Settings → General →
 VPN & Device Management.
 
+The push entitlements (`App/SplitGrid.entitlements`: `aps-environment`, time-sensitive notifications) need a paid
+Apple team: the script leaves them out unless `SG_PUSH=1`. Xcode builds (and archives for TestFlight and the App
+Store) keep them; with a free team, remove the Push Notifications capability there.
+
 ## Notes and limits
 
-- Notifications are local and only fire while the app runs or is suspended briefly in the background. There is no
-  push (APNs). The app asks for permission the first time it has something to post.
+- Notifications: while the app is in front it posts its own. Otherwise the relay pushes them (PROTOCOL.md, "Push"):
+  natively through APNs when the relay has an APNs key and this build has the push entitlement (the app then asks
+  for permission right after connecting and registers its device token, and takes it back on sign-out), or through
+  Bark, set up in Settings, for a build that can't get pushes. Without either, they only fire while the app runs or
+  is suspended briefly. Simulator check of a native push's layout and tap: `xcrun simctl push <udid>
+  dev.splitgrid.remote payload.json` with the relay's payload (`apnsPayload` in `remote/lib/apns.ts`).
 - The connection reconnects with backoff and checks the socket when the app comes back to the foreground.

@@ -90,6 +90,13 @@ final class AppModel {
     var composerEvent: ComposerEvent?
     /// The relay's Bark setting, once asked (Settings).
     private(set) var bark: BarkInfo?
+    /// What the relay says about native pushes, and how it would push an alert now (nil: not at all, or not asked).
+    private(set) var nativePush: NativePushInfo?
+    private(set) var pushRoute: PushRoute?
+    /// Why this phone gets no native pushes though the relay could send them (no permission, no entitlement).
+    private(set) var nativePushProblem: String?
+    /// The token the relay last took for this connection (cleared with it), so it isn't sent again on every resume.
+    @ObservationIgnored private var registeredToken: String?
     /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
     @ObservationIgnored private var pendingLink: (sel: Selection, until: Date)?
     @ObservationIgnored private var focusSentAt = Date.distantPast
@@ -113,7 +120,9 @@ final class AppModel {
             uploader: HTTPUploader { t, ext, size, force in
                 await ref.model?.signedUpload(t, ext: ext, size: size, forceRefresh: force)
             })
-        notifier.onOpen = { [weak self] sel in self?.openFromNotification(sel) }
+        // A tap may launch the app: the session then opens once the relay shows it.
+        notifier.onOpen = { [weak self] sel in self?.open(sel) }
+        RemotePush.shared.onChange = { [weak self] in Task { await self?.syncDevice() } }
         files.model = self
         FileFetcher.removeLeftovers()
         Self.removeAttachLeftovers()
@@ -143,11 +152,11 @@ final class AppModel {
         return req
     }
 
-    // ── Bark ────────────────────────────────────────────────────────────────
+    // ── Pushes ──────────────────────────────────────────────────────────────
 
     /// One `/api/push` call; nil on success, else what went wrong in words.
-    private func pushCall(_ method: String, test: Bool = false, body: [String: String]? = nil) async -> String? {
-        guard let url = target?.pushURL(test: test) else { return "Not connected to a relay." }
+    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, body: [String: String]? = nil) async -> String? {
+        guard let url = target?.pushURL(test: test, device: device) else { return "Not connected to a relay." }
         for attempt in 0..<2 {
             guard var req = await signed(url, forceRefresh: attempt > 0) else { return "Sign in again." }
             req.httpMethod = method
@@ -171,9 +180,12 @@ final class AppModel {
                 if status == 404 { return "This relay doesn't send pushes yet." }
                 return answer?.error ?? "The relay answered HTTP \(status)."
             }
-            if !test {
-                bark = answer?.bark
-                settings.barkOn = bark != nil
+            // Every answer tells the whole state, but a test answer from an older relay is only `{ok}`.
+            if let answer, !test || answer.native != nil {
+                bark = answer.bark
+                nativePush = answer.native
+                pushRoute = answer.route
+                settings.relayPushes = answer.relayPushes
             }
             return nil
         }
@@ -185,7 +197,44 @@ final class AppModel {
         await pushCall("PUT", body: ["key": key, "encryptionKey": encryptionKey])
     }
     func removeBark() async -> String? { await pushCall("DELETE") }
-    func testBark() async -> String? { await pushCall("POST", test: true) }
+    /// A test push, the way the relay would push an alert now.
+    func testPush() async -> String? { await pushCall("POST", test: true) }
+
+    /// After connecting, and when the token or the "Notify me" switch changes: while the relay can push natively
+    /// and the person wants notifications, ask iOS for a token and hand it to the relay; otherwise take it back.
+    func syncDevice() async {
+        guard target != nil, relay != nil else { return }
+        let push = RemotePush.shared
+        guard nativePush?.available == true else { return }
+        guard settings.notify else {
+            if let t = registeredToken ?? push.token { await unregisterDevice(t) }
+            return
+        }
+        guard await notifier.authorize() else {
+            nativePushProblem = "Notifications are off for SplitGrid in iOS Settings."
+            if let t = registeredToken ?? push.token { await unregisterDevice(t) }
+            return
+        }
+        guard let token = push.token else {
+            if let f = push.failure {
+                nativePushProblem = "This build can't get pushes (\(f))."
+            } else {
+                push.register()
+            }
+            return
+        }
+        nativePushProblem = nil
+        guard registeredToken != token else { return }
+        if let error = await pushCall("PUT", device: true, body: ["token": token, "env": push.environment]) {
+            nativePushProblem = error
+        } else {
+            registeredToken = token
+        }
+    }
+
+    private func unregisterDevice(_ token: String) async {
+        if await pushCall("DELETE", device: true, body: ["token": token]) == nil { registeredToken = nil }
+    }
 
     /// Tells the relay whether the app is in front; repeated while it is, since the relay forgets it after a while.
     private func sendFocus() {
@@ -195,6 +244,11 @@ final class AppModel {
     /// A `splitgrid://` link (from a Bark push): opens the session, now or once the relay shows it.
     func openLink(_ url: URL) {
         guard let sel = deepLinkSelection(url) else { return }
+        open(sel)
+    }
+
+    /// A session from a notification or a link: now, or once the relay shows it (within 30 s).
+    func open(_ sel: Selection) {
         pendingLink = (sel, Date().addingTimeInterval(30))
         openPendingLink()
     }
@@ -229,6 +283,10 @@ final class AppModel {
         relay = nil
         target = nil
         bark = nil
+        nativePush = nil
+        pushRoute = nil
+        nativePushProblem = nil
+        registeredToken = nil
         view = ViewState()
         follower = PaneFollower()
         backlog = BacklogRequests()
@@ -289,6 +347,8 @@ final class AppModel {
         if active {
             now = Date()
             relay?.resume()
+            // The person may have changed the permission in iOS Settings meanwhile.
+            if nativePush?.available == true { Task { await syncDevice() } }
         }
     }
 
@@ -318,6 +378,8 @@ final class AppModel {
     }
 
     func signOut() async {
+        // This phone's pushes are this account's: take the token back while still signed in.
+        if let t = registeredToken { await unregisterDevice(t) }
         setUploadOrigin(nil)
         await auth.signOut()
         resetPaths()
@@ -346,7 +408,10 @@ final class AppModel {
             apply(.status(st))
             if st == .open {
                 sendFocus()
-                Task { _ = await loadBark() }
+                Task {
+                    _ = await loadBark()
+                    await syncDevice()
+                }
             }
         case .message(let m):
             var previous: Session?
@@ -356,8 +421,8 @@ final class AppModel {
             apply(.msg(m))
             if case .fwd(let pid, .session(let s)) = m, let alert = sessionAlert(previous: previous, next: s) {
                 let sel = Selection(producerId: pid, sessionId: s.id)
-                // In the background the relay's Bark push says it instead, if set up.
-                if !(appActive && selection == sel) && settings.notify && (appActive || !settings.barkOn) {
+                // In the background the relay's push says it instead, if it pushes (natively or through Bark).
+                if !(appActive && selection == sel) && settings.notify && (appActive || !settings.relayPushes) {
                     let p = view.producers[pid]
                     let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
                     notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)

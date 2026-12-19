@@ -19,6 +19,34 @@ import Testing
         #expect(prod.pushURL(test: true)?.absoluteString == "https://stream.splitgrid.dev/api/push/test")
         let dev = try relayTarget("http://localhost:3217", devMode: true)
         #expect(dev.pushURL()?.absoluteString == "http://localhost:3217/api/push")
+        #expect(prod.pushURL(device: true)?.absoluteString == "https://stream.splitgrid.dev/api/push/device")
+    }
+
+    @Test func nativeAnswersDecode() throws {
+        let json = #"{"bark":null,"native":{"available":true,"devices":1},"route":"native"}"#
+        let a = try JSONDecoder().decode(PushAnswer.self, from: Data(json.utf8))
+        #expect(a.native == NativePushInfo(available: true, devices: 1) && a.route == .native && a.relayPushes)
+        let none = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null,"native":{"available":false,"devices":0},"route":null}"#.utf8))
+        #expect(none.route == nil && !none.relayPushes)
+        let future = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null,"route":"pigeon","native":{"available":true,"devices":0}}"#.utf8))
+        #expect(future.route == nil && future.native?.available == true)
+        // A relay from before native pushes: Bark alone says whether it pushes.
+        #expect(try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":{"keyHint":"…x","encrypted":false}}"#.utf8)).relayPushes)
+        #expect(!(try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null}"#.utf8)).relayPushes))
+    }
+
+    @Test func deviceTokensAreLowercaseHex() {
+        #expect(deviceTokenHex(Data([0x00, 0xab, 0x0f, 0xff])) == "00ab0fff")
+    }
+
+    @Test func apnsEnvironmentComesFromTheProfile() {
+        let profile = { (env: String) in
+            Data("0\u{82}junk<?xml version=\"1.0\"?><plist><dict><key>Entitlements</key><dict><key>aps-environment</key>\n\t<string>\(env)</string></dict></dict></plist>junk".utf8)
+        }
+        #expect(apnsEnvironment(provisioningProfile: profile("development")) == "sandbox")
+        #expect(apnsEnvironment(provisioningProfile: profile("production")) == "production")
+        #expect(apnsEnvironment(provisioningProfile: nil) == "production")
+        #expect(apnsEnvironment(provisioningProfile: Data("<plist><dict></dict></plist>".utf8)) == "production")
     }
 
     @Test func focusIsAFrameOfItsOwn() {

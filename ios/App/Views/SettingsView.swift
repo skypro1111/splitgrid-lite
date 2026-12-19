@@ -51,12 +51,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("Dev mode allows a local relay at http://localhost:<port> started with DEV_FAKE_AUTH=1; it signs in with the token \"dev\". Any other relay needs https and a WorkOS sign-in.")
                 }
-                Section {
-                    Toggle("Notify me", isOn: $settings.notify)
-                } footer: {
-                    Text("While the app runs, it notifies you when a session needs a permission or an answer, or finishes. For notifications while it is closed, set up Bark below.")
-                }
-                BarkSection()
+                NotifySection()
+                if model.pushRoute != .native { BarkSection() }
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–")
                     LabeledContent("Protocol", value: "v1")
@@ -95,6 +91,51 @@ struct SettingsView: View {
     }
 }
 
+/// The "Notify me" switch, and native pushes when the relay can send them (PROTOCOL.md, "Push").
+private struct NotifySection: View {
+    @Environment(AppModel.self) private var model
+    @State private var busy = false
+    @State private var message: (text: String, error: Bool)?
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        Section {
+            Toggle("Notify me", isOn: $settings.notify)
+                .onChange(of: settings.notify) { Task { await model.syncDevice() } }
+            if model.pushRoute == .native {
+                LabeledContent("Push notifications", value: "On")
+                Button("Send a test push") {
+                    busy = true
+                    Task {
+                        let error = await model.testPush()
+                        message = error.map { ($0, true) } ?? ("Sent. Tapping it opens SplitGrid.", false)
+                        busy = false
+                    }
+                }
+                .disabled(busy)
+            } else if let problem = model.nativePushProblem, settings.notify {
+                Text(problem).font(.footnote).foregroundStyle(.secondary)
+                if problem.contains("iOS Settings") {
+                    Button("Open iOS Settings") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                }
+            }
+            if let m = message { Text(m.text).font(.footnote).foregroundStyle(m.error ? .red : .secondary) }
+        } footer: {
+            Text(footer)
+        }
+    }
+
+    private var footer: String {
+        let local = "It notifies you when a session needs a permission or an answer, or finishes."
+        if model.pushRoute == .native {
+            return local + " While the app is in front it shows the notification itself; otherwise the relay pushes it to this phone through Apple's push service."
+        }
+        return local + " While the app runs it shows them itself. For notifications while it is closed, set up Bark below."
+    }
+}
+
 /// Pushes through Bark while the app is closed (PROTOCOL.md, "Push"): the key is kept by the relay, not here.
 private struct BarkSection: View {
     @Environment(AppModel.self) private var model
@@ -107,7 +148,7 @@ private struct BarkSection: View {
         Section {
             if let bark = model.bark {
                 LabeledContent("Bark", value: "On, key \(bark.keyHint)" + (bark.encrypted ? ", encrypted" : ""))
-                Button("Send a test push") { run { await outcome(model.testBark(), "Sent. Tapping it opens SplitGrid.") } }
+                Button("Send a test push") { run { await outcome(model.testPush(), "Sent. Tapping it opens SplitGrid.") } }
                 Button("Turn off", role: .destructive) { run { await outcome(model.removeBark(), "Off.") } }
             } else {
                 TextField("Bark key or push URL", text: $key)
@@ -126,7 +167,7 @@ private struct BarkSection: View {
                         key = ""
                         encryptionKey = ""
                         // Saved: a refused test (a wrong key, say) still shows why.
-                        return await outcome(model.testBark(), "On. A test push is on its way.")
+                        return await outcome(model.testPush(), "On. A test push is on its way.")
                     }
                 }
                 .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
