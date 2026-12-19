@@ -242,7 +242,9 @@ final class AppModel {
             _ = await pushCall("DELETE", device: true, body: ["token": t])
         }
         registeredToken = nil
-        if push.token != nil { push.unregister() }
+        // Also with no token in memory (a sign-out right after launch): Apple then answers the relay's next push to
+        // the old token with Unregistered, and the relay forgets it.
+        push.unregister()
     }
 
     /// Tells the relay whether the app is in front; repeated while it is, since the relay forgets it after a while.
@@ -415,7 +417,7 @@ final class AppModel {
             if st == .signedOut {
                 authPhase = .signedOut
                 // No sign-in to take the token back from the relay with: stop it at Apple's end.
-                if RemotePush.shared.token != nil { RemotePush.shared.unregister() }
+                RemotePush.shared.unregister()
                 registeredToken = nil
                 setUploadOrigin(nil)
                 loginError = "Your sign-in ended. Sign in again."
