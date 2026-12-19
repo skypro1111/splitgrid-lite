@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { AlertText } from '../lib/alerts';
-import { Apns, apnsJwt, apnsPayload, http2Transport, loadApnsConfig, type ApnsResponse, type ApnsTransport } from '../lib/apns';
+import { Apns, apnsJwt, apnsPayload, PAYLOAD_MAX, http2Transport, loadApnsConfig, type ApnsResponse, type ApnsTransport } from '../lib/apns';
 import { MAX_DEVICES, PushStore, Pusher } from '../lib/push';
 
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -89,9 +89,14 @@ describe('apnsPayload', () => {
     expect(quiet.aps.alert).not.toHaveProperty('subtitle');
   });
 
-  it('fits in 4 KB with the longest body', () => {
-    const t = text({ body: 'ж'.repeat(1200), title: 'x'.repeat(100), subtitle: 'y'.repeat(200) });
-    expect(Buffer.byteLength(JSON.stringify(apnsPayload(t)))).toBeLessThan(4096);
+  it('fits in 4 KB whatever the text, clipping the body by bytes', () => {
+    const plain = text({ body: 'ж'.repeat(1200), title: 'x'.repeat(100), subtitle: 'y'.repeat(200) });
+    expect((apnsPayload(plain) as { aps: { alert: { body: string } } }).aps.alert.body).toBe(plain.body);
+    const big = text({ body: '😀'.repeat(1200), producerId: 'p'.repeat(512), sessionId: 's'.repeat(512), subtitle: '漢'.repeat(200) });
+    const p = apnsPayload(big) as { aps: { alert: { body: string } } };
+    expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(PAYLOAD_MAX);
+    expect(p.aps.alert.body.endsWith('😀…')).toBe(true);
+    expect(p.aps.alert.body.length).toBeGreaterThan(400);
   });
 });
 

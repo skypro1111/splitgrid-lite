@@ -64,14 +64,28 @@ export function apnsJwt(c: Pick<ApnsConfig, 'key' | 'keyId' | 'teamId'>, nowSec:
  * a permission or a question is time-sensitive (may break through Focus).
  */
 export function apnsPayload(t: AlertText): Record<string, unknown> {
-  const alert: Record<string, string> = { title: t.title, body: t.body };
-  if (t.subtitle) alert.subtitle = t.subtitle;
-  return {
-    aps: { alert, sound: 'default', 'thread-id': t.thread, 'interruption-level': t.urgent ? 'time-sensitive' : 'active' },
-    producerId: t.producerId,
-    sessionId: t.sessionId,
+  const make = (body: string) => {
+    const alert: Record<string, string> = { title: t.title, body };
+    if (t.subtitle) alert.subtitle = t.subtitle;
+    return {
+      aps: { alert, sound: 'default', 'thread-id': t.thread, 'interruption-level': t.urgent ? 'time-sensitive' : 'active' },
+      producerId: t.producerId,
+      sessionId: t.sessionId,
+    };
   };
+  // APNs refuses more than 4 KB: emoji or CJK text, or long ids, can pass that within BODY_MAX characters.
+  let chars = [...t.body];
+  let p = make(t.body);
+  while (Buffer.byteLength(JSON.stringify(p)) > PAYLOAD_MAX && chars.length) {
+    const over = Buffer.byteLength(JSON.stringify(p)) - PAYLOAD_MAX;
+    chars = chars.slice(0, Math.max(0, chars.length - Math.max(1, Math.ceil(over / 4)) - 1));
+    p = make(`${chars.join('').trimEnd()}…`);
+  }
+  return p;
 }
+
+/** Bytes of a push's JSON, under APNs's 4096 with room to spare. */
+export const PAYLOAD_MAX = 4000;
 
 export interface ApnsResponse {
   status: number;
