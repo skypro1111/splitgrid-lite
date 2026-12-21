@@ -4,9 +4,6 @@
 //! like the user's, and the bridge is told the last statement's result once
 //! its batch is done.
 
-// Agents drive SQL panes only for now (agent::sql_cmd); the Query pane is wired to them later.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use futures::channel::{mpsc, oneshot};
@@ -264,7 +261,7 @@ impl SqlPane {
 #[cfg(test)]
 mod tests {
     use super::find_saved;
-    use crate::sql_pane::store::SavedSql;
+    use crate::query::store::SavedSql;
 
     #[test]
     fn saved_connections_match_by_id_label_then_substring() {

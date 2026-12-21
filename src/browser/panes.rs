@@ -166,9 +166,6 @@ impl AppView {
         for (p, _) in self.sql_panes.values() {
             open.extend(p.read(cx).menu_covers(cx));
         }
-        for (p, _) in self.query_panes.values() {
-            open.extend(p.read(cx).menu_covers(cx));
-        }
         open
     }
 

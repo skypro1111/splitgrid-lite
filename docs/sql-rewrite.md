@@ -1,12 +1,14 @@
-# Query pane: a second SQL pane
+# Query pane: the SQL pane rebuilt
 
-Asked for on 2026-12-15: rebuild the SQL pane in rscode's (VS Code's) style. As with the Code pane
-(`docs/ide-rewrite.md`), **the SQL pane (`src/sql_pane/`) stays as it is**. The new pane is built next to it in
-`src/query/` and offered as "Query" in the pane picker (`SPLITGRID_DEBUG_QUERY_PANE=0` hides it).
+Asked for on 2026-12-15: rebuild the SQL pane in rscode's (VS Code's) style. It was built in `src/query/` next to
+the old SQL pane and offered as "Query" in the pane picker. On 2026-12-21 the user asked to keep only the new
+pane: the old `src/sql_pane/` is gone, every `sql` container opens in the Query pane, the picker has one "SQL"
+entry, and agents (`sg-sql`, `agent::sql_cmd`) drive it.
 
-It is saved as a `sql` container with `extra.sqlEngine = "code"`, so the Electron app opens it as its SQL pane.
-It shares the SQL pane's saved connections, sessions, run queue, Postgres plans and `sqlState` format
-(`crate::sql_pane::{store, session, run, plan, state}`). It started as a copy of the SQL pane's interface.
+Containers stay `sql` with the same `sqlState`, so the Electron app keeps opening them as its SQL pane. Those
+made as "Query" carry `extra.sqlEngine = "code"`, which Lite no longer reads. The saved connections, sessions,
+run queue, Postgres plans and state format moved with the pane (`crate::query::{store, session, run, plan,
+state}`).
 
 The user chose all four parts:
 
@@ -16,5 +18,3 @@ The user chose all four parts:
 3. **VS Code's look:** tabs, side bar, a bottom panel with Results / Output / Explain, and a status bar.
 4. **A new result grid:** virtualized and painted as one element like the editor, with cell and range selection,
    copy (TSV, CSV, JSON, SQL INSERT), sort, and staged row edits.
-
-Not yet: agents (`sg-sql`, `agent::sql_cmd`) drive SQL panes only, not Query panes.

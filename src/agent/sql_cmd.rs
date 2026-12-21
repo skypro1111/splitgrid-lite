@@ -31,8 +31,8 @@ use super::terminal_cmd::{ZoneFlags, fail, label_of, ok, reply, take_zone_flags,
 use super::zones::{self, DEFAULT_ZONE, OpenArgs, ZoneOwner, ZoneSplit};
 use crate::app::AppView;
 use crate::model::workspace::{Container, ContainerContent, ContentType, new_id};
-use crate::sql_pane::SqlPane;
-use crate::sql_pane::agent::{self, AgentOutcome, AgentPhase, AgentResult};
+use crate::query::SqlPane;
+use crate::query::agent::{self, AgentOutcome, AgentPhase, AgentResult};
 
 /// Connecting (or introspecting) a pane, before a command gives up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);

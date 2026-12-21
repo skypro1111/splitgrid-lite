@@ -35,8 +35,6 @@ enum Pick {
     Kind(ContentType),
     /// The Code pane (crate::code): an `ide` container on our own editor.
     Code,
-    /// The Query pane (crate::query): a `sql` container on the Code pane's editor.
-    Query,
     Plugin(String),
 }
 
@@ -566,9 +564,6 @@ impl AppView {
         if crate::code::offered() {
             items.insert(3, PickItem { key: "code".into(), label: "Code".into(), glyph: "{ }".into(), color: ACCENT_YELLOW, pick: Pick::Code });
         }
-        if crate::query::offered() {
-            items.push(PickItem { key: "query".into(), label: "Query".into(), glyph: "⛁".into(), color: ACCENT_PURPLE, pick: Pick::Query });
-        }
         if let Some(registry) = crate::plugin::registry(cx) {
             items.extend(registry.enabled_plugins().map(|m| PickItem {
                 key: format!("plugin-{}", m.id).into(),
@@ -624,7 +619,6 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, _, cx| match &pick {
                     Pick::Kind(ContentType::Ide) => this.fill_ide(cid.clone(), false, cx),
                     Pick::Code => this.fill_ide(cid.clone(), true, cx),
-                    Pick::Query => this.fill_query(&cid, cx),
                     Pick::Kind(kind) => this.fill_container(&cid, *kind, cx),
                     Pick::Plugin(plugin_id) => {
                         this.fill_plugin(&cid, plugin_id, cx);

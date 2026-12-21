@@ -275,9 +275,8 @@ pub struct AppView {
     pub(crate) ide_sync_seen: HashMap<String, u64>,
     /// A running IDE push / pull per IDE pane: its cancel flag.
     pub(crate) ide_sftp_runs: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    pub(crate) sql_panes: HashMap<String, (Entity<crate::sql_pane::SqlPane>, Subscription)>,
-    /// Query panes (crate::query): `sql` containers with `extra.sqlEngine = "code"`.
-    pub(crate) query_panes: HashMap<String, (Entity<crate::query::SqlPane>, Subscription)>,
+    /// SQL panes (crate::query), by container id.
+    pub(crate) sql_panes: HashMap<String, (Entity<crate::query::SqlPane>, Subscription)>,
     /// Browser panes of every workspace in this window (browser/panes.rs).
     pub(crate) browser_panes: HashMap<String, crate::browser::panes::Entry>,
     /// Plugin panes by container id, and when the plugins were last looked at (plugin/app.rs).
@@ -474,7 +473,6 @@ impl AppView {
             ide_sync_seen: HashMap::new(),
             ide_sftp_runs: HashMap::new(),
             sql_panes: HashMap::new(),
-            query_panes: HashMap::new(),
             browser_panes: HashMap::new(),
             plugins: Default::default(),
             picker_sizes: Default::default(),
@@ -1273,29 +1271,34 @@ impl AppView {
         let Some(ws) = self.state.active() else {
             return;
         };
-        let wanted: Vec<(String, bool, Option<serde_json::Value>)> = ws
+        let wanted: Vec<(String, Option<serde_json::Value>)> = ws
             .layout_tree
             .as_ref()
             .map(|t| t.leaf_ids())
             .unwrap_or_default()
             .into_iter()
-            .filter(|id| !self.sql_panes.contains_key(id) && !self.query_panes.contains_key(id))
+            .filter(|id| !self.sql_panes.contains_key(id))
             .filter_map(|id| {
                 let c = ws.container(&id)?;
-                (c.content.kind == ContentType::Sql).then(|| (id, crate::query::is_query(&c.content), c.content.extra.get("sqlState").cloned()))
+                (c.content.kind == ContentType::Sql).then(|| (id, c.content.extra.get("sqlState").cloned()))
             })
             .collect();
-        for (id, query, state) in wanted {
-            if query {
-                self.create_query_pane(id, state, window, cx);
-            } else {
-                self.create_sql_pane(id, state, window, cx);
-            }
+        for (id, state) in wanted {
+            self.create_sql_pane(id, state, window, cx);
         }
     }
 
-    /// A Query pane's view (as `create_sql_pane` for the SQL pane).
-    fn create_query_pane(&mut self, id: String, state: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A SQL pane's live view, made now if it has none (an agent drives a hidden workspace's pane).
+    pub(crate) fn sql_pane_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::query::SqlPane>> {
+        if let Some((pane, _)) = self.sql_panes.get(id) {
+            return Some(pane.clone());
+        }
+        let c = self.state.workspaces.iter().find_map(|w| w.container(id)).filter(|c| c.content.kind == ContentType::Sql)?;
+        let state = c.content.extra.get("sqlState").cloned();
+        Some(self.create_sql_pane(id.to_owned(), state, window, cx))
+    }
+
+    fn create_sql_pane(&mut self, id: String, state: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::query::SqlPane> {
         let pane = cx.new(|cx| crate::query::SqlPane::new(state.as_ref(), window, cx));
         let pid = id.clone();
         let sub = cx.subscribe(&pane, move |this, _, ev: &crate::query::SqlEvent, cx| match ev {
@@ -1308,34 +1311,6 @@ impl AppView {
                 }
             }
             crate::query::SqlEvent::Close => this.close_pane(&pid, cx),
-        });
-        self.query_panes.insert(id, (pane, sub));
-    }
-
-    /// A SQL pane's live view, made now if it has none (an agent drives a hidden workspace's pane).
-    pub(crate) fn sql_pane_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::sql_pane::SqlPane>> {
-        if let Some((pane, _)) = self.sql_panes.get(id) {
-            return Some(pane.clone());
-        }
-        // Agents drive SQL panes only; a Query pane (crate::query) is not one of them yet.
-        let c = self.state.workspaces.iter().find_map(|w| w.container(id)).filter(|c| c.content.kind == ContentType::Sql && !crate::query::is_query(&c.content))?;
-        let state = c.content.extra.get("sqlState").cloned();
-        Some(self.create_sql_pane(id.to_owned(), state, window, cx))
-    }
-
-    fn create_sql_pane(&mut self, id: String, state: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::sql_pane::SqlPane> {
-        let pane = cx.new(|cx| crate::sql_pane::SqlPane::new(state.as_ref(), window, cx));
-        let pid = id.clone();
-        let sub = cx.subscribe(&pane, move |this, _, ev: &crate::sql_pane::SqlEvent, cx| match ev {
-            crate::sql_pane::SqlEvent::State(state) => {
-                if let Some(c) = this.state.workspaces.iter_mut().find_map(|w| w.container_mut(&pid))
-                    && c.content.extra.get("sqlState") != Some(state)
-                {
-                    c.content.extra.insert("sqlState".into(), state.clone());
-                    this.changed(cx);
-                }
-            }
-            crate::sql_pane::SqlEvent::Close => this.close_pane(&pid, cx),
         });
         self.sql_panes.insert(id, (pane.clone(), sub));
         pane
@@ -1551,16 +1526,6 @@ impl AppView {
     }
 
     /// Fill an empty container: a local shell, or the SSH picker.
-    /// "Query" in an empty container: a SQL container the Query pane (crate::query) shows.
-    pub(crate) fn fill_query(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.fill_container(id, ContentType::Sql, cx);
-        if let Some(c) = self.state.active_mut().and_then(|w| w.container_mut(id)) {
-            c.content.label = Some("Query".into());
-            c.content.set_extra_str(crate::query::ENGINE_KEY, Some(crate::query::ENGINE.into()));
-        }
-        self.changed(cx);
-    }
-
     pub(crate) fn fill_container(&mut self, id: &str, kind: ContentType, cx: &mut Context<Self>) {
         let Some(ws) = self.state.active_mut() else {
             return;
@@ -1699,13 +1664,7 @@ impl AppView {
         {
             return;
         }
-        if let Some((query, _)) = self.query_panes.get(id)
-            && !query.update(cx, |p, cx| p.request_close(cx))
-        {
-            return;
-        }
         self.sql_panes.remove(id);
-        self.query_panes.remove(id);
         if self.collapsed_ui.preview.as_deref() == Some(id) {
             self.close_preview(cx);
         }

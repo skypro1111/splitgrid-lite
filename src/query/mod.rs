@@ -1,10 +1,9 @@
-//! The Query pane: a second SQL pane, built next to the SQL pane (`crate::sql_pane`, which stays as it is), and
-//! moving to the Code pane's editor, an explorer-style schema tree, VS Code's look and a new result grid (see
-//! `docs/sql-rewrite.md`). It shares the SQL pane's saved connections, sessions, run queue, plans and state
-//! format; saved as a `sql` container with `extra.sqlEngine = "code"`.
+//! The SQL pane (every `sql` container; the old pane it was built beside is gone, see `docs/sql-rewrite.md`), on
+//! the Code pane's editor, an explorer-style schema tree, VS Code's look and its own result grid. Agents drive it
+//! through `agent::sql_cmd` (`sg-sql`). Containers made while both panes existed carry `extra.sqlEngine = "code"`,
+//! which nothing reads any more.
 //!
-//! Started as a copy of the SQL pane:
-//! The SQL pane (SqlWorkbench in the Electron app), behaving like DataGrip: a
+//! Like SqlWorkbench in the Electron app, it behaves like DataGrip: a
 //! schema tree on the left; on the right the console (top) and the results
 //! (bottom). ⌘↩ runs the statement at the caret (or the selection), ⇧⌘↩ the
 //! whole script; each run opens a result tab, editable when it is a plain
@@ -22,11 +21,11 @@ pub mod grid;
 mod completion;
 mod dialog;
 mod explorer;
-pub(crate) use crate::sql_pane::plan;
-pub(crate) use crate::sql_pane::run;
-pub(crate) use crate::sql_pane::session;
-pub(crate) use crate::sql_pane::state;
-pub(crate) use crate::sql_pane::store;
+pub(crate) mod plan;
+pub(crate) mod run;
+pub(crate) mod session;
+pub(crate) mod state;
+pub(crate) mod store;
 mod tree;
 mod tree_view;
 mod ui;
@@ -1373,20 +1372,6 @@ fn first_line(sql: &str, max: usize) -> String {
         out.push('…');
     }
     out
-}
-
-/// The container key that marks a `sql` container as a Query pane, and its value.
-pub const ENGINE_KEY: &str = "sqlEngine";
-pub const ENGINE: &str = "code";
-
-/// Whether a `sql` container is a Query pane (the Electron app, which doesn't know the key, opens it as its SQL pane).
-pub fn is_query(content: &crate::model::workspace::ContainerContent) -> bool {
-    content.extra_str(ENGINE_KEY).as_deref() == Some(ENGINE)
-}
-
-/// Whether the pane picker offers "Query" (beside the pane it is built next to): yes, unless `SPLITGRID_DEBUG_QUERY_PANE=0`.
-pub fn offered() -> bool {
-    std::env::var("SPLITGRID_DEBUG_QUERY_PANE").map_or(true, |v| v != "0")
 }
 
 #[cfg(test)]

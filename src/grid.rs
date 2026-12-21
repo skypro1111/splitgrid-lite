@@ -390,8 +390,7 @@ impl AppView {
             ContentType::SshConnect => ("Connect over SSH".into(), true, String::new(), None),
             ContentType::Ide => (content.label.clone().unwrap_or_else(|| "IDE".into()).into(), true, String::new(), None),
             ContentType::Sql => {
-                let title = self.sql_panes.get(id).map(|(p, _)| p.read(cx).title());
-                let title = title.or_else(|| self.query_panes.get(id).map(|(p, _)| p.read(cx).title())).unwrap_or_else(|| "SQL".into());
+                let title = self.sql_panes.get(id).map(|(p, _)| p.read(cx).title()).unwrap_or_else(|| "SQL".into());
                 (title.into(), true, String::new(), None)
             }
             ContentType::Browser => {
@@ -577,7 +576,6 @@ impl AppView {
             },
             (ContentType::Sql, _) => match self.sql_panes.get(id) {
                 Some((pane, _)) => pane.clone().into_any_element(),
-                None if let Some((pane, _)) = self.query_panes.get(id) => pane.clone().into_any_element(),
                 None => div().into_any_element(),
             },
             (ContentType::Browser, _) => match self.browser_panes.get(id) {
