@@ -481,6 +481,16 @@ fn antigravity_other_goes_to_write_in() {
 }
 
 #[test]
+fn antigravity_answers_only_into_its_question_dialog() {
+    let dialog = "Question\n────\n\nQuestion 1/2: Color?\n\n> 1. Red\n  2. Blue\n  3. Write-in...\n\n  ↑/↓ Navigate · → Next · enter Select · esc Skip";
+    assert!(antigravity_question_shows(dialog, 2));
+    assert!(!antigravity_question_shows(dialog, 1), "another question's dialog");
+    assert!(!antigravity_question_shows(&dialog.replace("Question 1/2", "Question 2/2"), 2), "already half answered");
+    assert!(!antigravity_question_shows("Run command?\n> 1. Allow once\n  2. Deny", 1), "a permission prompt");
+    assert!(!antigravity_question_shows("", 1));
+}
+
+#[test]
 fn spawn_parses_without_a_session_and_is_gated() {
     let ok = parse_cmd(&json!({ "t": "cmd", "id": "k1", "sessionId": "", "action": "spawn", "workspaceId": "w1", "launcher": "ccc" })).unwrap();
     assert_eq!(ok, Cmd { id: "k1".into(), session_id: String::new(), action: Action::Spawn { workspace_id: "w1".into(), launcher: "ccc".into() } });

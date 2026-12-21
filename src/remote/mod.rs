@@ -818,7 +818,14 @@ impl AppView {
             Action::Answer { answers, .. } => {
                 let pane = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.as_str()).unwrap_or_default();
                 let call = self.attention.activity(pane).and_then(|a| a.pending.as_ref()).ok_or("stale_pending")?;
-                if s["agent"] == "antigravity" { messages::antigravity_answer_steps(call, answers) } else { messages::answer_steps(call, answers) }
+                if s["agent"] != "antigravity" {
+                    return messages::answer_steps(call, answers);
+                }
+                let screen = self.panes.get(pane).map(|p| p.view.read(cx).screen_text()).unwrap_or_default();
+                if !messages::antigravity_question_shows(&screen, answers.len()) {
+                    return Err("stale_pending");
+                }
+                messages::antigravity_answer_steps(call, answers)
             }
             _ => Err("unknown_action"),
         }

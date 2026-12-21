@@ -943,6 +943,14 @@ pub fn antigravity_answer_steps(call: &activity::Pending, answers: &[Answer]) ->
     Ok(steps)
 }
 
+/// Whether Antigravity's question dialog for `questions` questions shows, unanswered, on `screen` (the pane's
+/// visible text): a line `Question 1/<questions>: …`. Checked before an answer is typed, so its digits never reach
+/// another dialog (a permission prompt) that took the pane's place since the pending was published.
+pub fn antigravity_question_shows(screen: &str, questions: usize) -> bool {
+    let head = format!("Question 1/{questions}:");
+    screen.lines().any(|l| l.trim_start().starts_with(&head))
+}
+
 /// Whether a command for a pending may run: Claude Code's permissions and questions, Antigravity's questions; the
 /// session waits on a pending of the command's kind whose key is the command's.
 pub fn pending_matches(agent: &str, state: &str, pending: &Value, action: &Action) -> Result<(), &'static str> {
