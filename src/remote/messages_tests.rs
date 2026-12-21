@@ -363,7 +363,9 @@ fn commands_for_a_pending_must_match_it() {
     assert_eq!(pending_matches("claude", "waiting", &perm, &approve), Ok(()));
     assert_eq!(pending_matches("claude", "waiting", &question, &answer), Ok(()));
     assert_eq!(pending_matches("codex", "waiting", &perm, &approve), Err("unsupported_agent"));
-    assert_eq!(pending_matches("antigravity", "waiting", &perm, &approve), Err("unsupported_agent"));
+    assert_eq!(pending_matches("antigravity", "waiting", &perm, &approve), Err("unsupported_agent"), "its permissions: not yet");
+    assert_eq!(pending_matches("antigravity", "waiting", &question, &answer), Ok(()));
+    assert_eq!(pending_matches("codex", "waiting", &question, &answer), Err("unsupported_agent"));
     assert_eq!(pending_matches("claude", "working", &perm, &approve), Err("stale_pending"));
     assert_eq!(pending_matches("claude", "waiting", &Value::Null, &approve), Err("stale_pending"));
     assert_eq!(pending_matches("claude", "waiting", &question, &approve), Err("stale_pending"), "a digit into a question");
@@ -451,6 +453,31 @@ fn two_questions_end_with_the_review_step() {
     assert_eq!(answer_steps(&call, &[pick(&[2]), pick(&[1])]), Ok(want));
     let call = ask(json!([question(2, false), question(2, false)]));
     assert_eq!(answer_steps(&call, &[other("x"), pick(&[1])]), Ok(vec![b"3".to_vec(), b"x".to_vec(), b"\r".to_vec(), b"1".to_vec(), b"1".to_vec()]));
+}
+
+const UP_KEY: &[u8] = b"\x1b[A";
+
+#[test]
+fn antigravity_picks_by_digit_with_no_review_step() {
+    // Single choices: the digit picks and moves on (the last one submits); a multiple choice toggles, ctrl-m.
+    let call = ask(json!([question(3, false), question(2, true), question(2, false)]));
+    let want = vec![b"2".to_vec(), b"1".to_vec(), b"2".to_vec(), b"\r".to_vec(), b"1".to_vec()];
+    assert_eq!(antigravity_answer_steps(&call, &[pick(&[2]), pick(&[1, 2]), pick(&[1])]), Ok(want));
+    // The same checks as Claude Code's.
+    assert_eq!(antigravity_answer_steps(&call, &[pick(&[4]), pick(&[1]), pick(&[1])]), Err("bad_answer"));
+    assert_eq!(antigravity_answer_steps(&call, &[pick(&[1]), other("x"), pick(&[1])]), Err("bad_answer"), "no other on a multiple choice");
+    assert_eq!(antigravity_answer_steps(&call, &[pick(&[1])]), Err("bad_answer"), "one answer per question");
+}
+
+#[test]
+fn antigravity_other_goes_to_write_in() {
+    // Up to the first row wherever the cursor is, Down past the options to "Write-in…", ctrl-m, the text, ctrl-m.
+    let call = ask(json!([question(3, false)]));
+    let mut want = vec![UP_KEY.to_vec(); 3];
+    want.extend(vec![DOWN_KEY.to_vec(); 3]);
+    want.extend([b"\r".to_vec(), b"teal ok".to_vec(), b"\r".to_vec()]);
+    assert_eq!(antigravity_answer_steps(&call, &[other(" teal ok\n")]), Ok(want));
+    assert_eq!(antigravity_answer_steps(&call, &[other(" ")]), Err("bad_answer"));
 }
 
 #[test]

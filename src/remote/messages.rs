@@ -99,8 +99,8 @@ pub fn state_name(state: State, current: bool) -> &'static str {
     }
 }
 
-/// What a waiting agent waits on; null unless it waits (a tool call in flight is not a wait). A Claude Code
-/// session's (`claude`) also carries `key` ([`pending_key`]) and, for a permission, `options`: the dialog's
+/// What a waiting agent waits on; null unless it waits (a tool call in flight is not a wait). One the phone can
+/// answer (`claude`: a Claude Code session's, an Antigravity session's question) also carries `key` ([`pending_key`]) and, for a permission, `options`: the dialog's
 /// numbered choices as read from the pane's screen ([`permission_options`]; none: omitted).
 pub fn pending(state: &str, call: Option<&activity::Pending>, detail: Option<&str>, claude: Option<&[(u32, String)]>) -> Value {
     let mut p = pending_plain(state, call, detail);
@@ -824,7 +824,8 @@ pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
     }
 }
 
-/// Down arrow, as a terminal sends it; ctrl-m submits.
+/// Up and Down arrows, as a terminal sends them; ctrl-m submits.
+const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
 const ENTER: &[u8] = b"\r";
 /// The most text typed for "Type something else".
@@ -853,18 +854,17 @@ pub fn other_text(text: &str) -> String {
     clean[..end].trim().to_owned()
 }
 
-/// What `answer` types into Claude Code's (v2.1) question dialog for `call` (an `AskUserQuestion`), one step per
-/// key, as remote/PROTOCOL.md describes: a single choice is its digit; "other" is the digit after the last option,
-/// the text, ctrl-m; a multiple choice toggles each digit, goes Down × (options + 1) to "Next"/"Submit" and
-/// presses ctrl-m; with more than one question, `1` submits the review. Err("bad_answer") when the answers don't
-/// fit the questions.
-pub fn answer_steps(call: &activity::Pending, answers: &[Answer]) -> Result<Vec<Vec<u8>>, &'static str> {
+/// The questions of `call` (an `AskUserQuestion`) with their option counts, multiple choice flags and the answers
+/// checked against them: a multiple choice has distinct picks in range and no "other"; a single choice one pick in
+/// range or, if one more row fits a digit, an "other" text (as [`other_text`] types it, not empty). At most
+/// [`OPTIONS_MAX`] options. Err("bad_answer") when the answers don't fit the questions.
+fn checked_answers<'a>(call: &activity::Pending, answers: &'a [Answer]) -> Result<Vec<(usize, bool, &'a Answer)>, &'static str> {
     const BAD: &str = "bad_answer";
     let questions: Vec<&Value> = call.tool_input.get("questions").and_then(Value::as_array).map(|q| q.iter().collect()).unwrap_or_default();
     if questions.is_empty() || questions.len() != answers.len() {
         return Err(BAD);
     }
-    let mut steps = Vec::new();
+    let mut out = Vec::new();
     for (q, a) in questions.iter().zip(answers) {
         let n = q.get("options").and_then(Value::as_array).map_or(0, Vec::len);
         if n > OPTIONS_MAX {
@@ -872,42 +872,81 @@ pub fn answer_steps(call: &activity::Pending, answers: &[Answer]) -> Result<Vec<
         }
         let in_range = |p: &u32| (1..=n as u32).contains(p);
         let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
-        if multi {
+        let fits = if multi {
             let mut seen = a.picks.clone();
             seen.sort_unstable();
             seen.dedup();
-            if a.picks.is_empty() || a.other.is_some() || seen.len() != a.picks.len() || !a.picks.iter().all(in_range) {
-                return Err(BAD);
+            !a.picks.is_empty() && a.other.is_none() && seen.len() == a.picks.len() && a.picks.iter().all(in_range)
+        } else {
+            match (a.picks.as_slice(), &a.other) {
+                ([p], None) => in_range(p),
+                ([], Some(text)) => !other_text(text).is_empty() && n < OPTIONS_MAX,
+                _ => false,
             }
+        };
+        if !fits {
+            return Err(BAD);
+        }
+        out.push((n, multi, a));
+    }
+    Ok(out)
+}
+
+/// What `answer` types into Claude Code's (v2.1) question dialog for `call` (an `AskUserQuestion`), one step per
+/// key, as remote/PROTOCOL.md describes: a single choice is its digit; "other" is the digit after the last option,
+/// the text, ctrl-m; a multiple choice toggles each digit, goes Down × (options + 1) to "Next"/"Submit" and
+/// presses ctrl-m; with more than one question, `1` submits the review. Err("bad_answer") when the answers don't
+/// fit the questions ([`checked_answers`]).
+pub fn answer_steps(call: &activity::Pending, answers: &[Answer]) -> Result<Vec<Vec<u8>>, &'static str> {
+    let checked = checked_answers(call, answers)?;
+    let mut steps = Vec::new();
+    for &(n, multi, a) in &checked {
+        if multi {
             steps.extend(a.picks.iter().map(|p| digit(*p)));
             steps.extend(std::iter::repeat_n(DOWN.to_vec(), n + 1));
             steps.push(ENTER.to_vec());
+        } else if let Some(text) = &a.other {
+            steps.push(digit(n as u32 + 1));
+            steps.push(other_text(text).into_bytes());
+            steps.push(ENTER.to_vec());
         } else {
-            match (a.picks.as_slice(), &a.other) {
-                ([p], None) if in_range(p) => steps.push(digit(*p)),
-                ([], Some(text)) => {
-                    let text = other_text(text);
-                    if text.is_empty() || n + 1 > OPTIONS_MAX {
-                        return Err(BAD);
-                    }
-                    steps.push(digit(n as u32 + 1));
-                    steps.push(text.into_bytes());
-                    steps.push(ENTER.to_vec());
-                }
-                _ => return Err(BAD),
-            }
+            steps.push(digit(a.picks[0]));
         }
     }
-    if questions.len() > 1 {
+    if checked.len() > 1 {
         steps.push(digit(1));
     }
     Ok(steps)
 }
 
-/// Whether a command for a pending may run: Claude Code only, the session waits on a pending of the command's
-/// kind whose key is the command's.
+/// What `answer` types into Antigravity's question dialog (an `ask_question`, as `AskUserQuestion`), one step per
+/// key: a single choice is its digit (it picks and moves on; on the last question it submits them all); "other" is
+/// Up × options (to the first row, wherever the cursor is), Down × options to "Write-in…", ctrl-m, the text,
+/// ctrl-m (moves on, or submits); a multiple choice toggles each digit and presses ctrl-m (moves on, or submits).
+/// There is no review step. Err("bad_answer") as for [`answer_steps`].
+pub fn antigravity_answer_steps(call: &activity::Pending, answers: &[Answer]) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut steps = Vec::new();
+    for (n, multi, a) in checked_answers(call, answers)? {
+        if multi {
+            steps.extend(a.picks.iter().map(|p| digit(*p)));
+            steps.push(ENTER.to_vec());
+        } else if let Some(text) = &a.other {
+            steps.extend(std::iter::repeat_n(UP.to_vec(), n));
+            steps.extend(std::iter::repeat_n(DOWN.to_vec(), n));
+            steps.push(ENTER.to_vec());
+            steps.push(other_text(text).into_bytes());
+            steps.push(ENTER.to_vec());
+        } else {
+            steps.push(digit(a.picks[0]));
+        }
+    }
+    Ok(steps)
+}
+
+/// Whether a command for a pending may run: Claude Code's permissions and questions, Antigravity's questions; the
+/// session waits on a pending of the command's kind whose key is the command's.
 pub fn pending_matches(agent: &str, state: &str, pending: &Value, action: &Action) -> Result<(), &'static str> {
-    if agent != "claude" {
+    if !(agent == "claude" || (agent == "antigravity" && matches!(action, Action::Answer { .. }))) {
         return Err("unsupported_agent");
     }
     let kind = match action {

@@ -153,11 +153,12 @@ fn last_tool_call(transcript: &Path, home: &Path) -> Option<(String, Value)> {
     })
 }
 
-/// `ask_question` arguments in AskUserQuestion's shape (options as labels).
+/// `ask_question` arguments in AskUserQuestion's shape (options as labels, `is_multi_select` as `multiSelect`).
 fn question_input(args: &Value) -> Value {
     let question = |q: &Value| {
         let options: Vec<Value> = q.get("options").and_then(Value::as_array).map(|o| o.iter().filter_map(Value::as_str).map(|l| json!({ "label": l })).collect()).unwrap_or_default();
-        json!({ "question": q.get("question").cloned().unwrap_or(Value::Null), "options": options })
+        let multi = q.get("is_multi_select").and_then(Value::as_bool).unwrap_or(false);
+        json!({ "question": q.get("question").cloned().unwrap_or(Value::Null), "options": options, "multiSelect": multi })
     };
     json!({ "questions": args.get("questions").and_then(Value::as_array).map(|qs| qs.iter().map(question).collect::<Vec<_>>()).unwrap_or_default() })
 }
@@ -267,15 +268,17 @@ mod tests {
     #[test]
     fn a_question_waits_on_the_user_until_answered() {
         use crate::agent::activity::{State, apply, hook_event};
-        let call = json!({ "toolCall": { "name": "ask_question", "args": { "questions": [{ "question": "Red or blue?", "options": ["Red", "Blue"] }] } } });
+        let questions = json!([{ "question": "Red or blue?", "options": ["Red", "Blue"] }, { "question": "Pets?", "options": ["Cat"], "is_multi_select": true }]);
+        let call = json!({ "toolCall": { "name": "ask_question", "args": { "questions": questions } } });
         let (e, p) = norm(&with(base("PreToolUse"), call.clone())).unwrap();
         assert_eq!((e, p["hook_event_name"].as_str(), p["tool_name"].as_str()), ("tool", Some("PreToolUse"), Some("AskUserQuestion")));
         assert_eq!(p["tool_input"]["questions"][0]["options"][1]["label"], "Blue");
+        assert_eq!((p["tool_input"]["questions"][0]["multiSelect"].as_bool(), p["tool_input"]["questions"][1]["multiSelect"].as_bool()), (Some(false), Some(true)));
 
         let prompt = norm(&with(base("PreInvocation"), json!({ "invocationNum": 0 }))).unwrap().1;
         let w = apply(None, hook_event("prompt").unwrap(), &prompt, 1).unwrap().next;
         let step = apply(Some(&w), hook_event(e).unwrap(), &p, 2).unwrap();
-        assert_eq!(step.emit, Some((State::Waiting, Some("Red or blue? Red / Blue".into()))));
+        assert_eq!(step.emit, Some((State::Waiting, Some("Red or blue? Red / Blue (+1 more)".into()))));
         // The CLI's state meanwhile shows no approval: still waiting on the answer.
         let idle_state = json!({ "agent_state": "tool_use", "conversation_id": "c1" });
         let (e2, p2) = norm(&idle_state).unwrap();

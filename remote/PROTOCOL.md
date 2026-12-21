@@ -103,7 +103,8 @@ type Pending =
                                      options: { label: string; description?: string }[] }[] }
   | { kind: "permission"; tool: string; summary: string;      // e.g. "Bash: rm -rf build"
       options?: { n: number; label: string }[] };              // the dialog's numbered choices, read from the pane
-// Both kinds carry `key: string` (Claude Code only): a fingerprint of what is asked, echoed by `answer`/`permission`.
+// `key: string`, a fingerprint of what is asked echoed by `answer`/`permission`, marks a pending that can be answered:
+// Claude Code's both kinds, Antigravity's questions.
 
 type Items = { t: "items"; sessionId: string; reset?: boolean; items: Item[] };  // reset: replace the backlog
 type Item = {
@@ -206,7 +207,7 @@ Lite answers every `cmd` with `cmdResult`. It refuses (`ok:false`) when the wind
 session is not one it published, or the pane is gone. `prompt` types the text into the pane and submits it;
 `interrupt` sends Esc.
 
-`permission` and `answer` (Claude Code sessions only; otherwise `unsupported_agent`) need the session to be
+`permission` (Claude Code sessions only) and `answer` (Claude Code and Antigravity sessions) need the session to be
 waiting with a `pending` whose `key` equals the command's (else `stale_pending`), and valid numbers (else
 `bad_answer`). Lite then types into the pane what a person would, with ~120 ms between keys (Claude Code v2.1
 dialogs):
@@ -216,6 +217,10 @@ dialogs):
   Multiple choice, ≥1 picks → each digit (toggles; the cursor stays on the first row), then Down × (options + 1)
   to the "Next"/"Submit" row, ctrl-m. With more than one question a review step follows: `1` (Submit answers).
   At most 9 options per question.
+- `answer` to Antigravity (its `ask_question` dialog), per question: single choice → its digit (picks and moves on;
+  on the last question it submits them all); `other` → Up × options, Down × options to "Write-in…", ctrl-m, the
+  text, ctrl-m; multiple choice → each digit (toggles), ctrl-m. No review step.
+Other agents get `unsupported_agent`.
 `spawn` (no session; `sessionId` is empty) opens a new terminal pane in workspace `workspaceId` of the window,
 in the workspace's working directory, and runs `launcher` there as the shell's first command. `launcher` must
 equal the `cmd` of one of the window's `hello.launchers` (else `unknown_launcher`; arguments are never taken from

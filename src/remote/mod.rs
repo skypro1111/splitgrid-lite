@@ -530,7 +530,9 @@ impl AppView {
                         Some(p) if asks_permission => messages::permission_options(&p.view.read(cx).screen_text()),
                         _ => Vec::new(),
                     };
-                    let pending = messages::pending(state, call, detail, claude.then_some(options.as_slice()));
+                    // Antigravity's questions can be answered from the phone too, its permissions not (yet).
+                    let keyed = claude || (k.agent == "antigravity" && call.is_some_and(|c| c.tool_name == "AskUserQuestion"));
+                    let pending = messages::pending(state, call, detail, keyed.then_some(options.as_slice()));
                     let mut s = messages::session(&SessionInfo {
                         id: id.clone(),
                         pane_id: c.id.clone(),
@@ -816,7 +818,7 @@ impl AppView {
             Action::Answer { answers, .. } => {
                 let pane = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.as_str()).unwrap_or_default();
                 let call = self.attention.activity(pane).and_then(|a| a.pending.as_ref()).ok_or("stale_pending")?;
-                messages::answer_steps(call, answers)
+                if s["agent"] == "antigravity" { messages::antigravity_answer_steps(call, answers) } else { messages::answer_steps(call, answers) }
             }
             _ => Err("unknown_action"),
         }

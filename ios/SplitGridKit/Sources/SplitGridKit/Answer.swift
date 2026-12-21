@@ -25,7 +25,7 @@ public func emptyForm(_ n: Int) -> [QuestionForm] { Array(repeating: QuestionFor
 
 public func canTypeOther(_ q: Question) -> Bool { !q.multi && q.options.count < maxOptions }
 
-/// Whether this pending can be answered from here: Claude Code (it has a `key`), and every option reachable by a digit.
+/// Whether this pending can be answered from here: Lite sent a `key` (Claude Code's, Antigravity's questions), and every option reachable by a digit.
 public func answerable(_ p: Pending) -> Bool {
     guard p.key != nil else { return false }
     switch p {
