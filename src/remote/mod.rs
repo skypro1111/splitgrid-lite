@@ -822,7 +822,7 @@ impl AppView {
                     return messages::answer_steps(call, answers);
                 }
                 let screen = self.panes.get(pane).map(|p| p.view.read(cx).screen_text()).unwrap_or_default();
-                if !messages::antigravity_question_shows(&screen, answers.len()) {
+                if !messages::antigravity_question_shows(&screen, call) {
                     return Err("stale_pending");
                 }
                 messages::antigravity_answer_steps(call, answers)

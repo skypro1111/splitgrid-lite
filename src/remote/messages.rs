@@ -943,12 +943,24 @@ pub fn antigravity_answer_steps(call: &activity::Pending, answers: &[Answer]) ->
     Ok(steps)
 }
 
-/// Whether Antigravity's question dialog for `questions` questions shows, unanswered, on `screen` (the pane's
-/// visible text): a line `Question 1/<questions>: …`. Checked before an answer is typed, so its digits never reach
-/// another dialog (a permission prompt) that took the pane's place since the pending was published.
-pub fn antigravity_question_shows(screen: &str, questions: usize) -> bool {
-    let head = format!("Question 1/{questions}:");
-    screen.lines().any(|l| l.trim_start().starts_with(&head))
+/// Whether Antigravity's question dialog for `call` (as `AskUserQuestion`) shows, unanswered, at the bottom of
+/// `screen` (the pane's visible text): its last `Question <i>/<n>:` line is `Question 1/<questions>: <the first
+/// question>` and is followed by the dialog's footer (`… Navigate … esc Skip`), with at most the status line under
+/// that. Checked before an answer is typed, so its digits never reach another dialog (a permission prompt), nor
+/// count on text of the same shape higher up in the agent's output.
+pub fn antigravity_question_shows(screen: &str, call: &activity::Pending) -> bool {
+    let questions = call.tool_input.get("questions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let Some(first) = questions.first().and_then(|q| q.get("question")).and_then(Value::as_str) else { return false };
+    let lines: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+    let Some(head) = lines.iter().rposition(|l| l.starts_with("Question ") && l.split_once(':').is_some_and(|(h, _)| h[9..].contains('/'))) else {
+        return false;
+    };
+    // The header wraps with the pane's width: compare what fits on its line.
+    let want = format!("Question 1/{}: {}", questions.len(), first.trim());
+    let shown = lines[head];
+    let header_ok = shown.len() > want.find(": ").map_or(0, |i| i + 2) && want.starts_with(shown);
+    let footer = lines[head..].iter().rposition(|l| l.contains("Navigate") && l.ends_with("esc Skip"));
+    header_ok && footer.is_some_and(|f| lines.len() - (head + f) <= 3)
 }
 
 /// Whether a command for a pending may run: Claude Code's permissions and questions, Antigravity's questions; the

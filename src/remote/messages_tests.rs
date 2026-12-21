@@ -482,12 +482,24 @@ fn antigravity_other_goes_to_write_in() {
 
 #[test]
 fn antigravity_answers_only_into_its_question_dialog() {
-    let dialog = "Question\n────\n\nQuestion 1/2: Color?\n\n> 1. Red\n  2. Blue\n  3. Write-in...\n\n  ↑/↓ Navigate · → Next · enter Select · esc Skip";
-    assert!(antigravity_question_shows(dialog, 2));
-    assert!(!antigravity_question_shows(dialog, 1), "another question's dialog");
-    assert!(!antigravity_question_shows(&dialog.replace("Question 1/2", "Question 2/2"), 2), "already half answered");
-    assert!(!antigravity_question_shows("Run command?\n> 1. Allow once\n  2. Deny", 1), "a permission prompt");
-    assert!(!antigravity_question_shows("", 1));
+    let call = ask(json!([{ "question": "Color?", "options": [{ "label": "Red" }, { "label": "Blue" }] }, question(2, true)]));
+    let status = "Gemini Neon | effort: Low | ctx: 12.7k/1.05M tok (3.5%)";
+    let dialog = format!(
+        "Question\n────\n\nQuestion 1/2: Color?\n\n> 1. Red\n  2. Blue\n  3. Write-in...\n\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\n{status}\n"
+    );
+    assert!(antigravity_question_shows(&dialog, &call));
+    assert!(!antigravity_question_shows(&dialog.replace("Color?", "Size?"), &call), "another question");
+    assert!(!antigravity_question_shows(&dialog.replace("1/2", "1/3"), &call), "another dialog");
+    assert!(!antigravity_question_shows(&dialog.replace("Question 1/2", "Question 2/2"), &call), "already half answered");
+    // The same text higher up, under it a permission prompt.
+    let prompt = format!("{dialog}\nRun command?\n> 1. Allow once\n  2. Deny\n\n  ↑/↓ Navigate · enter Confirm\n{status}");
+    assert!(!antigravity_question_shows(&prompt, &call));
+    assert!(!antigravity_question_shows("", &call));
+    // A header cut by the pane's width still matches.
+    let long = ask(json!([{ "question": "Which auth mode do we build for the annotators?", "options": [{ "label": "A" }] }]));
+    let wrapped = format!("Question 1/1: Which auth mode do we\nbuild for the annotators?\n\n> 1. A\n  2. Write-in...\n\n  ↑/↓ Navigate · enter Select · esc Skip\n{status}");
+    assert!(antigravity_question_shows(&wrapped, &long));
+    assert!(!antigravity_question_shows(&wrapped.replace("Which auth mode do we", ""), &long), "a header with no question");
 }
 
 #[test]

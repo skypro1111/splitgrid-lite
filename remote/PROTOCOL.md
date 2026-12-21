@@ -220,7 +220,7 @@ dialogs):
 - `answer` to Antigravity (its `ask_question` dialog), per question: single choice → its digit (picks and moves on;
   on the last question it submits them all); `other` → Up × options, Down × options to "Write-in…", ctrl-m, the
   text, ctrl-m; multiple choice → each digit (toggles), ctrl-m. No review step. Only while the pane shows the
-  dialog's first question (`Question 1/<n>:`), else `stale_pending`.
+  dialog's first question at its bottom (`Question 1/<n>: <question>` above its footer), else `stale_pending`.
 Other agents get `unsupported_agent`.
 `spawn` (no session; `sessionId` is empty) opens a new terminal pane in workspace `workspaceId` of the window,
 in the workspace's working directory, and runs `launcher` there as the shell's first command. `launcher` must
