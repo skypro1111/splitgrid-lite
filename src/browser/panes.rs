@@ -162,7 +162,6 @@ impl AppView {
                 .values()
                 .filter_map(|(p, _)| p.read(cx).menu_cover()),
         );
-        open.extend(self.code_panes.values().filter_map(|(p, _)| p.read(cx).menu_cover()));
         for (p, _) in self.sql_panes.values() {
             open.extend(p.read(cx).menu_covers(cx));
         }

@@ -1,9 +1,13 @@
-# Code pane: a second IDE with our own editor and a richer explorer
+# Code pane: the IDE pane rebuilt with our own editor and a richer explorer
 
-**The existing IDE pane (`src/ide/`) stays as it is.** The user decided this on 2026-12-15. The new pane is built
-next to it in `src/code/` and offered as a separate choice ("Code") in the pane picker. It is saved as an `ide`
-container with `extra.ideEngine = "code"`, so the Electron app (which shares the workspace files) opens it as its
-ordinary IDE, and Lite shows the new pane. Its state JSON has the same shape as `IdeState`.
+The Code pane was built in `src/code/` next to the old IDE pane (`src/ide/`, kept as it was by the user's decision
+of 2026-12-15) and offered as "Code" in the pane picker. On 2026-12-21 the user asked to keep only the new pane:
+the old IDE pane is gone, every `ide` container opens in the Code pane (the picker has one "IDE" entry), and the
+workspace's SFTP sync (tree Push / Pull, synced files in green) is wired to it. `src/ide/` keeps only what is
+shared: `IdeState`, file languages, the editor font, and comment / duplicate for the SFTP pane's remote editor.
+
+Containers stay `ide` with the same `ideState`, so the Electron app keeps opening them as its IDE. Those made as
+"Code" carry `extra.ideEngine = "code"`, which Lite no longer reads.
 
 Inspired by [rscode](https://github.com/rokartur/rscode) (VS Code ported to GPUI, Apache-2.0): we take its split
 of plain-data models from GPUI views, and VS Code's behaviour as the reference. We do not copy its code. It
@@ -16,7 +20,7 @@ work and multi-selection, inline create plus drag-and-drop, natural sort plus fi
 
 ## Rules that hold throughout
 
-- **The large-file rules stay** (`src/ide/mod.rs`, commit f8d42e7). Files over 512 KB load off the UI thread.
+- **The large-file rules stay** (from the old `src/ide/mod.rs`, commit f8d42e7; now in `src/code/pane.rs`). Files over 512 KB load off the UI thread.
   Files over 2 MB, or with a line over 4,000 characters, open without soft wrap. Files over 16 MB open as plain
   text, with no tree-sitter. A line over 100,000 characters makes the file read-only. Files over 50 MB don't
   open. The new editor must also keep per-frame and per-keystroke work proportional to the visible lines. Find,

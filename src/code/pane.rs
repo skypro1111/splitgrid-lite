@@ -1,10 +1,7 @@
-//! The Code pane: a second IDE pane, built next to the IDE pane (`crate::ide`, which stays as it is). It starts as a
-//! copy of the IDE pane and moves to our own explorer (`super::explorer`) and editor (`sg-editor`); see
-//! `docs/ide-rewrite.md`. Saved as an `ide` container with `extra.ideEngine = "code"`, its state has the shape of
-//! `IdeState`.
-
-// The SFTP parts are not wired to the workspace's sync yet (docs/ide-rewrite.md).
-#![allow(dead_code)]
+//! The IDE pane (every `ide` container; the old pane it started as a copy of is gone, see `docs/ide-rewrite.md`):
+//! our own explorer (`super::explorer`) and editor (`sg-editor`). Its state has the shape of `IdeState`, the
+//! Electron app's IDEContainerState. Containers made while both panes existed carry `extra.ideEngine = "code"`,
+//! which nothing reads any more.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -142,8 +139,7 @@ fn group_digits(n: usize) -> String {
 }
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
-// The persisted state is the IDE pane's (IDEContainerState). The SFTP parts are not wired to the workspace's
-// sync yet (docs/ide-rewrite.md), hence the dead code they leave.
+// The persisted state (IDEContainerState).
 use crate::ide::{ExplorerState, IdeState, TabState};
 
 pub enum CodeEvent {

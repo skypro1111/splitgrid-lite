@@ -87,11 +87,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-=", ZoomIn, Some("Terminal")),
         KeyBinding::new("cmd--", ZoomOut, Some("Terminal")),
         KeyBinding::new("cmd-0", ZoomReset, Some("Terminal")),
-        KeyBinding::new("cmd-=", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd-+", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd-shift-=", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd--", ZoomOut, Some("Ide")),
-        KeyBinding::new("cmd-0", ZoomReset, Some("Ide")),
+        KeyBinding::new("cmd-=", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd-+", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd-shift-=", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd--", ZoomOut, Some("Code")),
+        KeyBinding::new("cmd-0", ZoomReset, Some("Code")),
         // Everywhere else (sidebar, title strip, SQL / SFTP panes, text fields):
         // the whole window's UI, like the Electron app's page zoom. The pane
         // bindings above are deeper in the context stack, so they win there.
@@ -268,9 +268,8 @@ pub struct AppView {
     /// The open Workspace Settings modal (SFTP sync, sync_settings.rs).
     pub(crate) sync_settings: Option<crate::sync_settings::SyncSettingsUi>,
     pub(crate) sftp_panes: HashMap<String, (Entity<crate::sftp_pane::SftpPane>, Subscription)>,
-    pub(crate) ide_panes: HashMap<String, (Entity<crate::ide::IdePane>, Subscription)>,
-    /// Code panes (crate::code): `ide` containers with `extra.ideEngine = "code"`.
-    pub(crate) code_panes: HashMap<String, (Entity<crate::code::CodePane>, Subscription)>,
+    /// IDE panes (crate::code, the Code pane), by container id.
+    pub(crate) ide_panes: HashMap<String, (Entity<crate::code::CodePane>, Subscription)>,
     /// The last `sftp_sync::sync_rev()` pushed to each IDE pane (push_ide_sync).
     pub(crate) ide_sync_seen: HashMap<String, u64>,
     /// A running IDE push / pull per IDE pane: its cancel flag.
@@ -469,7 +468,6 @@ impl AppView {
             // Development aid for screenshots: SPLITGRID_DEBUG_OPEN=settings, general or skills.
             sftp_panes: HashMap::new(),
             ide_panes: HashMap::new(),
-            code_panes: HashMap::new(),
             ide_sync_seen: HashMap::new(),
             ide_sftp_runs: HashMap::new(),
             sql_panes: HashMap::new(),
@@ -1189,53 +1187,7 @@ impl AppView {
             .filter(|id| !self.ide_panes.contains_key(id))
             .filter_map(|id| {
                 let c = ws.container(&id)?;
-                (c.content.kind == ContentType::Ide && !crate::code::is_code(&c.content)).then_some(())?;
-                let root = PathBuf::from(c.content.extra_str("rootPath")?);
-                let state = c.content.extra.get("ideState").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-                let zoom = ws.zoom(&id).unwrap_or_else(|| crate::theme::fonts().editor_size);
-                Some((id, root, state, zoom))
-            })
-            .collect();
-        for (id, root, state, zoom) in wanted {
-            if !root.is_dir() {
-                continue;
-            }
-            let pane = cx.new(|cx| crate::ide::IdePane::new(root, state, zoom, window, cx));
-            let pid = id.clone();
-            let sub = cx.subscribe(&pane, move |this, _, ev: &crate::ide::IdeEvent, cx| match ev {
-                crate::ide::IdeEvent::State(state) => {
-                    if let Some(c) = this.state.workspaces.iter_mut().find_map(|w| w.container_mut(&pid))
-                        && let Ok(v) = serde_json::to_value(state)
-                        && c.content.extra.get("ideState") != Some(&v)
-                    {
-                        c.content.extra.insert("ideState".into(), v);
-                        this.changed(cx);
-                    }
-                }
-                crate::ide::IdeEvent::Cursor => cx.notify(),
-                crate::ide::IdeEvent::Sftp { push, paths, root } => this.ide_sftp(&pid, *push, paths.clone(), root.clone(), cx),
-                crate::ide::IdeEvent::SftpCancel => this.ide_sftp_cancel(&pid),
-            });
-            self.ide_panes.insert(id, (pane, sub));
-        }
-        self.ensure_code_panes(window, cx);
-    }
-
-    /// Code panes of the active workspace that have no live view yet (as `ensure_ide_panes` for the IDE pane).
-    fn ensure_code_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ws) = self.state.active() else {
-            return;
-        };
-        let wanted: Vec<(String, PathBuf, crate::ide::IdeState, f32)> = ws
-            .layout_tree
-            .as_ref()
-            .map(|t| t.leaf_ids())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| !self.code_panes.contains_key(id))
-            .filter_map(|id| {
-                let c = ws.container(&id)?;
-                (c.content.kind == ContentType::Ide && crate::code::is_code(&c.content)).then_some(())?;
+                (c.content.kind == ContentType::Ide).then_some(())?;
                 let root = PathBuf::from(c.content.extra_str("rootPath")?);
                 let state = c.content.extra.get("ideState").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                 let zoom = ws.zoom(&id).unwrap_or_else(|| crate::theme::fonts().editor_size);
@@ -1259,10 +1211,10 @@ impl AppView {
                     }
                 }
                 crate::code::CodeEvent::Cursor => cx.notify(),
-                // The workspace's SFTP sync comes to the Code pane later (docs/ide-rewrite.md).
-                crate::code::CodeEvent::Sftp { .. } | crate::code::CodeEvent::SftpCancel => {}
+                crate::code::CodeEvent::Sftp { push, paths, root } => this.ide_sftp(&pid, *push, paths.clone(), root.clone(), cx),
+                crate::code::CodeEvent::SftpCancel => this.ide_sftp_cancel(&pid),
             });
-            self.code_panes.insert(id, (pane, sub));
+            self.ide_panes.insert(id, (pane, sub));
         }
     }
 
@@ -1318,10 +1270,10 @@ impl AppView {
 
     /// "IDE" in an empty container: the workspace folder, or one picked now
     /// (which becomes the workspace's folder).
-    pub(crate) fn fill_ide(&mut self, id: String, code: bool, cx: &mut Context<Self>) {
+    pub(crate) fn fill_ide(&mut self, id: String, cx: &mut Context<Self>) {
         let folder = self.state.active().and_then(|w| w.working_directory.clone()).filter(|d| std::path::Path::new(d).is_dir());
         if let Some(root) = folder {
-            self.set_ide_root(&id, root, code, cx);
+            self.set_ide_root(&id, root, cx);
             return;
         }
         let answer = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open folder".into()) });
@@ -1337,13 +1289,13 @@ impl AppView {
                 if let Some(ws) = this.state.active_mut() {
                     ws.working_directory = Some(root.clone());
                 }
-                this.set_ide_root(&id, root, code, cx);
+                this.set_ide_root(&id, root, cx);
             });
         })
         .detach();
     }
 
-    fn set_ide_root(&mut self, id: &str, root: String, code: bool, cx: &mut Context<Self>) {
+    fn set_ide_root(&mut self, id: &str, root: String, cx: &mut Context<Self>) {
         let Some(ws) = self.state.active_mut() else {
             return;
         };
@@ -1353,9 +1305,6 @@ impl AppView {
         let label = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "IDE".into());
         c.content = ContainerContent { kind: ContentType::Ide, label: Some(label), ..ContainerContent::empty() };
         c.content.set_extra_str("rootPath", Some(root));
-        if code {
-            c.content.set_extra_str(crate::code::ENGINE_KEY, Some(crate::code::ENGINE.into()));
-        }
         ws.focused_container_id = Some(id.to_owned());
         self.changed(cx);
     }
@@ -1676,7 +1625,6 @@ impl AppView {
         crate::agent::notify::withdraw([id]);
         self.sftp_panes.remove(id);
         self.ide_panes.remove(id);
-        self.code_panes.remove(id);
         if self.focus_mode.as_deref() == Some(id) {
             self.focus_mode = None;
         }
@@ -1691,7 +1639,7 @@ impl AppView {
     /// ⌘+ / ⌘− / ⌘0 from the View menu: the focused pane's font when the keyboard
     /// is in a terminal, IDE or browser pane, else the window zoom (propagated).
     fn pane_or_ui_zoom(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        let in_pane = window.context_stack().iter().any(|c| c.contains("Terminal") || c.contains("Ide") || c.contains("BrowserPane"));
+        let in_pane = window.context_stack().iter().any(|c| c.contains("Terminal") || c.contains("Code") || c.contains("BrowserPane"));
         if in_pane {
             self.zoom_focused(step, cx);
         } else {
@@ -1712,11 +1660,6 @@ impl AppView {
             let current = ide.read(cx).font_size();
             let next = step.map_or(crate::theme::fonts().editor_size, |s| (current + s).clamp(8., 28.));
             ide.update(cx, |v, cx| v.set_font_size(next, cx));
-            next
-        } else if let Some((code, _)) = self.code_panes.get(&id) {
-            let current = code.read(cx).font_size();
-            let next = step.map_or(crate::theme::fonts().editor_size, |s| (current + s).clamp(8., 28.));
-            code.update(cx, |v, cx| v.set_font_size(next, cx));
             next
         } else if let Some(entry) = self.browser_panes.get(&id) {
             let current = entry.pane.read(cx).font_size();

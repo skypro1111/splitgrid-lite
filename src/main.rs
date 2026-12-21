@@ -243,7 +243,7 @@ fn main() {
                 if let Ok(file) = std::env::var("SPLITGRID_DEBUG_IDE_FILE") {
                     state.tabs.push(ide::TabState { file_path: file, is_preview: false });
                 }
-                cx.new(|cx| ide::IdePane::new(std::path::PathBuf::from(dir), state, 13., window, cx))
+                cx.new(|cx| code::CodePane::new(std::path::PathBuf::from(dir), state, 13., window, cx))
             });
         }
         cx.activate(true);

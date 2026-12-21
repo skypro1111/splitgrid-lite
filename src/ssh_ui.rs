@@ -33,8 +33,6 @@ struct PickItem {
 #[derive(Clone)]
 enum Pick {
     Kind(ContentType),
-    /// The Code pane (crate::code): an `ide` container on our own editor.
-    Code,
     Plugin(String),
 }
 
@@ -561,9 +559,6 @@ impl AppView {
         .into_iter()
         .map(|(key, label, glyph, color, kind)| PickItem { key: key.into(), label: label.into(), glyph: glyph.into(), color, pick: Pick::Kind(kind) })
         .collect();
-        if crate::code::offered() {
-            items.insert(3, PickItem { key: "code".into(), label: "Code".into(), glyph: "{ }".into(), color: ACCENT_YELLOW, pick: Pick::Code });
-        }
         if let Some(registry) = crate::plugin::registry(cx) {
             items.extend(registry.enabled_plugins().map(|m| PickItem {
                 key: format!("plugin-{}", m.id).into(),
@@ -617,8 +612,7 @@ impl AppView {
                 .cursor_pointer()
                 .hover(move |d| d.border_color(color))
                 .on_click(cx.listener(move |this, _, _, cx| match &pick {
-                    Pick::Kind(ContentType::Ide) => this.fill_ide(cid.clone(), false, cx),
-                    Pick::Code => this.fill_ide(cid.clone(), true, cx),
+                    Pick::Kind(ContentType::Ide) => this.fill_ide(cid.clone(), cx),
                     Pick::Kind(kind) => this.fill_container(&cid, *kind, cx),
                     Pick::Plugin(plugin_id) => {
                         this.fill_plugin(&cid, plugin_id, cx);
