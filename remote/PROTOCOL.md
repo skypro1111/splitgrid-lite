@@ -78,7 +78,7 @@ type SessionUp = { t: "session"; session: Session };           // upsert
 type Session = {
   id: string; paneId: string; workspaceId: string;
   agent: "claude" | "antigravity" | "codex" | string;
-  cwd?: string; title?: string;                                // title: first prompt line or agent summary
+  cwd?: string; title?: string;                                // title: see below
   state: "working" | "waiting" | "done" | "ready" | "ended";
   detail?: string;                                             // the one-line status Lite shows in the header
   model?: string;                                              // Claude Code: the model last named in the transcript
@@ -134,6 +134,11 @@ type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
 type FileChunk = { size: number; offset: number; data: string /* base64, ≤256 KiB raw */ };
 type DirListing = { path: string; parent?: string; home: string; dirs: string[] /* names, sorted, ≤1000 */; truncated?: true };
 ```
+
+A session's `title` is the newer of the name the user gave the session (`/rename`; Antigravity keeps its own in
+`annotations/<conversation>.pbtxt`) and the name of its pane in Lite, else the first line of its first prompt.
+Either rename reaches the phone within a second: Lite checks the transcripts between hooks, since `/rename` runs
+none.
 
 Rules for Lite:
 - `hello` is the first frame, and `producerId` must equal `` `${deviceId}:${envId}` ``; otherwise the relay

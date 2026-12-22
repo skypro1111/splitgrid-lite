@@ -110,3 +110,15 @@ fn only_transcripts_under_the_agents_folders_are_read() {
     assert!(allowed_transcript(&link, h).is_none());
     assert!(allowed_transcript(&claude.join("missing.jsonl"), h).is_none());
 }
+
+#[test]
+fn note_titles_are_unescaped() {
+    use super::note_title;
+    assert_eq!(note_title("title:\"train_liltts\" last_user_view_time:{seconds:1}").as_deref(), Some("train_liltts"));
+    assert_eq!(note_title("other:1\ntitle: \"a \\\"b\\\" c\"").as_deref(), Some("a \"b\" c"));
+    assert_eq!(note_title("title:\"\\320\\237\\321\\200\\320\\270\\320\\262\\321\\226\\321\\202\"").as_deref(), Some("Привіт"));
+    assert_eq!(note_title("title:\"Привіт\"").as_deref(), Some("Привіт"));
+    assert_eq!(note_title("title:\"  \""), None);
+    assert_eq!(note_title("marked_as_unread:false"), None);
+    assert_eq!(note_title("title:\"unterminated"), None);
+}

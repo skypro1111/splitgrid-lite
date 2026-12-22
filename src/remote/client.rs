@@ -48,8 +48,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session's slash commands are read again on a hook at most this often (and when its cwd changes).
 const COMMANDS_EVERY: Duration = Duration::from_secs(60);
-/// How often a working session's transcript is checked between hooks. Claude Code writes the prompt after its
-/// `UserPromptSubmit` hook and the reply as it goes, while the next hook may be minutes away.
+/// How often the sessions' transcripts are checked between hooks. Claude Code writes the prompt after its
+/// `UserPromptSubmit` hook and the reply as it goes, while the next hook may be minutes away, and `/rename` runs none.
 const POLL_EVERY: Duration = Duration::from_secs(1);
 
 /// What the window tells its producer.
@@ -80,6 +80,9 @@ pub struct Producer {
     /// Parents' and their subagents' (`<parent>/<agentId>`, with `parentId`) sessions, as last sent.
     sessions: BTreeMap<String, Value>,
     tails: HashMap<String, Tail>,
+    /// Per session: the pane's name as the window last sent it, and whether it changed after the session's own
+    /// title (so the newer of the two names it).
+    pane_titles: HashMap<String, PaneTitle>,
     /// Per Claude session: its subagents streamed as sessions of their own.
     subagents: HashMap<String, Subagents>,
     /// Per announced session (not subagents) of an agent that has them: its slash commands, as last sent.
@@ -93,6 +96,12 @@ pub struct Producer {
     agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
     /// Attachments being uploaded (`cmd` `upload`), in the data dir.
     uploads: Uploads,
+}
+
+/// A session's pane name (the window's `title`) and whether it is newer than the agent's own title.
+struct PaneTitle {
+    title: Option<String>,
+    wins: bool,
 }
 
 /// A session's slash commands (super::slash) and, for Claude Code, the sessions it can resume (super::resume):
@@ -194,7 +203,7 @@ impl Producer {
         let resume_cache = resume::Cache::default();
         let agent_roots = None;
         let uploads = Uploads::new(dir.clone());
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, subagents, commands, resume_cache, home, agent_roots, uploads }
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, pane_titles: HashMap::new(), subagents, commands, resume_cache, home, agent_roots, uploads }
     }
 
     fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
@@ -313,6 +322,15 @@ impl Producer {
                 vec![t]
             }
             ToProducer::Session(id, mut s) => {
+                let pane = s.get("title").and_then(Value::as_str).map(str::to_owned);
+                match self.pane_titles.get_mut(&id) {
+                    // Renamed in the window: the pane's name now, over an earlier `/rename`.
+                    Some(p) if p.title != pane => *p = PaneTitle { wins: pane.is_some(), title: pane },
+                    Some(_) => {}
+                    None => {
+                        self.pane_titles.insert(id.clone(), PaneTitle { title: pane, wins: false });
+                    }
+                }
                 self.with_title(&id, &mut s);
                 self.with_tasks(&id, &mut s);
                 let new = self.sessions.insert(id.clone(), s.clone()).is_none();
@@ -332,6 +350,7 @@ impl Producer {
                 let mut out = self.drop_children(&id);
                 self.sessions.remove(&id);
                 self.tails.remove(&id);
+                self.pane_titles.remove(&id);
                 self.commands.remove(&id);
                 out.push(messages::gone(&id));
                 out
@@ -403,23 +422,20 @@ impl Producer {
         dir.is_dir().then_some(dir)
     }
 
-    /// The session's title: the one the user gave it (`/rename`), else its pane's name as the window sent it,
-    /// else the first prompt.
+    /// The session's title: the newer of the one the user gave it (`/rename`) and its pane's name as the window
+    /// sent it (the `/rename` when neither changed since Lite saw them), else the first prompt.
     fn with_title(&self, id: &str, s: &mut Value) {
         let Some(tail) = self.tails.get(id) else { return };
         // The model the transcript last named (Claude Code); the window's session object never has one.
         if let Some(m) = tail.model() {
             s["model"] = messages::model_label(m).into();
         }
-        let t = match tail.title() {
-            Some(t) => t,
-            None if s.get("title").is_none() => match tail.first_prompt() {
-                Some(t) => t,
-                None => return,
-            },
-            None => return,
-        };
-        s["title"] = messages::title(t).into();
+        let p = self.pane_titles.get(id);
+        let pane = p.and_then(|p| p.title.as_deref());
+        let named = if p.is_some_and(|p| p.wins) { pane.or(tail.title()) } else { tail.title().or(pane) };
+        if let Some(t) = named.or(tail.first_prompt()) {
+            s["title"] = messages::title(t).into();
+        }
     }
 
     /// The session's tasks (the window's session object never has them); a subagent streamed as a session of
@@ -558,14 +574,17 @@ impl Producer {
         self.read_allowed(id, agent, path, settle)
     }
 
-    /// Reads the transcripts of the working sessions that grew since the last read (their paths are past the gate:
-    /// a tail exists only for an allowed path).
-    fn poll_working(&mut self) -> Vec<Value> {
+    /// Reads the transcripts of the sessions that grew since the last read (their paths are past the gate: a tail
+    /// exists only for an allowed path): a working one's replies, an idle one's `/rename` (which runs no hook), and
+    /// Antigravity's title when its annotations file changed.
+    fn poll_sessions(&mut self) -> Vec<Value> {
         let due: Vec<(String, String, PathBuf)> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.get("parentId").is_none() && s.get("state").and_then(Value::as_str) == Some("working"))
-            .filter_map(|(id, _)| self.tails.get(id).filter(|t| t.grew()).map(|t| (id.clone(), t.agent().to_owned(), t.path().to_path_buf())))
+            .filter(|(_, s)| s.get("parentId").is_none())
+            .filter_map(|(id, _)| {
+                self.tails.get(id).filter(|t| t.grew() || t.note_stale()).map(|t| (id.clone(), t.agent().to_owned(), t.path().to_path_buf()))
+            })
             .collect();
         due.into_iter().flat_map(|(id, agent, path)| self.read_allowed(id, agent, path, false)).collect()
     }
@@ -594,6 +613,8 @@ impl Producer {
             }
         };
         let tail = self.tails.get_mut(&id).expect("present");
+        // Antigravity's `/rename` is kept beside the transcript.
+        tail.read_note();
         // After the read: what the transcript says ended first, then whatever the Stop says is left.
         if settle {
             tail.tasks_mut().settle(now_ms());
@@ -604,6 +625,13 @@ impl Producer {
         let (more_gone, child_items, children_changed) = if agent == "claude" { self.read_children(&id, &path) } else { Default::default() };
         gone.extend(more_gone);
         // A title or model just learnt, or the tasks or the subagents streamed changed: the session again, with them.
+        // Renamed by the agent: its title now, over the pane's name.
+        if had_title.0 != has_title.0
+            && has_title.0.is_some()
+            && let Some(p) = self.pane_titles.get_mut(&id)
+        {
+            p.wins = false;
+        }
         if let Some(mut s) = self.sessions.get(&id).cloned() {
             let new_title = had_title != has_title;
             if new_title || tasks_changed || children_changed {
@@ -692,7 +720,7 @@ impl Producer {
             }
             if last_poll.elapsed() >= POLL_EVERY {
                 last_poll = Instant::now();
-                for frame in self.poll_working() {
+                for frame in self.poll_sessions() {
                     if let Err(e) = ws.send(Message::text(frame.to_string())) {
                         return Exit::Lost(format!("send: {e}"));
                     }
@@ -896,6 +924,37 @@ mod tests {
         let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
         assert_eq!(frames[0]["session"]["title"], "Reconnect", "a /rename is sent at once");
         assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "API pane" })), "Reconnect", "and wins over the pane");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "Renamed pane" })), "Renamed pane", "until the pane is renamed");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "working", "title": "Renamed pane" })), "Renamed pane", "which stays");
+
+        std::io::Write::write_all(&mut f, line(json!({ "type": "custom-title", "customTitle": "Again" })).as_bytes()).unwrap();
+        assert_eq!(p.poll_sessions()[0]["session"]["title"], "Again", "a later /rename wins again, read without a hook");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "Renamed pane" })), "Again");
+    }
+
+    /// Antigravity's `/rename` is in `annotations/<conversation>.pbtxt`, read when that file changes.
+    #[test]
+    fn antigravity_title_comes_from_its_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let root = dir.path().join("agy");
+        let logs = root.join("brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(root.join("annotations")).unwrap();
+        let path = logs.join("transcript.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut tail = Tail::new("c1", "antigravity", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("c1".into(), tail);
+        p.apply(ToProducer::Session("c1".into(), json!({ "id": "c1", "state": "ready", "title": "agy pane" })));
+        assert!(p.poll_sessions().is_empty(), "no annotations yet");
+
+        std::fs::write(root.join("annotations/c1.pbtxt"), "title:\"train_model\" last_user_view_time:{seconds:1}\n").unwrap();
+        assert_eq!(p.poll_sessions()[0]["session"]["title"], "train_model");
+        assert!(p.poll_sessions().is_empty(), "read once");
     }
 
     /// The session carries the model its transcript last named, and is sent again when `/model` changes it.
@@ -1028,9 +1087,9 @@ mod tests {
         assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
     }
 
-    /// A working session's transcript is read between hooks once it grows; others are left alone.
+    /// A session's transcript is read between hooks once it grows, working or not (`/rename` runs no hook).
     #[test]
-    fn working_sessions_are_polled() {
+    fn sessions_are_polled() {
         let dir = tempfile::tempdir().unwrap();
         let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -1043,17 +1102,18 @@ mod tests {
         tail.read().unwrap();
         p.tails.insert("s1".into(), tail);
         p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
-        assert!(p.poll_working().is_empty(), "nothing new");
+        assert!(p.poll_sessions().is_empty(), "nothing new");
 
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut f, prompt("u2", "second").as_bytes()).unwrap();
-        let frames = p.poll_working();
+        let frames = p.poll_sessions();
         assert_eq!(frames.len(), 1);
         assert_eq!((frames[0]["t"].as_str(), frames[0]["items"][0]["id"].as_str()), (Some("items"), Some("u2")));
 
         p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
         std::io::Write::write_all(&mut f, prompt("u3", "third").as_bytes()).unwrap();
-        assert!(p.poll_working().is_empty(), "a session that is not working waits for its hook");
+        assert_eq!(p.poll_sessions().len(), 1, "a session that is not working too");
+        assert!(p.poll_sessions().is_empty(), "nothing new");
     }
 
     /// Items never go out before their session; a session announced after its transcript was read brings them.

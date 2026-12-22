@@ -1,6 +1,6 @@
 //! Following a session's transcript for SplitGrid Remote: read once from the start (keeping the last
 //! [`BACKLOG`](super::messages::BACKLOG) items), then only what was appended, from a remembered offset, each time
-//! a hook says the agent did something. No timers: nothing is read between hooks.
+//! a hook says the agent did something, or when the producer's one-second check finds the file grew.
 //!
 //! Only whole lines are read (a line still being written waits for the next hook). A file that got shorter was
 //! rewritten: it is read again from the start and sent with `reset`.
@@ -11,6 +11,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead as _, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -58,6 +59,9 @@ pub struct Tail {
     media: Option<(PathBuf, Option<PathBuf>)>,
     /// The files items listed, the only ones the phone may open.
     files: HashSet<PathBuf>,
+    /// Antigravity: the modification time and length of the conversation's annotations file when last read
+    /// ([`Self::read_note`]).
+    note: Option<(SystemTime, u64)>,
 }
 
 impl Tail {
@@ -77,6 +81,7 @@ impl Tail {
             started: false,
             media: None,
             files: HashSet::new(),
+            note: None,
         }
     }
 
@@ -99,7 +104,7 @@ impl Tail {
         self.offset
     }
 
-    /// The title the user gave the session (`/rename`).
+    /// The title the user gave the session (`/rename`; Antigravity's from its annotations file).
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -121,6 +126,44 @@ impl Tail {
     /// The file is longer than what was read (or was never read): [`Self::read`] has something to do.
     pub fn grew(&self) -> bool {
         !self.started || std::fs::metadata(&self.path).is_ok_and(|m| m.len() != self.offset)
+    }
+
+    /// Antigravity keeps a conversation's title (its `/rename`) out of the transcript, in
+    /// `<root>/annotations/<conversation>.pbtxt` beside `<root>/brain/<conversation>/…/transcript.jsonl`.
+    fn note_path(&self) -> Option<PathBuf> {
+        if self.agent != "antigravity" {
+            return None;
+        }
+        let brain = self.path.ancestors().find(|a| a.parent().and_then(Path::file_name).is_some_and(|n| n == "brain"))?;
+        let conversation = brain.file_name()?.to_str()?;
+        Some(brain.parent()?.parent()?.join("annotations").join(format!("{conversation}.pbtxt")))
+    }
+
+    fn note_stamp(&self) -> Option<(SystemTime, u64)> {
+        let m = std::fs::metadata(self.note_path()?).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
+    /// The annotations file changed since [`Self::read_note`] last read it.
+    pub fn note_stale(&self) -> bool {
+        self.note_path().is_some() && self.note_stamp() != self.note
+    }
+
+    /// Takes the title from Antigravity's annotations file when it changed (nothing for other agents).
+    pub fn read_note(&mut self) {
+        if !self.note_stale() {
+            return;
+        }
+        self.note = self.note_stamp();
+        let Some(path) = self.note_path() else { return };
+        let Ok(file) = std::fs::File::open(&path) else { return };
+        let mut text = String::new();
+        if std::io::Read::read_to_string(&mut std::io::Read::take(file, NOTE_MAX), &mut text).is_err() {
+            return;
+        }
+        if let Some(t) = note_title(&text) {
+            self.title = Some(t);
+        }
     }
 
     pub fn tasks(&self) -> &Tasks {
@@ -230,6 +273,59 @@ impl Tail {
         }
         out
     }
+}
+
+/// The most of an annotations file read: its title comes first, and it is a few hundred bytes.
+const NOTE_MAX: u64 = 64 * 1024;
+
+/// The `title:"…"` field of a protobuf text file, unescaped (the format escapes quotes, backslashes, control
+/// characters and, in some writers, each byte of non-ASCII text as `\NNN` octal).
+pub fn note_title(text: &str) -> Option<String> {
+    let rest = text.lines().map(str::trim_start).find_map(|l| l.strip_prefix("title:"))?.trim_start().strip_prefix('"')?;
+    let mut bytes = Vec::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let t = String::from_utf8_lossy(&bytes).trim().to_owned();
+                return (!t.is_empty()).then_some(t);
+            }
+            '\\' => match chars.next()? {
+                'n' => bytes.push(b'\n'),
+                't' => bytes.push(b'\t'),
+                'r' => bytes.push(b'\r'),
+                d @ '0'..='7' => {
+                    let mut v = d.to_digit(8)?;
+                    for _ in 0..2 {
+                        match chars.clone().next().and_then(|c| c.to_digit(8)) {
+                            Some(n) => {
+                                v = v * 8 + n;
+                                chars.next();
+                            }
+                            None => break,
+                        }
+                    }
+                    bytes.push(v as u8);
+                }
+                'x' => {
+                    let hex: String = chars.clone().take(2).take_while(char::is_ascii_hexdigit).collect();
+                    for _ in 0..hex.len() {
+                        chars.next();
+                    }
+                    bytes.push(u8::from_str_radix(&hex, 16).ok()?);
+                }
+                other => {
+                    let mut b = [0; 4];
+                    bytes.extend_from_slice(other.encode_utf8(&mut b).as_bytes());
+                }
+            },
+            c => {
+                let mut b = [0; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
