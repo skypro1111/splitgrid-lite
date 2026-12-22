@@ -18,7 +18,21 @@ struct RootView: View {
             }
         }
         .background(Color.sgBackground.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .onAppear { applyAppearance(model.settings.appearance) }
+        .onChange(of: model.settings.appearance) { _, a in applyAppearance(a) }
+    }
+}
+
+/// Sets the theme on every window, sheets included (`preferredColorScheme(nil)` does not reliably go back to the
+/// system's once a scheme was set).
+@MainActor func applyAppearance(_ a: Appearance) {
+    let style: UIUserInterfaceStyle = switch a {
+    case .system: .unspecified
+    case .light: .light
+    case .dark: .dark
+    }
+    for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+        for w in scene.windows { w.overrideUserInterfaceStyle = style }
     }
 }
 
@@ -28,7 +42,19 @@ struct MainTabs: View {
 
     var body: some View {
         @Bindable var model = model
-        TabView(selection: $model.tab) {
+        // A tap on Home or Devices shows that tab's first screen (Recent, the device list), also when the tab is
+        // already shown or was left inside a workspace or a session.
+        let tab = Binding<AppTab>(
+            get: { model.tab },
+            set: { t in
+                switch t {
+                case .home: model.homePath = []
+                case .devices: model.devicesPath = []
+                case .settings: break
+                }
+                model.tab = t
+            })
+        TabView(selection: tab) {
             Tab("Home", systemImage: "house", value: AppTab.home) {
                 NavigationStack(path: $model.homePath) {
                     HomeView().routes()

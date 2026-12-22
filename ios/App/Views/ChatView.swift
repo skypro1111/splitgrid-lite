@@ -176,7 +176,7 @@ struct ChatBody: View {
             }
             if !isSub && canControl {
                 ToolbarItem(placement: .topBarTrailing) {
-                    ClosePaneButton { model.sendFromChat(.close(paneId: session.paneId), sel) }.id(session.id)
+                    ClosePaneButton { model.closePane(sel, paneId: session.paneId) }.id(session.id)
                 }
             }
         }

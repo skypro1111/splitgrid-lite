@@ -547,6 +547,13 @@ final class AppModel {
         return id
     }
 
+    /// Closes a session's pane from its chat and goes back to the screen it was opened from (the chat would only
+    /// say the session is gone).
+    func closePane(_ sel: Selection, paneId: String) {
+        guard sendFromChat(.close(paneId: paneId), sel) != nil else { return }
+        if let i = path.lastIndex(of: .session(sel)) { path.removeSubrange(i...) }
+    }
+
     /// A command from a session's chat (prompt, interrupt, answers, close pane).
     @discardableResult
     func sendFromChat(_ body: CmdBody, _ sel: Selection) -> String? {

@@ -41,7 +41,6 @@ targets:
         CFBundleDisplayName: SplitGrid
         LSRequiresIPhoneOS: true
         # Dark only, in SplitGrid's colors (Assets: Background, Surface, AccentColor), as Lite and splitgrid.dev.
-        UIUserInterfaceStyle: Dark
         UILaunchScreen:
           UIColorName: Background
         UIApplicationSupportsIndirectInputEvents: true

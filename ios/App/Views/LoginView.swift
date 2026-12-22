@@ -15,7 +15,7 @@ struct LoginView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 96, height: 96)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .accessibilityHidden(true)
                 VStack(spacing: 8) {
                     Text("SplitGrid Remote").font(.largeTitle.bold())

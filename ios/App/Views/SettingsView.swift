@@ -51,6 +51,12 @@ struct SettingsView: View {
                 } footer: {
                     Text("Dev mode allows a local relay at http://localhost:<port> started with DEV_FAKE_AUTH=1; it signs in with the token \"dev\". Any other relay needs https and a WorkOS sign-in.")
                 }
+                Section("Appearance") {
+                    Picker("Theme", selection: $settings.appearance) {
+                        ForEach(Appearance.allCases) { a in Text(a.label).tag(a) }
+                    }
+                    .pickerStyle(.segmented)
+                }
                 NotifySection()
                 if model.pushRoute != .native { BarkSection() }
                 Section("About") {

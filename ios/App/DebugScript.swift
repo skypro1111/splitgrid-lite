@@ -138,7 +138,7 @@ final class DebugScript {
         case "wsCreate":
             if let e = env { _ = m.track(.wsCreate(name: arg.isEmpty ? nil : arg, cwd: nil), producerId: e.producer.producerId) }
         case "close":
-            if let sel = m.selection, let s = m.session(sel) { m.sendFromChat(.close(paneId: s.paneId), sel) }
+            if let sel = m.selection, let s = m.session(sel) { m.closePane(sel, paneId: s.paneId) }
         default:
             print("[SGSteps] unknown step \(step)")
         }

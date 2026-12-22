@@ -15,6 +15,8 @@ final class AppSettings {
     /// The relay pushes this user's alerts, natively or through Bark (as last seen): the app then leaves background
     /// notifications to it.
     var relayPushes: Bool { didSet { defaults.set(relayPushes, forKey: "relayPushes") } }
+    /// Light, dark or as the system is; dark until the person picks another.
+    var appearance: Appearance { didSet { defaults.set(appearance.rawValue, forKey: "appearance") } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -22,5 +24,19 @@ final class AppSettings {
         devMode = defaults.bool(forKey: "devMode")
         notify = defaults.object(forKey: "notify") == nil ? true : defaults.bool(forKey: "notify")
         relayPushes = defaults.object(forKey: "relayPushes") == nil ? defaults.bool(forKey: "barkOn") : defaults.bool(forKey: "relayPushes")
+        appearance = defaults.string(forKey: "appearance").flatMap(Appearance.init(rawValue:)) ?? .dark
+    }
+}
+
+enum Appearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
     }
 }
