@@ -158,6 +158,7 @@ struct ChatBody: View {
                 Composer(producer: producer, session: session, sel: sel, canControl: canControl, why: why, composerErr: composerErr, working: working)
             }
         }
+        .sgScreen()
         .navigationTitle(session.title?.isEmpty == false ? session.title! : "\(agentLabel(session.agent)) session")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

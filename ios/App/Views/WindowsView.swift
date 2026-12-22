@@ -35,6 +35,7 @@ struct WindowsView: View {
             }
         }
         .tabBarOnScroll()
+        .sgScreen()
         .navigationTitle("Devices")
     }
 }

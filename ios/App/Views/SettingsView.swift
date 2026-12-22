@@ -59,6 +59,7 @@ struct SettingsView: View {
                 }
             }
             .tabBarOnScroll(when: !inSheet)
+            .sgScreen()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(inSheet ? .inline : .large)
             .toolbar {

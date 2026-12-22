@@ -40,7 +40,10 @@ targets:
       properties:
         CFBundleDisplayName: SplitGrid
         LSRequiresIPhoneOS: true
-        UILaunchScreen: {}
+        # Dark only, in SplitGrid's colors (Assets: Background, Surface, AccentColor), as Lite and splitgrid.dev.
+        UIUserInterfaceStyle: Dark
+        UILaunchScreen:
+          UIColorName: Background
         UIApplicationSupportsIndirectInputEvents: true
         # splitgrid://session?producer=…&session=…, the link a Bark push opens (it only navigates).
         CFBundleURLTypes:

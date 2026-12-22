@@ -48,6 +48,7 @@ struct WorkspaceView: View {
             }
         }
         .tabBarOnScroll()
+        .sgScreen()
         .navigationTitle(label)
         .toolbar {
             if !launchers.isEmpty {

@@ -86,6 +86,7 @@ struct WindowView: View {
             }
         }
         .tabBarOnScroll()
+        .sgScreen()
         .navigationTitle(p.envName.isEmpty ? "Window" : p.envName)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {

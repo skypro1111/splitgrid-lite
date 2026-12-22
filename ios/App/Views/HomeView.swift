@@ -28,6 +28,7 @@ struct HomeView: View {
             }
         }
         .tabBarOnScroll()
+        .sgScreen()
         .navigationTitle("Recent")
         .toolbar {
             if model.authPhase == .dev {

@@ -11,9 +11,11 @@ struct LoginView: View {
         NavigationStack {
             VStack(spacing: 24) {
                 Spacer()
-                Image(systemName: "rectangle.split.2x2.fill")
-                    .font(.system(size: 64))
-                    .foregroundStyle(.tint)
+                Image("Logo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 96, height: 96)
+                    .foregroundStyle(.white)
                     .accessibilityHidden(true)
                 VStack(spacing: 8) {
                     Text("SplitGrid Remote").font(.largeTitle.bold())
@@ -44,6 +46,7 @@ struct LoginView: View {
                     .multilineTextAlignment(.center)
             }
             .padding(24)
+            .sgScreen()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { showSettings = true }

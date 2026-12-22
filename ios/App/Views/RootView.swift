@@ -7,14 +7,18 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        switch model.authPhase {
-        case .unknown:
-            ProgressView()
-        case .signedOut:
-            LoginView()
-        case .signedIn, .dev:
-            MainTabs()
+        Group {
+            switch model.authPhase {
+            case .unknown:
+                ProgressView()
+            case .signedOut:
+                LoginView()
+            case .signedIn, .dev:
+                MainTabs()
+            }
         }
+        .background(Color.sgBackground.ignoresSafeArea())
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -74,6 +78,13 @@ extension View {
         safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner() }
     }
 
+    /// A screen in SplitGrid's colors: its background (lists and forms too) and its navigation bar.
+    func sgScreen() -> some View {
+        scrollContentBackground(.hidden)
+            .background(Color.sgBackground.ignoresSafeArea())
+            .toolbarBackground(Color.sgBackground, for: .navigationBar, .tabBar)
+    }
+
     /// On a screen's scroll view: the tab bar hides while the person scrolls and shows again at the end of the
     /// list (a list that fits keeps it); the keyboard hides it too.
     func tabBarOnScroll() -> some View { modifier(TabBarOnScroll()) }
@@ -82,6 +93,12 @@ extension View {
     @ViewBuilder func tabBarOnScroll(when on: Bool) -> some View {
         if on { tabBarOnScroll() } else { self }
     }
+}
+
+extension Color {
+    /// SplitGrid's background (#141414) and raised surface (#1e1e1e), as in Lite and on splitgrid.dev.
+    static let sgBackground = Color("Background")
+    static let sgSurface = Color("Surface")
 }
 
 struct TabBarOnScroll: ViewModifier {

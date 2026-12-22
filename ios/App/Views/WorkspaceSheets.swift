@@ -38,6 +38,7 @@ struct NewWorkspaceSheet: View {
                     Section { StatusLine(kind: .error(phase?.errorText ?? "")) }
                 }
             }
+            .sgScreen()
             .navigationTitle("New workspace")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -84,6 +85,7 @@ struct RenameSheet: View {
                     .onChange(of: name) { _, v in if v.count > 100 { name = String(v.prefix(100)) } }
                 if case .error? = phase { StatusLine(kind: .error(phase?.errorText ?? "")) }
             }
+            .sgScreen()
             .navigationTitle("Rename workspace")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -189,6 +191,7 @@ struct FolderPickerSheet: View {
             }
             .listStyle(.insetGrouped)
             .opacity(loading && listing != nil ? 0.6 : 1)
+            .sgScreen()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
