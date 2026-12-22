@@ -251,6 +251,12 @@ pub struct WindowRemote {
     /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
     /// was idle since Lite started): shown as ready until a hook says more.
     seeded: std::collections::HashSet<String>,
+    /// Antigravity has no conversation until its first prompt, so a pane where `agy` was just started (from the
+    /// phone, say) has nothing to show: such a pane gets a draft session ([`draft_id`]), shown as ready, that the
+    /// phone can open and prompt. Pane → its draft, until a hook names the conversation.
+    drafts: HashMap<String, String>,
+    /// A conversation that began in a draft: its id → the draft's, the id it keeps being shown under.
+    aliases: HashMap<String, String>,
     /// Panes marked [`CLOSE_WITH_AGENT`] whose agent was seen running (so a shell again means it exited).
     agent_seen: std::collections::HashSet<String>,
     /// The pending key a `permission`/`answer` was last typed for, per session: a repeat is refused until the
@@ -267,6 +273,11 @@ impl WindowRemote {
     }
 }
 
+/// The id a pane's draft session is shown under (see `WindowRemote::drafts`).
+fn draft_id(pane: &str) -> String {
+    format!("draft-{pane}")
+}
+
 fn now_ms() -> u64 {
     crate::model::workspace::now_ms().max(0) as u64
 }
@@ -275,11 +286,19 @@ impl AppView {
     /// A hook from terminal `terminal` (after the activity machine took it). `antigravity`: the raw payload was
     /// Antigravity's (before it was read as Claude's).
     pub(crate) fn remote_on_hook(&mut self, terminal: &str, antigravity: bool, payload: &Value, cx: &mut Context<Self>) {
-        let Some(sid) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        let Some(real) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
         // Only the session the pane follows (a nested `claude -p` reports another one).
-        if self.attention.session(terminal) != Some(sid) {
+        if self.attention.session(terminal) != Some(real) {
             return;
         }
+        // The pane's draft becomes this conversation (it keeps the draft's id, the one the phone has open).
+        if let Some(draft) = self.remote.drafts.remove(terminal) {
+            log::info!("[remote] env={}: the draft session of {terminal} is now {real}", self.env_id);
+            self.remote.seeded.remove(&draft);
+            self.remote.aliases.insert(real.to_owned(), draft);
+        }
+        let sid = self.remote.aliases.get(real).cloned().unwrap_or_else(|| real.to_owned());
+        let sid = sid.as_str();
         let transcript = payload.get("transcript_path").and_then(Value::as_str).filter(|t| !t.is_empty());
         let agent = if antigravity {
             "antigravity"
@@ -341,6 +360,8 @@ impl AppView {
         r.sessions.retain(|id, _| kept.contains(id));
         r.transcripts.retain(|id, _| kept.contains(id));
         r.seeded.retain(|id| kept.contains(id));
+        r.drafts.retain(|_, id| kept.contains(id));
+        r.aliases.retain(|_, id| kept.contains(id));
 
         self.remote_seed();
         let Some(run) = &self.remote.running else { return };
@@ -458,9 +479,28 @@ impl AppView {
             let agent = if saved.agent == "agy" { "antigravity" } else { saved.agent.as_str() };
             found.push((c.id.clone(), agent.to_owned(), saved.session_id.clone(), saved.cwd.clone()));
         }
+        let found_panes: std::collections::HashSet<String> = found.iter().map(|f| f.0.clone()).collect();
+        let fresh_agy: Vec<(String, Option<String>)> = self
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|w| w.containers.iter().map(move |c| (w, c)))
+            .filter(|(_, c)| !self.remote.pane_sessions.contains_key(&c.id) && !found_panes.contains(&c.id))
+            .filter(|(_, c)| self.process_name(&c.id) == Some("agy") && self.attention.session(&c.id).is_none())
+            .map(|(w, c)| (c.id.clone(), c.content.cwd.clone().or_else(|| w.working_directory.clone()).filter(|d| !d.is_empty())))
+            .collect();
+        for (pane, cwd) in fresh_agy {
+            let draft = draft_id(&pane);
+            log::info!("[remote] env={}: showing a draft session for the new agy in {pane}", self.env_id);
+            let r = &mut self.remote;
+            r.sessions.insert(draft.clone(), Known { pane: pane.clone(), agent: "antigravity".into(), cwd, started_at: now_ms() });
+            r.pane_sessions.insert(pane.clone(), vec![draft.clone()]);
+            r.seeded.insert(draft.clone());
+            r.drafts.insert(pane, draft);
+        }
         for (pane, agent, sid, cwd) in found {
             let r = &mut self.remote;
-            if r.sessions.contains_key(&sid) {
+            if r.sessions.contains_key(&sid) || r.aliases.contains_key(&sid) {
                 continue;
             }
             log::info!("[remote] env={}: showing {agent} session of {pane} from its saved resume", self.env_id);
@@ -479,7 +519,7 @@ impl AppView {
     /// pane's saved resume) while its agent runs and no hook named another. Shown and commanded alike.
     fn remote_is_current(&self, pane: &str, session: &str) -> bool {
         match self.attention.activity(pane).and_then(|a| a.session.as_deref()) {
-            Some(s) => s == session,
+            Some(s) => s == session || self.remote.aliases.get(s).is_some_and(|a| a == session),
             None => {
                 self.remote.seeded.contains(session)
                     && self.process_name(pane).is_some_and(|p| crate::agent::attention::AGENT_COMMANDS.contains(&p))
@@ -566,6 +606,8 @@ impl AppView {
             self.remote.pane_sessions.clear();
             self.remote.transcripts.clear();
             self.remote.seeded.clear();
+            self.remote.drafts.clear();
+            self.remote.aliases.clear();
             self.remote.typed.clear();
             self.remote.user = None;
             self.remote.user_known = false;
