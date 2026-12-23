@@ -19,7 +19,12 @@ actor ViewCacheStore {
     /// The cache of `origin`, if there is one that is not too old.
     func load(origin: String, now: Double) -> ViewCache? {
         guard let data = try? Data(contentsOf: file) else { return nil }
-        return ViewCache.decode(data, origin: origin, now: now)
+        // Another relay or account's, too old, or unreadable: nothing to keep it for.
+        guard let cache = ViewCache.decode(data, origin: origin, now: now) else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        return cache
     }
 
     func save(_ cache: ViewCache, epoch: Int) {

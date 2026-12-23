@@ -370,6 +370,8 @@ final class AppModel {
             authPhase = .dev
         case .authenticated:
             guard await auth.isSignedIn else {
+                // Not signed in (the sign-in was lost or never made): no account's cache stays on the phone.
+                await clearCache()
                 authPhase = .signedOut
                 setUploadOrigin(nil)
                 return
