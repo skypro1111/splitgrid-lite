@@ -21,7 +21,7 @@ fn cut_keeps_char_boundaries_and_marks_the_cut() {
 #[test]
 fn hello_tree_and_session_shapes() {
     let h = hello("dev-1", "Mac", "env-a", "Work", false, &[]);
-    assert_eq!(h, json!({ "t": "hello", "v": 1, "producerId": "dev-1:env-a", "deviceId": "dev-1", "deviceName": "Mac",
+    assert_eq!(h, json!({ "t": "hello", "v": 2, "producerId": "dev-1:env-a", "deviceId": "dev-1", "deviceName": "Mac",
                           "envId": "env-a", "envName": "Work", "control": false, "uploads": true }));
     let launchers = crate::remote::launch::launchers(None, &[("claude".into(), "ccc".into())]);
     let h = hello("dev-1", "Mac", "env-a", "Work", true, &launchers);
@@ -204,6 +204,26 @@ fn a_big_backlog_is_split_under_the_frame_limit_with_reset_first() {
     // An empty resync is still one frame that resets; an empty delta is none.
     assert_eq!(items_frames("s1", true, vec![]).len(), 1);
     assert!(items_frames("s1", false, vec![]).is_empty());
+}
+
+#[test]
+fn a_backlog_answer_is_split_with_more_on_all_but_the_last() {
+    let big: Vec<Value> = (0..BACKLOG).map(|i| item(format!("i{i}"), i as u64, &entry(EntryKind::Assistant, Some(&"z".repeat(TEXT_MAX))))).collect();
+    let frames = backlog_frames("o1", "s1/a1", big);
+    assert!(frames.len() > 1);
+    let last = frames.len() - 1;
+    for (i, f) in frames.iter().enumerate() {
+        assert!(f.to_string().len() < 1024 * 1024, "frame {i} is {} bytes", f.to_string().len());
+        assert_eq!((f["t"].as_str(), f["id"].as_str(), f["sessionId"].as_str()), (Some("backlog"), Some("o1"), Some("s1/a1")));
+        assert_eq!(f.get("more"), if i < last { Some(&json!(true)) } else { None }, "frame {i}");
+    }
+    let ids: Vec<&str> = frames.iter().flat_map(|f| f["items"].as_array().unwrap()).map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), BACKLOG);
+    assert_eq!((ids[0], ids[BACKLOG - 1]), ("i0", "i299"), "in order");
+    // Nothing to send: still one frame, without `more`.
+    assert_eq!(backlog_frames("o2", "nope", vec![]), vec![json!({ "t": "backlog", "id": "o2", "sessionId": "nope", "items": [] })]);
+    let one = backlog_frames("o3", "s1", vec![json!({ "id": "x" })]);
+    assert_eq!(one, vec![json!({ "t": "backlog", "id": "o3", "sessionId": "s1", "items": [{ "id": "x" }] })]);
 }
 
 #[test]
@@ -533,6 +553,11 @@ fn close_parses_without_a_session() {
     assert_eq!((ok.action.name(), ok.action.key(), keystrokes(&ok.action)), ("close", None, (None, &b""[..])));
     let bad = parse_cmd(&json!({ "t": "cmd", "id": "k2", "sessionId": "", "action": "close" })).unwrap_err();
     assert_eq!(bad, (Some("k2".into()), "unknown_pane"));
+    // Only a pane the window lists (one with an agent session), and only while control is on.
+    assert_eq!(gate_close(true, true), Ok(()));
+    assert_eq!(gate_close(true, false), Err("unknown_pane"));
+    assert_eq!(gate_close(false, false), Err("control_disabled"), "control first");
+    assert_eq!(gate_close(false, true), Err("control_disabled"));
 }
 
 // ── Workspace management ────────────────────────────────────────────────────

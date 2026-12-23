@@ -34,7 +34,7 @@ fn redact(s: &str) -> String {
 /// `launchers`: what `spawn` may start (super::launch); none: the field is left out.
 pub fn hello(device_id: &str, device_name: &str, env_id: &str, env_name: &str, control: bool, launchers: &[super::launch::Launcher]) -> Value {
     let mut h = json!({
-        "t": "hello", "v": 1, "producerId": format!("{device_id}:{env_id}"), "deviceId": device_id, "deviceName": device_name,
+        "t": "hello", "v": 2, "producerId": format!("{device_id}:{env_id}"), "deviceId": device_id, "deviceName": device_name,
         "envId": env_id, "envName": env_name, "control": control,
         // Viewers may attach files (super::uploads); refused per chunk while control is off.
         "uploads": true,
@@ -416,24 +416,54 @@ fn tool_input(input: &Value) -> Option<Value> {
 /// The relay closes a socket on a frame over 1 MiB; `items` frames stay under this.
 pub const FRAME_BUDGET: usize = 900 * 1024;
 
-/// `items` split into frames under [`FRAME_BUDGET`] (one item is at most ~76 KiB): `reset` only on the first.
-pub fn items_frames(session_id: &str, reset: bool, all: Vec<Value>) -> Vec<Value> {
-    let mut frames = Vec::new();
+/// Items in batches whose JSON stays under [`FRAME_BUDGET`] (one item is at most ~76 KiB); none for none.
+fn batches(all: Vec<Value>) -> Vec<Vec<Value>> {
+    let mut out = Vec::new();
     let mut batch = Vec::new();
     let mut size = 0;
     for item in all {
         let n = item.to_string().len() + 1;
         if !batch.is_empty() && size + n > FRAME_BUDGET {
-            frames.push(items(session_id, reset && frames.is_empty(), std::mem::take(&mut batch)));
+            out.push(std::mem::take(&mut batch));
             size = 0;
         }
         size += n;
         batch.push(item);
     }
-    if !batch.is_empty() || (reset && frames.is_empty()) {
-        frames.push(items(session_id, reset && frames.is_empty(), batch));
+    if !batch.is_empty() {
+        out.push(batch);
     }
-    frames
+    out
+}
+
+/// `items` split into frames under [`FRAME_BUDGET`]: `reset` only on the first (a reset is sent even when empty).
+pub fn items_frames(session_id: &str, reset: bool, all: Vec<Value>) -> Vec<Value> {
+    let mut parts = batches(all);
+    if parts.is_empty() && reset {
+        parts.push(Vec::new());
+    }
+    parts.into_iter().enumerate().map(|(i, b)| items(session_id, reset && i == 0, b)).collect()
+}
+
+/// The answer to the relay's `open` `id`: the session's backlog in `backlog` frames under [`FRAME_BUDGET`], `more`
+/// on all but the last; at least one frame (an unknown session's has no items).
+pub fn backlog_frames(id: &str, session_id: &str, all: Vec<Value>) -> Vec<Value> {
+    let mut parts = batches(all);
+    if parts.is_empty() {
+        parts.push(Vec::new());
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut v = json!({ "t": "backlog", "id": id, "sessionId": session_id, "items": b });
+            if i < last {
+                v["more"] = true.into();
+            }
+            v
+        })
+        .collect()
 }
 
 pub fn items(session_id: &str, reset: bool, items: Vec<Value>) -> Value {
@@ -794,6 +824,17 @@ pub fn gate(control: bool, published: bool, pane_alive: bool, current: bool) -> 
         Err("pane_gone")
     } else if !current {
         Err("session_ended")
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a `close` may run: the window allows control and the pane is one of its agent panes (in the tree).
+pub fn gate_close(control: bool, pane_listed: bool) -> Result<(), &'static str> {
+    if !control {
+        Err("control_disabled")
+    } else if !pane_listed {
+        Err("unknown_pane")
     } else {
         Ok(())
     }
