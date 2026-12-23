@@ -35,6 +35,9 @@ struct ChatBody: View {
     @State private var userScrolled = false
     /// The command sent from the answer form, tied to the pending it answered.
     @State private var panelCmd: (sig: String, id: String?)?
+    /// The messages are laid out once the screen has slid in: a long chat (up to 300 items, each its Markdown)
+    /// would otherwise hold the tap until all of it is built. A skeleton stands in meanwhile.
+    @State private var showRows = false
 
     private var canControl: Bool { producer.online && producer.control }
     private var why: String? {
@@ -71,15 +74,17 @@ struct ChatBody: View {
                 // Equatable, so an update only redraws the rows that changed.
                 VStack(alignment: .leading, spacing: 14) {
                     ChatHeader(producer: producer, session: session, parent: parent, onOpen: open)
-                    if !loaded && items == nil {
-                        HStack { ProgressView(); Text("Loading…").foregroundStyle(.secondary) }.frame(maxWidth: .infinity)
+                    if !showRows || (!loaded && items == nil) {
+                        ChatSkeleton()
                     } else if loaded && rows.isEmpty {
                         Text("No messages yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     }
-                    ForEach(rows) { row in
-                        switch row {
-                        case .message(let it): MessageRow(item: it, sel: sel).equatable()
-                        case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
+                    if showRows {
+                        ForEach(rows) { row in
+                            switch row {
+                            case .message(let it): MessageRow(item: it, sel: sel).equatable()
+                            case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
+                            }
                         }
                     }
                     if let echo {
@@ -123,6 +128,12 @@ struct ChatBody: View {
             // One pin per change of the end (a new row, or a longer last row), after layout, and only when the user is
             // at the end or hasn't scrolled yet.
             .onChange(of: rows.last) { _, _ in pin(proxy) }
+            .onChange(of: showRows) { _, _ in pin(proxy) }
+            .task {
+                // The push animation takes about a third of a second.
+                try? await Task.sleep(for: .milliseconds(320))
+                showRows = true
+            }
             .onChange(of: echo) { _, new in
                 // Sending is the person's own move: follow it to the end even after scrolling up.
                 if new != nil { userScrolled = false }
@@ -211,6 +222,32 @@ struct ChatBody: View {
 
     private func open(_ sessionId: String) {
         model.show(Selection(producerId: producer.producerId, sessionId: sessionId), push: true)
+    }
+}
+
+/// Grey message bubbles that pulse, while the chat is laid out or its transcript is on the way.
+struct ChatSkeleton: View {
+    @State private var dim = false
+    private let bubbles: [(mine: Bool, width: CGFloat, lines: Int)] = [(true, 0.55, 1), (false, 0.85, 3), (false, 0.7, 2), (true, 0.45, 1), (false, 0.8, 4)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(bubbles.indices, id: \.self) { i in
+                let b = bubbles[i]
+                GeometryReader { g in
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(.quaternary)
+                        .frame(width: g.size.width * b.width)
+                        .frame(maxWidth: .infinity, alignment: b.mine ? .trailing : .leading)
+                }
+                .frame(height: CGFloat(b.lines) * 18 + 16)
+            }
+        }
+        .opacity(dim ? 0.45 : 1)
+        .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: dim)
+        .onAppear { dim = true }
+        .accessibilityElement()
+        .accessibilityLabel("Loading messages")
     }
 }
 
