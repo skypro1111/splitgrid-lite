@@ -438,8 +438,9 @@ final class AppModel {
             apply(.msg(m))
             if case .fwd(let pid, .session(let s)) = m, let alert = sessionAlert(previous: previous, next: s) {
                 let sel = Selection(producerId: pid, sessionId: s.id)
-                // In the background the relay's push says it instead, if it pushes (natively or through Bark).
-                if !(appActive && selection == sel) && settings.notify && (appActive || !settings.relayPushes) {
+                // In the background the relay's push says it instead, if it pushes (natively or through Bark); and
+                // nothing while the user is looking at that pane on the Mac.
+                if !(appActive && selection == sel) && s.watched != true && settings.notify && (appActive || !settings.relayPushes) {
                     let p = view.producers[pid]
                     let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
                     notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)

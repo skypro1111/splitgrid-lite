@@ -377,17 +377,18 @@ export class Relay {
     }
   }
 
-  /** An app in front shows its own notification (or the session itself), so no push then. */
+  /** An app in front shows its own notification (or the session itself), so no push then; nor while the user is
+   * looking at the session's pane on the Mac (`watched`). */
   private maybeAlert(room: Room, rec: ProducerRec, prev: Session | undefined, next: Session) {
     if (!this.onAlert) return;
     const alert = sessionAlert(prev, next);
-    if (!alert) return;
+    if (!alert || next.watched) return;
     const now = this.now();
     for (const v of room.viewers) if (v.focusUntil > now) return;
     try {
       const context = (): AlertContext | null => {
         const now = rec.sessions.get(next.id);
-        if (!now || now.state !== next.state || (now.pending?.key ?? null) !== (next.pending?.key ?? null)) return null;
+        if (!now || now.watched || now.state !== next.state || (now.pending?.key ?? null) !== (next.pending?.key ?? null)) return null;
         const items = rec.items.get(next.id) ?? [];
         let lastText = '';
         for (let i = items.length - 1; i >= 0; i--) {

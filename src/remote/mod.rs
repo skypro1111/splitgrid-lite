@@ -228,6 +228,8 @@ struct Running {
     tree: Option<Value>,
     /// The sessions last sent, without `updatedAt`.
     sent: HashMap<String, Value>,
+    /// The `updatedAt` each was last sent with.
+    updated: HashMap<String, u64>,
 }
 
 /// A window's Remote state (on AppView).
@@ -401,13 +403,23 @@ impl AppView {
             if run.sent.get(&id) == Some(&s) {
                 continue;
             }
+            // Only the user looking at it or not (`watched`): not news, so its place in the phone's Recent stays.
+            let unwatched = |v: &Value| {
+                let mut v = v.clone();
+                v.as_object_mut().map(|o| o.remove("watched"));
+                v
+            };
+            let only_watched = run.sent.get(&id).is_some_and(|old| unwatched(old) == unwatched(&s));
+            let at = run.updated.get(&id).copied().filter(|_| only_watched).unwrap_or(now);
             run.sent.insert(id.clone(), s.clone());
-            s["updatedAt"] = now.into();
+            run.updated.insert(id.clone(), at);
+            s["updatedAt"] = at.into();
             let _ = tx.send(ToProducer::Session(id, s));
         }
         let gone: Vec<String> = run.sent.keys().filter(|k| !sessions.contains_key(*k)).cloned().collect();
         for id in gone {
             run.sent.remove(&id);
+            run.updated.remove(&id);
             let _ = tx.send(ToProducer::Gone(id));
         }
     }
@@ -554,6 +566,7 @@ impl AppView {
     /// per such session per call).
     fn remote_sessions(&self, cx: &App) -> HashMap<String, Value> {
         let mut out = HashMap::new();
+        let watched = self.watched_pane().map(str::to_owned);
         for ws in &self.state.workspaces {
             for c in &ws.containers {
                 let Some(ids) = self.remote.pane_sessions.get(&c.id) else { continue };
@@ -588,6 +601,10 @@ impl AppView {
                         pending,
                     });
                     s.as_object_mut().expect("object").remove("updatedAt");
+                    // The user is looking at it on the Mac: the relay pushes nothing for it (PROTOCOL.md, "Push").
+                    if current && watched.as_deref() == Some(c.id.as_str()) {
+                        s["watched"] = true.into();
+                    }
                     out.insert(id.clone(), s);
                 }
             }
@@ -644,7 +661,7 @@ impl AppView {
                     return;
                 }
                 log::info!("[remote] env={}: streaming", self.env_id);
-                self.remote.running = Some(Running { id, env: self.env_id.clone(), url, tx, hello: None, tree: None, sent: HashMap::new() });
+                self.remote.running = Some(Running { id, env: self.env_id.clone(), url, tx, hello: None, tree: None, sent: HashMap::new(), updated: HashMap::new() });
                 self.remote.status = ConnStatus::Connecting;
                 // What the hooks told us before: each known session's transcript.
                 for (id, k) in &self.remote.sessions {

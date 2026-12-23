@@ -215,11 +215,14 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
     /// Set on a subagent's own session.
     public var parentId: String?
     public var taskId: String?
+    /// The user is looking at this session's pane on the Mac: no notification for it.
+    public var watched: Bool?
 
     public init(
         id: String, paneId: String, workspaceId: String, agent: String = "claude", cwd: String? = nil, title: String? = nil,
         state: String = "working", detail: String? = nil, startedAt: Double = 1, updatedAt: Double = 1, pending: Pending? = nil,
-        tasks: [AgentTask]? = nil, parentId: String? = nil, taskId: String? = nil, model: String? = nil
+        tasks: [AgentTask]? = nil, parentId: String? = nil, taskId: String? = nil, model: String? = nil,
+        watched: Bool? = nil
     ) {
         self.id = id
         self.paneId = paneId
@@ -236,10 +239,11 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
         self.parentId = parentId
         self.taskId = taskId
         self.model = model
+        self.watched = watched
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, paneId, workspaceId, agent, cwd, title, state, detail, model, startedAt, updatedAt, pending, tasks, parentId, taskId
+        case id, paneId, workspaceId, agent, cwd, title, state, detail, model, startedAt, updatedAt, pending, tasks, parentId, taskId, watched
     }
 
     public init(from decoder: Decoder) throws {
@@ -259,6 +263,7 @@ public struct Session: Sendable, Equatable, Codable, Identifiable {
         tasks = c.strictListOrNil(AgentTask.self, .tasks)
         parentId = c.lenient(String.self, .parentId)
         taskId = c.lenient(String.self, .taskId)
+        watched = c.lenient(Bool.self, .watched)
     }
 
     /// A subagent's own session: read only.

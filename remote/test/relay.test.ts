@@ -1380,6 +1380,18 @@ describe('alerts', () => {
     expect(alerts).toEqual([]);
   });
 
+  it('no alert while the user is looking at the session on the Mac (watched)', () => {
+    const { relay, alerts } = alerting();
+    const p = connectProducer(relay);
+    p.send({ t: 'session', session: session('s1', { state: 'working', watched: true }) });
+    p.send({ t: 'session', session: session('s1', { state: 'done', watched: true }) });
+    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1'), watched: true }) });
+    expect(alerts).toEqual([]);
+    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
+    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
+    expect(alerts.map((a) => a.kind)).toEqual(['finished']);
+  });
+
   it('subagent sessions never alert', () => {
     const { relay, alerts } = alerting();
     const p = connectProducer(relay);

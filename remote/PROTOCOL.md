@@ -82,6 +82,7 @@ type Session = {
   state: "working" | "waiting" | "done" | "ready" | "ended";
   detail?: string;                                             // the one-line status Lite shows in the header
   model?: string;                                              // Claude Code: the model last named in the transcript
+  watched?: true;                                              // the user is looking at its pane on the Mac (see "Push")
                                                                // (a reply's model, "Opus 5.5", or what `/model` set)
   startedAt: number; updatedAt: number;                        // unix ms
   pending: Pending | null;                                     // what the agent is waiting on, if anything
@@ -416,6 +417,10 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
   app repeats it every 25 s while in front, says `active:false` on leaving, and shows its own notification
   meanwhile (in the background it leaves that to the relay, once `route` is set). At most 30 pushes a minute per
   user, whichever way.
+  Nor while the session is `watched`: Lite sets it while its window is in front, the session's pane is the focused
+  one of the shown workspace and the Mac had keyboard or mouse input in the last 30 s (the same rule keeps the Mac's
+  own banner back; an alert from any other pane, or after 30 s away, is shown). The app shows no notification of its
+  own for a `watched` session either. A change of `watched` alone keeps the session's `updatedAt`.
 - **What.** Title: the agent and what happened (`Claude Code · Permission needed`); subtitle: `window › workspace`;
   body: the session's title, then the command asked for, the question with its options, or (waiting, finished)
   the agent's last message as plain text, up to 1200 characters. Sent 2 s after the `session` frame, so that

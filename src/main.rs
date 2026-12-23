@@ -19,6 +19,7 @@ mod model;
 mod open_link;
 mod overlay;
 mod picker_layout;
+mod presence;
 mod plugin;
 mod procs;
 mod quick_look;

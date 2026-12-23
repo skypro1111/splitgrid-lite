@@ -208,6 +208,8 @@ pub struct AppView {
     pub(crate) collapsed_ui: crate::collapsed::CollapsedUi,
     /// Focus mode's open/close reveal: (start, closing).
     pub(crate) focus_anim: Option<(Instant, bool)>,
+    /// The window was in front at the last attention refresh (once a second): for [`Self::watched_pane`].
+    pub(crate) window_active: bool,
     /// The lifted pane's tile, relative to the grid: where the reveal starts and ends.
     pub(crate) focus_from: Option<Bounds<Pixels>>,
     /// Each pane's on-screen bounds and the grid area's, from the last frame.
@@ -431,6 +433,7 @@ impl AppView {
             focus_by_ws: HashMap::new(),
             collapsed_ui: Default::default(),
             focus_anim: None,
+            window_active: false,
             focus_from: None,
             pane_bounds: Default::default(),
             ws_row_bounds: Default::default(),
@@ -1674,6 +1677,14 @@ impl AppView {
             if step.is_some() { ws.set_zoom(&id, applied) } else { ws.clear_zoom(&id) }
         }
         self.changed(cx);
+    }
+
+    /// The pane the user is looking at now (crate::presence): no alert is raised for it.
+    pub(crate) fn watched_pane(&self) -> Option<&str> {
+        let focused = self.state.active().and_then(|w| w.focused_container_id.as_deref());
+        // The idle time is asked for only when it decides.
+        let idle = if self.window_active && focused.is_some() { crate::presence::idle_secs() } else { f64::INFINITY };
+        crate::presence::watched(self.window_active, focused, idle)
     }
 
     pub(crate) fn set_focused_pane(&mut self, id: &str, cx: &mut Context<Self>) {

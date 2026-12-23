@@ -296,6 +296,7 @@ impl crate::app::AppView {
         let now = now_ms();
         self.attention.sweep(now);
         let focused = window.is_window_active();
+        self.window_active = focused;
         let viewing = focused.then(|| self.state.active_workspace_id.clone()).flatten();
         let terms: Vec<Term> = self
             .state
@@ -328,14 +329,16 @@ impl crate::app::AppView {
         }
         let Some(cfg) = self.agent.clone() else { return };
         let (system, on_waiting, mute_all) = cfg.notify_prefs();
+        let watched = self.watched_pane().map(str::to_owned);
         for (alert, id, ws_id) in alerts {
             if alert == Alert::Waiting && !on_waiting {
                 continue;
             }
             let Some(ws) = self.state.workspaces.iter().find(|w| w.id == ws_id) else { continue };
-            // The sound plays focused or not (useAgentAttention); the banner only in the background.
+            // The sound plays focused or not (useAgentAttention); the banner unless the user is looking at that
+            // pane (crate::presence): another pane, another workspace or a minute away from the Mac gets one.
             crate::app_settings::play_alert_sound(&self.store.app_settings(), &ws.extra);
-            if mute_all || !system || focused || ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true) {
+            if mute_all || !system || watched.as_deref() == Some(id.as_str()) || ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             let label = ws

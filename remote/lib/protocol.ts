@@ -96,6 +96,8 @@ export const SessionSchema = z.object({
   // Set on a subagent's own session: its parent session and the parent's task. Never in a pane's `sessionIds`.
   parentId: id.optional(),
   taskId: id.optional(),
+  // The user is looking at this session's pane on the Mac (window in front, pane focused, input in the last 30 s).
+  watched: z.literal(true).optional().catch(undefined),
 });
 
 /** The largest file a viewer may open (`/api/file`), and the most bytes of one `file` chunk Lite sends. */
