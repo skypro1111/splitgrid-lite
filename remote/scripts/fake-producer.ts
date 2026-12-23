@@ -23,6 +23,8 @@ if (process.env.NODE_ENV !== 'development') {
 
 const RELAY = (process.env.RELAY_URL ?? 'ws://localhost:3000').replace(/\/$/, '');
 const USER = process.env.FAKE_USER ?? 'dev-user';
+// `demo:<key>` against a relay with DEMO_PRODUCER_KEY (the App Review window); else the dev bypass's user.
+const TOKEN = process.env.PRODUCER_TOKEN || `dev:${USER}`;
 const DEVICE_ID = 'demo-device-0001';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -256,7 +258,7 @@ class FakeWindow {
 
   connect(): Promise<void> {
     return new Promise((resolve) => {
-      const ws = new WebSocket(`${RELAY}/ws/producer`, { headers: { authorization: `Bearer dev:${USER}` } });
+      const ws = new WebSocket(`${RELAY}/ws/producer`, { headers: { authorization: `Bearer ${TOKEN}` } });
       ws.on('open', () => {
         this.ws = ws;
         this.sendAll();

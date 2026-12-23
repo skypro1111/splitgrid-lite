@@ -33,6 +33,17 @@ async function kind(p: Promise<unknown>): Promise<string> {
 }
 
 describe('producer auth', () => {
+  it('lets the demo producer in as the demo user only, with its key', async () => {
+    const demo = { key: 'k'.repeat(40), userId: 'user_a' };
+    await expect(authenticateProducer(req({ authorization: `Bearer demo:${demo.key}` }), deps({ demo }))).resolves.toEqual({ userId: 'user_a' });
+    expect(await kind(authenticateProducer(req({ authorization: 'Bearer demo:wrong' }), deps({ demo })))).toBe('invalid');
+    expect(await kind(authenticateProducer(req({ authorization: `Bearer demo:${demo.key}` }), deps()))).toBe('invalid');
+    // Still under the allowlist.
+    expect(await kind(authenticateProducer(req({ authorization: `Bearer demo:${demo.key}` }), deps({ demo: { ...demo, userId: 'user_b' } })))).toBe('forbidden');
+    // Viewers never take it.
+    expect(await kind(authenticateViewer(req({ authorization: `Bearer demo:${demo.key}` }), deps({ demo })))).toBe('invalid');
+  });
+
   it('takes the room from the verified token and applies the allowlist', async () => {
     await expect(authenticateProducer(req({ authorization: 'Bearer tok:user_a' }), deps())).resolves.toEqual({ userId: 'user_a' });
     expect(await kind(authenticateProducer(req({ authorization: 'Bearer tok:user_b' }), deps()))).toBe('forbidden');

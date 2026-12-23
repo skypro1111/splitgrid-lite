@@ -5,6 +5,7 @@
 //              A native client (the iPhone app) sends `Authorization: Bearer <WorkOS access token>` instead; that
 //              path skips the Origin check, since a browser can't set headers on a WebSocket.
 //  The room is the token's `sub` in every case.
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { unsealData } from 'iron-session';
 import { createRemoteJWKSet, decodeJwt, errors, jwtVerify, type JWTPayload } from 'jose';
@@ -130,7 +131,7 @@ export function originAllowed(req: IncomingMessage, publicUrl: string | null): b
 }
 
 export interface AuthDeps {
-  config: Pick<ServerConfig, 'cookieName' | 'cookiePassword' | 'allowedUserIds' | 'publicUrl' | 'fakeAuth'>;
+  config: Pick<ServerConfig, 'cookieName' | 'cookiePassword' | 'allowedUserIds' | 'publicUrl' | 'fakeAuth'> & Partial<Pick<ServerConfig, 'demo'>>;
   verify: TokenVerifier;
 }
 
@@ -143,6 +144,13 @@ export async function authenticateProducer(req: IncomingMessage, deps: AuthDeps)
   const token = bearerToken(req.headers.authorization);
   if (!token) throw new AuthError('missing', 'no bearer token');
   if (deps.config.fakeAuth && token.startsWith('dev:')) return { userId: token.slice(4) || DEV_FAKE_USER };
+  const demo = deps.config.demo;
+  if (demo && token.startsWith('demo:')) {
+    // Compared as hashes: equal length, constant time.
+    const digest = (s: string) => createHash('sha256').update(s).digest();
+    if (!timingSafeEqual(digest(token.slice(5)), digest(demo.key))) throw new AuthError('invalid', 'bad demo key');
+    return gate(demo.userId, deps);
+  }
   const { userId } = await deps.verify(token);
   return gate(userId, deps);
 }

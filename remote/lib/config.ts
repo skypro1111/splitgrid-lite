@@ -10,6 +10,8 @@ export interface ServerConfig {
   acceptedClientIds: string[];
   allowedUserIds: string[];
   fakeAuth: boolean;
+  /** A demo window's producer (`Bearer demo:<key>`, e.g. the fake producer for App Review) for one user; null: none. */
+  demo: { key: string; userId: string } | null;
 }
 
 const list = (v: string | undefined) =>
@@ -46,6 +48,10 @@ export function loadServerConfig(env: Record<string, string | undefined> = proce
   if (!dev && allowed.length === 0) missing.push('ALLOWED_USER_IDS');
   if (missing.length) throw new Error(`Missing required env: ${missing.join(', ')} (see .env.example)`);
   if (cookiePassword && cookiePassword.length < 32) throw new Error('WORKOS_COOKIE_PASSWORD must be at least 32 characters');
+  const demoKey = env.DEMO_PRODUCER_KEY ?? '';
+  const demoUser = env.DEMO_USER_ID ?? '';
+  if (demoKey && demoKey.length < 32) throw new Error('DEMO_PRODUCER_KEY must be at least 32 characters');
+  if (!demoKey !== !demoUser) throw new Error('DEMO_PRODUCER_KEY and DEMO_USER_ID go together');
   return {
     port: Number(env.PORT ?? 3000),
     host: env.HOST ?? (dev ? 'localhost' : '127.0.0.1'),
@@ -56,5 +62,6 @@ export function loadServerConfig(env: Record<string, string | undefined> = proce
     acceptedClientIds: [...new Set([clientId, ...list(env.ACCEPTED_TOKEN_CLIENT_IDS)].filter(Boolean))],
     allowedUserIds: allowed,
     fakeAuth,
+    demo: demoKey ? { key: demoKey, userId: demoUser } : null,
   };
 }
