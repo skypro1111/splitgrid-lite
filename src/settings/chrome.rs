@@ -34,6 +34,8 @@ pub(crate) struct ChromeUi {
     clients_at_start: usize,
     /// The record the user pressed Unpair on (asks once more).
     confirm_unpair: Option<String>,
+    /// Last observed `(connected_clients, surfaces, paired)` to skip idle redraws.
+    last_snapshot: Option<(usize, usize, usize)>,
     poll: Option<Task<()>>,
 }
 
@@ -102,8 +104,13 @@ impl AppView {
             self.manager.chrome.pairing = None;
             return;
         }
+        let snapshot = self.ext_channel().map(|ch| (ch.clients().len(), ch.surfaces().len(), ch.paired().len()));
         let ui = &mut self.manager.chrome;
+        let mut changed = snapshot != ui.last_snapshot;
+        ui.last_snapshot = snapshot;
         if let Some(live) = &ui.pairing {
+            // Countdown ticks every second while a pairing code is shown.
+            changed = true;
             // Single use: a newly connected browser means the code did its job.
             if live.channel.clients().len() > ui.clients_at_start {
                 ui.pairing = None;
@@ -112,7 +119,9 @@ impl AppView {
                 ui.expired = true;
             }
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn begin_chrome_pairing(&mut self, cx: &mut Context<Self>) {

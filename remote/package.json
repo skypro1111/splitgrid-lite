@@ -1,0 +1,41 @@
+{
+  "name": "splitgrid-remote",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Relay and web UI that show SplitGrid Lite agent sessions as chats (WorkOS-authenticated).",
+  "scripts": {
+    "dev": "NODE_ENV=development tsx watch --clear-screen=false --ignore './app/**' --ignore './.next/**' server.ts",
+    "build": "next build",
+    "start": "NODE_ENV=production tsx server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "fake-producer": "NODE_ENV=development tsx scripts/fake-producer.ts"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "dependencies": {
+    "@next/env": "^16.5.1",
+    "@workos-inc/authkit-nextjs": "^4.6.4",
+    "@workos-inc/node": "^12.4.2",
+    "iron-session": "^8.0.4",
+    "jose": "^6.3.0",
+    "next": "^16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "tsx": "^4.23.15",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

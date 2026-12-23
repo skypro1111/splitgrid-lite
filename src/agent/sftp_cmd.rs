@@ -41,7 +41,7 @@ pub const WRITE_COMMANDS: [&str; 6] = ["send", "push", "sync", "mkdir", "mv", "r
 /// (SFTP access, writes allowed) from app-settings.json, as Electron arms them:
 /// access needs the master switch, writes need access.
 pub fn switches(cfg: &AgentConfig) -> (bool, bool) {
-    let v: Value = std::fs::read(&cfg.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let v = crate::app_settings::read_cached(&cfg.settings_file);
     let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     let control = on("agentIntegrations") && on("agentSftpControl");
     (control, control && on("agentSftpWrite"))

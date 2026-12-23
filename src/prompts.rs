@@ -23,6 +23,10 @@ impl AppView {
         model::list(&self.state.extra, ENV_PROMPTS)
     }
 
+    pub(crate) fn env_prompt_count(&self) -> usize {
+        self.state.extra.get(ENV_PROMPTS).and_then(serde_json::Value::as_array).map_or(0, Vec::len)
+    }
+
     /// Open the editor on a new prompt (`None`) or an existing one.
     fn start_prompt_editor(&mut self, prompt: Option<&SavedPrompt>, window: &mut Window, cx: &mut Context<Self>) {
         let (title, body) = prompt.map(|p| (p.title.clone().unwrap_or_default(), p.body.clone())).unwrap_or_default();

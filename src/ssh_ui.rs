@@ -5,6 +5,7 @@
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,6 +20,21 @@ use crate::terminal::RemoteStatus;
 use crate::theme::*;
 
 const MONO: &str = "JetBrains Mono";
+
+/// One entry of the empty container's type picker.
+struct PickItem {
+    key: SharedString,
+    label: SharedString,
+    glyph: SharedString,
+    color: Rgba,
+    pick: Pick,
+}
+
+#[derive(Clone)]
+enum Pick {
+    Kind(ContentType),
+    Plugin(String),
+}
 
 fn accent_mix(a: f32) -> Rgba {
     hexa(0x228df2, a)
@@ -529,19 +545,65 @@ impl AppView {
     // ── Empty container: pick what it becomes ───────────────────────────────
 
     pub(crate) fn render_type_picker(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let item = |key: &'static str, label: &'static str, icon: &'static str, color: Rgba, kind: ContentType, cx: &mut Context<Self>| {
+        use crate::picker_layout::layout;
+
+        // The built-in types, then the plugins that are on.
+        let mut items: Vec<PickItem> = [
+            ("terminal", "Terminal", "$", ACCENT_GREEN, ContentType::Terminal),
+            ("ssh", "SSH", "~", ACCENT, ContentType::SshConnect),
+            ("ide", "IDE", "</>", ACCENT_YELLOW, ContentType::Ide),
+            ("browser", "Browser", "\u{2605}", ACCENT_PURPLE, ContentType::Browser),
+            ("sftp", "SFTP", "⇆", hex(0xea7620), ContentType::Sftp),
+            ("sql", "SQL", "⛁", ACCENT_BLUE, ContentType::Sql),
+        ]
+        .into_iter()
+        .map(|(key, label, glyph, color, kind)| PickItem { key: key.into(), label: label.into(), glyph: glyph.into(), color, pick: Pick::Kind(kind) })
+        .collect();
+        if let Some(registry) = crate::plugin::registry(cx) {
+            items.extend(registry.enabled_plugins().map(|m| PickItem {
+                key: format!("plugin-{}", m.id).into(),
+                label: m.name.clone().into(),
+                glyph: m.glyph.clone().into(),
+                color: crate::plugin::input::parse_hex_color(&m.color).unwrap_or(ACCENT),
+                pick: Pick::Plugin(m.id.clone()),
+            }));
+        }
+
+        // Laid out for the body's size as measured: a new pane's first frame draws nothing (nothing can
+        // overflow) and the next one fits; a pane that changed size is laid out again a frame later.
+        let measured = self.picker_sizes.borrow().get(id).copied();
+        let measure = {
+            let (sizes, key, app) = (self.picker_sizes.clone(), id.to_owned(), cx.entity_id());
+            canvas(
+                move |bounds, window, _| {
+                    let now = (crate::ui::unpx(bounds.size.width), crate::ui::unpx(bounds.size.height));
+                    let same = measured.is_some_and(|(w, h)| (w - now.0).abs() < 0.5 && (h - now.1).abs() < 0.5);
+                    if !same {
+                        sizes.borrow_mut().insert(key, now);
+                        window.on_next_frame(move |_, cx| cx.notify(app));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
+        let root = div().relative().size_full().overflow_hidden().child(measure);
+        let Some((w, h)) = measured else { return root.into_any_element() };
+        let l = layout(w, h, items.len());
+
+        let tile = |item: &PickItem, cx: &mut Context<Self>| {
             let cid = id.to_owned();
-            let group = SharedString::from(format!("pick-{key}"));
-            div()
-                .id(SharedString::from(format!("pick-{key}-{id}")))
-                .w_full()
-                .max_w(px(160.))
-                .px(px(12.))
-                .py(px(6.))
+            let pick = item.pick.clone();
+            let color = item.color;
+            let base = div()
+                .id(SharedString::from(format!("pick-{}-{id}", item.key)))
+                .flex_none()
+                .w(px(l.tile_w))
+                .h(px(l.tile_h))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
                 .border_1()
                 .border_color(border())
                 .text_size(px(11.))
@@ -549,32 +611,31 @@ impl AppView {
                 .text_color(TEXT_PRIMARY)
                 .cursor_pointer()
                 .hover(move |d| d.border_color(color))
-                .group(group)
-                .child(div().w(px(20.)).flex_none().flex().justify_center().text_size(px(12.)).text_color(color).child(icon))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if kind == ContentType::Ide {
-                        this.fill_ide(cid.clone(), cx)
-                    } else {
-                        this.fill_container(&cid, kind, cx)
+                .on_click(cx.listener(move |this, _, _, cx| match &pick {
+                    Pick::Kind(ContentType::Ide) => this.fill_ide(cid.clone(), cx),
+                    Pick::Kind(kind) => this.fill_container(&cid, *kind, cx),
+                    Pick::Plugin(plugin_id) => {
+                        this.fill_plugin(&cid, plugin_id, cx);
                     }
-                }))
+                }));
+            let glyph = div().flex_none().flex().justify_center().text_size(px(12.)).text_color(color).child(item.glyph.clone());
+            if l.compact {
+                let label = item.label.clone();
+                base.justify_center().child(glyph).tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            } else {
+                base.px(px(12.)).gap(px(8.)).child(glyph.w(px(20.))).child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+            }
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .p(px(12.))
-            .child(item("terminal", "Terminal", "$", ACCENT_GREEN, ContentType::Terminal, cx))
-            .child(item("ssh", "SSH", "~", ACCENT, ContentType::SshConnect, cx))
-            .child(item("ide", "IDE", "</>", ACCENT_YELLOW, ContentType::Ide, cx))
-            .child(item("browser", "Browser", "\u{2605}", ACCENT_PURPLE, ContentType::Browser, cx))
-            .child(item("sftp", "SFTP", "⇆", hex(0xea7620), ContentType::Sftp, cx))
-            .child(item("sql", "SQL", "⛁", ACCENT_BLUE, ContentType::Sql, cx))
-            .into_any_element()
+        let mut grid = div().flex_none().flex().flex_col().gap(px(l.gap));
+        for row in items.chunks(l.columns) {
+            grid = grid.child(div().flex().gap(px(l.gap)).children(row.iter().map(|item| tile(item, cx))));
+        }
+        let body = if l.scroll {
+            div().id(SharedString::from(format!("pick-scroll-{id}"))).size_full().overflow_y_scroll().p(px(l.pad)).child(grid).into_any_element()
+        } else {
+            div().size_full().flex().items_center().justify_center().p(px(l.pad)).child(grid).into_any_element()
+        };
+        root.child(body).into_any_element()
     }
 
     // ── "Connect over SSH" ──────────────────────────────────────────────────

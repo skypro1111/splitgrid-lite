@@ -180,9 +180,16 @@ impl AppView {
         model::list(&self.state.extra, RECENT)
     }
 
-    /// Favorites in both levels, for the Commands button's badge.
+    /// Favorites in both levels, for the Commands button's badge (counts directly without deserializing).
     pub(crate) fn command_favorite_count(&self) -> usize {
-        self.env_command_favorites().len() + self.workspace_command_favorites().len()
+        let env = self.state.extra.get(ENV_FAVORITES).and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+        let ws = self
+            .state
+            .active()
+            .and_then(|w| w.extra.get(WS_FAVORITES))
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        env + ws
     }
 
     /// Edit one level's favorites; the workspace level is the active workspace's.

@@ -49,7 +49,7 @@ const SHOW_TEXT_MAX_CHARS: usize = 6_000;
 
 /// Agent integrations AND the user's history consent, as Electron arms them.
 pub fn enabled(cfg: &AgentConfig) -> bool {
-    let v: Value = std::fs::read(&cfg.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let v = crate::app_settings::read_cached(&cfg.settings_file);
     let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     on("agentIntegrations") && on("historyEnabled")
 }
@@ -67,7 +67,7 @@ pub fn add_env(cfg: &AgentConfig, env: &mut HashMap<String, String>) {
 fn help() -> Value {
     json!({
         "ok": true,
-        "usage": "splitgrid-history <command> [args]   (searches past Claude Code sessions of YOUR workspace; read-only)",
+        "usage": "splitgrid-history <command> [args]   (searches past Claude Code and Antigravity sessions of YOUR workspace; read-only)",
         "commands": [
             "search <query...> [--limit N] [--since 30d|2026-09-01]  — ranked hits: date, session, chunkId, snippet",
             "file <path> [--limit N]      — sessions that edited this file, newest first",
@@ -440,6 +440,10 @@ fn try_execute(svc: &dyn HistoryApi, caller: &Caller, cmd: &Command, cwd: &str) 
                 .iter()
                 .map(|h| {
                     let mut o = obj(json!({ "date": fmt_ts(h.ts), "session": h.session_title, "chunkId": h.chunk_id }));
+                    // Only sessions of another agent say which: Claude Code's replies are unchanged.
+                    if let Some(agent) = &h.agent {
+                        o.insert("agent".into(), agent.as_str().into());
+                    }
                     match h.kind {
                         ChunkKind::CompactSummary => {
                             o.insert("kind".into(), "summary".into());
@@ -523,7 +527,13 @@ fn try_execute(svc: &dyn HistoryApi, caller: &Caller, cmd: &Command, cwd: &str) 
             let rows = svc.list_sessions(ws, Some(*limit))?;
             let sessions: Vec<Value> = rows
                 .iter()
-                .map(|s| json!({ "sessionId": s.session_id, "title": s.title, "first": fmt_ts(s.first_ts), "last": fmt_ts(s.last_ts), "turns": s.chunks }))
+                .map(|s| {
+                    let mut o = obj(json!({ "sessionId": s.session_id, "title": s.title, "first": fmt_ts(s.first_ts), "last": fmt_ts(s.last_ts), "turns": s.chunks }));
+                    if let Some(agent) = &s.agent {
+                        o.insert("agent".into(), agent.as_str().into());
+                    }
+                    Value::Object(o)
+                })
                 .collect();
             with_note(obj(json!({ "sessions": sessions })), svc)
         }
@@ -678,6 +688,7 @@ mod tests {
             score: 0.9,
             session_title: title.map(Into::into),
             note: None,
+            agent: None,
         }
     }
 
@@ -922,11 +933,31 @@ mod tests {
     #[test]
     fn sessions_reply() {
         let fake = Fake {
-            sessions: vec![SessionSummary { session_id: "s".into(), title: Some("t".into()), first_ts: 0, last_ts: 0, chunks: 4 }],
+            sessions: vec![SessionSummary { session_id: "s".into(), title: Some("t".into()), first_ts: 0, last_ts: 0, chunks: 4, agent: None }],
             ..Default::default()
         };
         let res = execute(&fake, &caller(), &Command::Sessions { limit: 5 }, "");
         assert_eq!(res, json!({ "ok": true, "sessions": [{ "sessionId": "s", "title": "t", "first": null, "last": null, "turns": 4 }] }));
+    }
+
+    #[test]
+    fn antigravity_results_name_their_agent() {
+        let fake = Fake {
+            hits: vec![SearchHit { agent: Some("antigravity".into()), ..hit("c1:0", 0, ChunkKind::Turn, "User: x", Some("t")) }],
+            sessions: vec![SessionSummary {
+                session_id: "c1".into(),
+                title: None,
+                first_ts: 0,
+                last_ts: 0,
+                chunks: 1,
+                agent: Some("antigravity".into()),
+            }],
+            ..Default::default()
+        };
+        let res = execute(&fake, &caller(), &parse_argv(&s(&["search", "x"]), 0).unwrap(), "");
+        assert_eq!(res["hits"][0], json!({ "date": null, "session": "t", "chunkId": "c1:0", "agent": "antigravity", "snippet": "User: x" }));
+        let res = execute(&fake, &caller(), &Command::Sessions { limit: 5 }, "");
+        assert_eq!(res["sessions"][0]["agent"], "antigravity");
     }
 
     #[test]

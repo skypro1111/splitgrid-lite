@@ -31,8 +31,19 @@ enum State {
 
 impl ModeTracker {
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.step(b);
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.state == State::Ground {
+                // Fast-skip plain text runs until the next ESC byte (0x1b).
+                let Some(off) = bytes[i..].iter().position(|&b| b == 0x1b) else {
+                    break;
+                };
+                self.state = State::Esc;
+                i += off + 1;
+                continue;
+            }
+            self.step(bytes[i]);
+            i += 1;
         }
     }
 

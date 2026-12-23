@@ -29,6 +29,9 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     /// The body parsed as JSON (Null when empty or not JSON).
     pub body: Value,
+    /// Set on the HTTP worker thread when an Antigravity hook was already
+    /// normalized off the UI thread (contains the normalized event name).
+    pub antigravity_event: Option<String>,
     reply: mpsc::Sender<Value>,
 }
 
@@ -114,11 +117,27 @@ fn serve(stream: TcpStream, tx: &UnboundedSender<Request>, ext: Option<Arc<ExtCh
     reader.read_exact(&mut body)?;
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let kind = path.trim_start_matches('/').split('/').next().unwrap_or("").to_owned();
+    let mut parsed_body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let mut antigravity_event = None;
+    // Normalize Antigravity hooks on this HTTP worker thread (reads up to 256 KiB
+    // of transcript JSONL + canonicalize) so it never blocks the GPUI UI thread.
+    if kind == "hook" && super::antigravity::is_antigravity(&parsed_body) {
+        let home = std::env::home_dir().unwrap_or_default();
+        match super::antigravity::normalize(&parsed_body, &home) {
+            Some((ev, normalized)) => {
+                antigravity_event = Some(ev.to_owned());
+                parsed_body = normalized;
+            }
+            None => return write_response(&mut out, 200, &json!({})),
+        }
+    }
     let (reply, answer) = mpsc::channel();
     let request = Request {
-        kind: path.trim_start_matches('/').split('/').next().unwrap_or("").to_owned(),
+        kind,
         query: parse_query(query),
-        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        body: parsed_body,
+        antigravity_event,
         reply,
     };
     // Transfers outlive the other bridges' budget (Electron gives /sftp 180s).

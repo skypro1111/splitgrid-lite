@@ -31,8 +31,8 @@ use super::terminal_cmd::{ZoneFlags, fail, label_of, ok, reply, take_zone_flags,
 use super::zones::{self, DEFAULT_ZONE, OpenArgs, ZoneOwner, ZoneSplit};
 use crate::app::AppView;
 use crate::model::workspace::{Container, ContainerContent, ContentType, new_id};
-use crate::sql_pane::SqlPane;
-use crate::sql_pane::agent::{self, AgentOutcome, AgentPhase, AgentResult};
+use crate::query::SqlPane;
+use crate::query::agent::{self, AgentOutcome, AgentPhase, AgentResult};
 
 /// Connecting (or introspecting) a pane, before a command gives up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,7 +49,7 @@ const WRITE_BLOCKED: &str = "This statement modifies data/schema. Ask the user t
 /// (SQL control, writes allowed), fresh from `app-settings.json`: Electron's
 /// initAgentIntegrations (control needs the master switch, writes need control).
 pub fn switches(cfg: &AgentConfig) -> (bool, bool) {
-    let v: Json = std::fs::read(&cfg.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let v = crate::app_settings::read_cached(&cfg.settings_file);
     let on = |k: &str| v.get(k).and_then(Json::as_bool).unwrap_or(false);
     let control = on("agentIntegrations") && on("agentSqlControl");
     (control, control && on("agentSqlWrite"))
@@ -515,7 +515,7 @@ impl Sink {
 
 /// Stream one SELECT's rows into `path`; the row count.
 async fn write_export(
-    mut events: futures::channel::mpsc::UnboundedReceiver<Event>,
+    mut events: futures::channel::mpsc::Receiver<Event>,
     done: impl Future<Output = anyhow::Result<()>>,
     path: PathBuf,
     format: Format,
@@ -1189,16 +1189,24 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
             }
         }
         Op::Import { table, path, schema } => {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) => return fail_with(("import_failed", format!("{}: {e}", path.display()))),
+            // Read and parse CSV off the UI thread (matches Op::Export above).
+            let parsed = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                    let mut matrix = parse_csv(text, detect_delimiter(text));
+                    if matrix.is_empty() {
+                        return Err("CSV is empty".into());
+                    }
+                    let headers = matrix.remove(0);
+                    Ok::<_, String>((headers, matrix))
+                })
+                .await;
+            let (headers, matrix) = match parsed {
+                Ok(v) => v,
+                Err(e) => return fail_with(("import_failed", e)),
             };
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let mut matrix = parse_csv(text, detect_delimiter(text));
-            if matrix.is_empty() {
-                return fail_with(("import_failed", "CSV is empty".into()));
-            }
-            let headers = matrix.remove(0);
             if let Err(f) = wait_ready(&pane, true, cx).await {
                 return fail_with(or_code(f, "import_failed"));
             }
@@ -1207,7 +1215,12 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
                 Some(f) => (Some(f.schema), f.name),
                 None => (schema.or_else(|| current_schema(&catalog, d)), table.clone()),
             };
-            let stmts = insert_batches(&table_sql(sch.as_deref(), &name, d), &headers, &matrix, d);
+            let table_expr = table_sql(sch.as_deref(), &name, d);
+            let row_count = matrix.len();
+            let stmts = cx
+                .background_executor()
+                .spawn(async move { insert_batches(&table_expr, &headers, &matrix, d) })
+                .await;
             if stmts.is_empty() {
                 return success(&note, json!({ "table": table, "imported": 0 }));
             }
@@ -1219,7 +1232,7 @@ async fn run_op(op: Op, pane: Entity<SqlPane>, note: Map<String, Json>, write_al
                 Ok(_) => {
                     let reload = TableRef::new(sch.as_deref(), &name);
                     pane.update(cx, |p, cx| p.agent_reload_table(&reload, cx));
-                    let mut out = json!({ "table": table, "imported": matrix.len() });
+                    let mut out = json!({ "table": table, "imported": row_count });
                     if !committed {
                         out["committed"] = false.into();
                         out["note"] = "the pane is in Manual commit mode: the rows are in its open transaction until the user commits".into();

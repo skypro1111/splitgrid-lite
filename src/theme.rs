@@ -50,6 +50,10 @@ pub fn editor_bg() -> Rgba {
 pub fn border() -> Rgba {
     palette().border
 }
+/// Divider between split containers: lighter than `border()` so pane seams stay distinct from TUI box lines.
+pub fn border_split() -> Rgba {
+    palette().border_split
+}
 pub const TEXT_PRIMARY: Rgba = hex(0xd4d4d4);
 pub const TEXT_MUTED: Rgba = hex(0x7a797a);
 pub const ACCENT: Rgba = hex(0x228df2);
@@ -90,6 +94,8 @@ pub struct Palette {
     pub hover: Rgba,
     pub editor: Rgba,
     pub border: Rgba,
+    /// Divider between split containers in the workspace grid.
+    pub border_split: Rgba,
     /// ANSI black in terminals: a hair above the background.
     pub terminal_black: Rgba,
 }

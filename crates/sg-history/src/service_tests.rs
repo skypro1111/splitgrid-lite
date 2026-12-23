@@ -176,6 +176,8 @@ struct Fx {
     _dir: tempfile::TempDir,
     root: PathBuf,
     projects: PathBuf,
+    /// A fake `$HOME` for Antigravity's `~/.gemini/<app>` dirs (created only by the tests that use them).
+    home: PathBuf,
     clock: AtomicI64,
     now: Arc<AtomicI64>,
     workspaces: Arc<Mutex<Vec<IndexedWorkspace>>>,
@@ -186,10 +188,12 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let projects = root.join("projects");
+        let home = root.join("home");
         let fx = Self {
             _dir: dir,
             root,
             projects,
+            home,
             clock: AtomicI64::new(T0),
             now: Arc::new(AtomicI64::new(0)),
             workspaces: Arc::new(Mutex::new(vec![
@@ -308,6 +312,7 @@ impl Fx {
         HistoryConfig {
             root_dir: self.root.join("history"),
             projects_dir: self.projects.clone(),
+            antigravity_dirs: crate::antigravity::app_dirs(&self.home),
             workspaces: Arc::new(move || ws.lock().unwrap().clone()),
             claude_binary: Arc::new(|| None),
             log: Arc::new(|_| {}),
@@ -337,6 +342,7 @@ impl Fx {
         let ws = self.workspaces.clone();
         HistoryIndexer::new(IndexerOptions {
             projects_dir: self.projects.clone(),
+            antigravity_dirs: crate::antigravity::app_dirs(&self.home),
             data_dir: self.root.join("db"),
             workspaces: Arc::new(move || ws.lock().unwrap().clone()),
             embedder,
@@ -471,6 +477,168 @@ fn files_json_uses_the_electron_shape() {
 }
 
 // ─── WorkspaceHistoryService ─────────────────────────────────────────────────
+
+// ─── Antigravity ─────────────────────────────────────────────────────────────
+
+const AGY_CONV: &str = "11111111-aaaa-4bbb-8ccc-0000000000f1";
+
+impl Fx {
+    /// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` under the fake home.
+    fn agy_file(&self, id: &str) -> PathBuf {
+        self.home.join(".gemini/antigravity-cli/brain").join(id).join(".system_generated/logs/transcript_full.jsonl")
+    }
+
+    /// One Antigravity turn (prompt + reply) as transcript lines; step indexes follow the clock.
+    fn agy_turn(&self, prompt: &str, answer: &str) -> String {
+        let mut out = String::new();
+        for (kind, extra) in [
+            ("USER_INPUT", serde_json::json!({ "source": "USER_EXPLICIT", "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<X>m</X>") })),
+            ("PLANNER_RESPONSE", serde_json::json!({ "source": "MODEL", "content": answer })),
+        ] {
+            let ts = self.clock.fetch_add(1000, Ordering::SeqCst) + 1000;
+            let mut v = serde_json::json!({ "step_index": (ts - T0) / 1000, "type": kind, "status": "DONE", "created_at": iso(ts) });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            out += &(v.to_string() + "\n");
+        }
+        out
+    }
+
+    /// A conversation that ran in `folder` (written to the metadata as a percent-encoded file URI).
+    fn agy_write(&self, id: &str, folder: &str, content: &str) {
+        let f = self.agy_file(id);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, content).unwrap();
+        let cache = self.home.join(".gemini/antigravity-cli/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let uri = format!("file://{}", folder.replace(' ', "%20"));
+        let meta = serde_json::json!({ "conversations": { id: { "summary": { "ID": id, "Title": "Agy title", "WorkspaceURIs": [uri] } } } });
+        std::fs::write(cache.join("conversation_metadata.json"), meta.to_string()).unwrap();
+    }
+
+    fn agy_append(&self, id: &str, content: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(self.agy_file(id)).unwrap().write_all(content.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn indexer_adds_antigravity_conversations_and_reindexes_appended_lines() {
+    let fx = Fx::new();
+    fx.seed_index_fixtures();
+    let turn = fx.agy_turn("why is the retry backoff capped at thirty seconds", "To keep reconnects quick after a long outage.");
+    fx.agy_write(AGY_CONV, &format!("{WS_A}/sub dir"), &turn);
+    let ix = fx.indexer(Arc::new(FakeRuntime::default()), 16);
+    assert_eq!(ix.scan(&|| false).unwrap(), 3);
+    let mut a = sessions(&ix, "ws-a");
+    a.sort();
+    assert_eq!(a, vec![AGY_CONV, "s-alpha"]);
+    assert_eq!(sessions(&ix, "ws-b"), vec!["s-beta"]);
+
+    // Results name the agent (derived from the stored file path); Claude results don't.
+    let hits = ix.search("ws-a", "retry backoff capped", None, None, None).unwrap();
+    assert_eq!(hits[0].session_id, AGY_CONV);
+    assert_eq!(hits[0].chunk_id, format!("{AGY_CONV}:0"));
+    assert_eq!(hits[0].agent.as_deref(), Some("antigravity"));
+    assert_eq!(hits[0].session_title.as_deref(), Some("Agy title"));
+    let hits = ix.search("ws-a", "settings file atomically", None, None, None).unwrap();
+    assert_eq!((hits[0].session_id.as_str(), hits[0].agent.as_deref()), ("s-alpha", None));
+    let list = ix.list_sessions("ws-a", 10).unwrap();
+    let agent = |sid: &str| list.iter().find(|s| s.session_id == sid).unwrap().agent.clone();
+    assert_eq!((agent(AGY_CONV).as_deref(), agent("s-alpha")), (Some("antigravity"), None));
+
+    // Unchanged: nothing to do, also after a restart. Appended lines: only the new turn.
+    assert_eq!(ix.scan(&|| false).unwrap(), 0);
+    ix.close();
+    let ix = fx.indexer(Arc::new(FakeRuntime::default()), 16);
+    assert_eq!(ix.scan(&|| false).unwrap(), 0);
+    fx.agy_append(AGY_CONV, &fx.agy_turn("and the jitter, how large should it be", "Up to a quarter of the delay."));
+    assert_eq!(ix.scan(&|| false).unwrap(), 1);
+    assert_eq!(ix.progress().unwrap(), (4, 0));
+    let chunks = ix.store("ws-a", false).unwrap().unwrap().get_session_chunks(AGY_CONV, None, None).unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[1].chunk.text.starts_with("User: and the jitter"));
+    ix.close();
+}
+
+#[test]
+fn antigravity_files_stay_out_of_files_json() {
+    let fx = Fx::new();
+    fx.seed_index_fixtures();
+    fx.agy_write(AGY_CONV, WS_B, &fx.agy_turn("set up the invoices table indexes", "Added two indexes."));
+    let ix = fx.indexer(Arc::new(FakeRuntime::default()), 16);
+    ix.scan(&|| false).unwrap();
+    assert!(sessions(&ix, "ws-b").contains(&AGY_CONV.to_string()));
+    let seen: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx.root.join("db/files.json")).unwrap()).unwrap();
+    let mut keys: Vec<String> = seen.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    let mut want = vec![path_str(&fx.file(WS_A, "s-alpha")), path_str(&fx.file(WS_B, "s-beta"))];
+    want.sort();
+    assert_eq!(keys, want, "only Claude transcripts, as the Electron app writes it");
+    // The DB keeps the file state of the Antigravity transcript (that is what skips it next time).
+    let store = ix.store("ws-b", false).unwrap().unwrap();
+    let state = store.get_file_state(&path_str(&fx.agy_file(AGY_CONV))).unwrap().unwrap();
+    assert_eq!(state.session_id.as_deref(), Some(AGY_CONV));
+    ix.close();
+}
+
+#[test]
+fn claude_indexing_is_unchanged_by_antigravity() {
+    let chunks = |with_agy: bool| {
+        let fx = Fx::new();
+        fx.seed_index_fixtures();
+        if with_agy {
+            fx.agy_write(AGY_CONV, WS_A, &fx.agy_turn("an antigravity prompt in the same folder", "An answer."));
+        }
+        let ix = fx.indexer(Arc::new(FakeRuntime::default()), 16);
+        ix.scan(&|| false).unwrap();
+        let store = ix.store("ws-a", false).unwrap().unwrap();
+        let out: Vec<(String, String, String)> = store
+            .get_session_chunks("s-alpha", None, None)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.chunk.id, c.chunk.hash, c.chunk.text))
+            .collect();
+        ix.close();
+        out
+    };
+    let plain = chunks(false);
+    assert_eq!(plain.len(), 1);
+    assert_eq!(chunks(true), plain);
+}
+
+#[test]
+fn enabled_service_finds_antigravity_turns() {
+    let fx = Fx::new();
+    fx.seed_index_fixtures();
+    fx.agy_write(AGY_CONV, WS_B, &fx.agy_turn("why does the invoice export skip drafts", "Drafts have no number yet, so they are skipped."));
+    let svc = fx.service(Arc::new(FakeRuntime::default()), None);
+    enabled(&svc);
+    let hits = svc.search("ws-b", "invoice export skip drafts", None, None).unwrap();
+    assert_eq!((hits[0].session_id.as_str(), hits[0].agent.as_deref()), (AGY_CONV, Some("antigravity")));
+    assert!(!svc.search("ws-a", "invoice export skip drafts", None, None).unwrap().iter().any(|h| h.session_id == AGY_CONV));
+    let list = svc.list_sessions("ws-b", None).unwrap();
+    assert!(list.iter().any(|s| s.session_id == AGY_CONV && s.agent.as_deref() == Some("antigravity")));
+    svc.disable(false).unwrap();
+}
+
+#[test]
+fn estimate_counts_antigravity_conversations_of_the_workspaces_only() {
+    let fx = Fx::new();
+    fx.seed_index_fixtures();
+    let svc = fx.service(Arc::new(FakeRuntime::default()), None);
+    let before = svc.estimate().unwrap();
+    fx.agy_write(AGY_CONV, WS_A, &fx.agy_turn("an antigravity prompt for the estimate", "An answer."));
+    let size = std::fs::metadata(fx.agy_file(AGY_CONV)).unwrap().len();
+    let est = svc.estimate().unwrap();
+    assert_eq!(est.transcript_files, before.transcript_files + 1);
+    assert_eq!(est.transcript_bytes, before.transcript_bytes + size);
+    // A conversation in a folder no workspace covers is not counted.
+    fx.agy_write(AGY_CONV, "/elsewhere", &fx.agy_turn("an antigravity prompt elsewhere", "An answer."));
+    assert_eq!(svc.estimate().unwrap().transcript_files, before.transcript_files);
+    assert!(!fx.root.join("history").exists(), "estimate writes nothing");
+}
 
 #[test]
 fn touches_nothing_before_consent() {
@@ -703,6 +871,7 @@ fn distill_estimate_from_the_db() {
     );
     let ix_root = HistoryIndexer::new(IndexerOptions {
         projects_dir: fx.projects.clone(),
+        antigravity_dirs: crate::antigravity::app_dirs(&fx.home),
         data_dir: fx.root.join("history/db"),
         workspaces: fx.config().workspaces,
         embedder: Arc::new(FakeRuntime::default()),

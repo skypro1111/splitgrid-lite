@@ -168,15 +168,8 @@ impl SftpClient {
         Ok(self.sftp.write(path, bytes).await?)
     }
 
-    /// Copy a remote file or directory to `local`; `progress(bytes)` after each chunk.
-    pub async fn download(&self, remote: &str, local: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<()> {
-        if self.is_dir(remote).await? {
-            tokio::fs::create_dir_all(local).await?;
-            for e in self.list(remote).await? {
-                Box::pin(self.download(&join(remote, &e.name), &local.join(&e.name), progress)).await?;
-            }
-            return Ok(());
-        }
+    /// Copy a remote file (already known not to be a directory) to `local`, skipping the extra `is_dir` stat RTT.
+    pub async fn download_file(&self, remote: &str, local: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<()> {
         let mut src = self.sftp.open(remote).await.with_context(|| format!("open {remote}"))?;
         let mut dst = tokio::fs::File::create(local).await.with_context(|| format!("create {}", local.display()))?;
         let mut buf = vec![0u8; CHUNK];
@@ -192,19 +185,8 @@ impl SftpClient {
         Ok(())
     }
 
-    /// Copy a local file or directory to `remote`; `progress(bytes)` after each chunk.
-    pub async fn upload(&self, local: &Path, remote: &str, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<()> {
-        if local.is_dir() {
-            if self.sftp.metadata(remote).await.is_err() {
-                self.sftp.create_dir(remote).await.with_context(|| format!("mkdir {remote}"))?;
-            }
-            let mut entries = tokio::fs::read_dir(local).await?;
-            while let Some(e) = entries.next_entry().await? {
-                let name = e.file_name().to_string_lossy().into_owned();
-                Box::pin(self.upload(&e.path(), &join(remote, &name), progress)).await?;
-            }
-            return Ok(());
-        }
+    /// Copy a local file (already known not to be a directory) to `remote`.
+    pub async fn upload_file(&self, local: &Path, remote: &str, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<()> {
         let mut src = tokio::fs::File::open(local).await.with_context(|| format!("open {}", local.display()))?;
         let mut dst = self.sftp.create(remote).await.with_context(|| format!("create {remote}"))?;
         let mut buf = vec![0u8; CHUNK];
@@ -244,8 +226,8 @@ fn unsafe_name(name: &str) -> bool {
 }
 
 impl SftpClient {
-    /// Upload local files and folders into `remote_dir` (a folder keeps its name), one file at a time.
-    /// Cancelling stops before the next file.
+    /// Upload local files and folders into `remote_dir` concurrently (up to 8 in flight).
+    /// Cancelling stops before new files start.
     pub async fn upload_many(
         &self,
         locals: Vec<PathBuf>,
@@ -253,50 +235,72 @@ impl SftpClient {
         on: &(dyn Fn(Progress) + Send + Sync),
         cancel: &std::sync::atomic::AtomicBool,
     ) -> TransferResult {
-        // Flatten: (local file, remote path), creating folders as they come.
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        fn walk(local: &Path, remote: String, dirs: &mut Vec<String>, files: &mut Vec<(PathBuf, String)>) {
-            if local.is_dir() {
-                dirs.push(remote.clone());
-                if let Ok(rd) = std::fs::read_dir(local) {
-                    for e in rd.flatten() {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        walk(&e.path(), join(&remote, &name), dirs, files);
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Run blocking filesystem walk off the shared tokio SSH runtime.
+        let (dirs, files) = tokio::task::spawn_blocking(move || {
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            fn walk(local: &Path, remote: String, dirs: &mut Vec<String>, files: &mut Vec<(PathBuf, String)>) {
+                if local.is_dir() {
+                    dirs.push(remote.clone());
+                    if let Ok(rd) = std::fs::read_dir(local) {
+                        for e in rd.flatten() {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            walk(&e.path(), join(&remote, &name), dirs, files);
+                        }
                     }
+                } else {
+                    files.push((local.to_owned(), remote));
                 }
-            } else {
-                files.push((local.to_owned(), remote));
             }
-        }
-        for l in &locals {
-            let name = l.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            walk(l, join(&remote_dir, &name), &mut dirs, &mut files);
-        }
-        let mut result = TransferResult { total: files.len(), ..Default::default() };
+            for l in &locals {
+                let name = l.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                walk(l, join(&remote_dir, &name), &mut dirs, &mut files);
+            }
+            (dirs, files)
+        })
+        .await
+        .unwrap_or_default();
+
+        let total = files.len();
+        let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::default();
         for d in dirs {
             if self.sftp.metadata(&d).await.is_err()
                 && let Err(e) = self.sftp.create_dir(&d).await
             {
-                result.errors.push(format!("{d}: {e}"));
+                errors.lock().unwrap().push(format!("{d}: {e}"));
             }
         }
-        for (i, (local, remote)) in files.into_iter().enumerate() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                result.cancelled = true;
-                break;
-            }
-            on(Progress { current: i + 1, total: result.total, file: remote.clone() });
-            match self.upload(&local, &remote, &|_| {}).await {
-                Ok(()) => result.transferred += 1,
-                Err(e) => result.errors.push(format!("{remote}: {e:#}")),
-            }
+        let started = AtomicUsize::new(0);
+        let transferred = AtomicUsize::new(0);
+        futures::stream::iter(files.into_iter())
+            .take_while(|_| futures::future::ready(!cancel.load(Ordering::Relaxed)))
+            .for_each_concurrent(8, |(local, remote)| {
+                let (started, transferred, errors) = (&started, &transferred, &errors);
+                async move {
+                    let current = started.fetch_add(1, Ordering::Relaxed) + 1;
+                    on(Progress { current, total, file: remote.clone() });
+                    match self.upload_file(&local, &remote, &|_| {}).await {
+                        Ok(()) => {
+                            transferred.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => errors.lock().unwrap().push(format!("{remote}: {e:#}")),
+                    }
+                }
+            })
+            .await;
+        TransferResult {
+            transferred: transferred.load(Ordering::Relaxed),
+            total,
+            cancelled: cancel.load(Ordering::Relaxed),
+            errors: errors.into_inner().unwrap(),
         }
-        result
     }
 
-    /// Download remote files and folders into `local_dir`; names that could
-    /// escape it ("..", slashes) are skipped.
+    /// Download remote files and folders into `local_dir` concurrently (up to 8 in flight);
+    /// names that could escape it ("..", slashes) are skipped.
     pub async fn download_many(
         &self,
         remotes: Vec<(String, bool)>,
@@ -304,14 +308,17 @@ impl SftpClient {
         on: &(dyn Fn(Progress) + Send + Sync),
         cancel: &std::sync::atomic::AtomicBool,
     ) -> TransferResult {
-        let mut result = TransferResult::default();
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::default();
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut stack: Vec<(String, PathBuf)> = Vec::new();
         for (path, is_dir) in remotes {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
             if unsafe_name(&name) {
-                result.errors.push(format!("{path}: unsafe name, skipped"));
+                errors.lock().unwrap().push(format!("{path}: unsafe name, skipped"));
                 continue;
             }
             let local = local_dir.join(&name);
@@ -323,38 +330,50 @@ impl SftpClient {
                 Ok(entries) => {
                     for e in entries {
                         if unsafe_name(&e.name) {
-                            result.errors.push(format!("{}: unsafe name, skipped", join(&remote, &e.name)));
+                            errors.lock().unwrap().push(format!("{}: unsafe name, skipped", join(&remote, &e.name)));
                             continue;
                         }
                         let (r, l) = (join(&remote, &e.name), local.join(&e.name));
                         if e.is_dir { stack.push((r, l)) } else { files.push((r, l)) }
                     }
                 }
-                Err(e) => result.errors.push(format!("{remote}: {e:#}")),
+                Err(e) => errors.lock().unwrap().push(format!("{remote}: {e:#}")),
             }
         }
-        result.total = files.len();
+        let total = files.len();
         for d in dirs {
             if let Err(e) = tokio::fs::create_dir_all(&d).await {
-                result.errors.push(format!("{}: {e}", d.display()));
+                errors.lock().unwrap().push(format!("{}: {e}", d.display()));
             }
         }
-        for (i, (remote, local)) in files.into_iter().enumerate() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                result.cancelled = true;
-                break;
-            }
-            if !local.starts_with(&local_dir) {
-                result.errors.push(format!("{remote}: target escapes download dir, skipped"));
-                continue;
-            }
-            on(Progress { current: i + 1, total: result.total, file: local.to_string_lossy().into_owned() });
-            match self.download(&remote, &local, &|_| {}).await {
-                Ok(()) => result.transferred += 1,
-                Err(e) => result.errors.push(format!("{remote}: {e:#}")),
-            }
+        let started = AtomicUsize::new(0);
+        let transferred = AtomicUsize::new(0);
+        futures::stream::iter(files.into_iter())
+            .take_while(|_| futures::future::ready(!cancel.load(Ordering::Relaxed)))
+            .for_each_concurrent(8, |(remote, local)| {
+                let (started, transferred, errors, local_dir) = (&started, &transferred, &errors, &local_dir);
+                async move {
+                    if !local.starts_with(local_dir) {
+                        errors.lock().unwrap().push(format!("{remote}: target escapes download dir, skipped"));
+                        return;
+                    }
+                    let current = started.fetch_add(1, Ordering::Relaxed) + 1;
+                    on(Progress { current, total, file: local.to_string_lossy().into_owned() });
+                    match self.download_file(&remote, &local, &|_| {}).await {
+                        Ok(()) => {
+                            transferred.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => errors.lock().unwrap().push(format!("{remote}: {e:#}")),
+                    }
+                }
+            })
+            .await;
+        TransferResult {
+            transferred: transferred.load(Ordering::Relaxed),
+            total,
+            cancelled: cancel.load(Ordering::Relaxed),
+            errors: errors.into_inner().unwrap(),
         }
-        result
     }
 }
 

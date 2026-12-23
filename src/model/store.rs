@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, mpsc};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,92 @@ pub struct NativeSettings {
     /// Whole-window UI zoom, as a Chromium zoom level (0 = 100%, ±0.5 a step; crate::ui).
     #[serde(default)]
     pub ui_zoom_level: f32,
+    /// Plugin ids the user switched on (crate::plugin); every other plugin stays off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_plugins: Vec<String>,
+    /// The windows open when Lite last went away, frontmost first (crate::windows reopens them).
+    /// Read leniently: an entry that doesn't parse is dropped, the rest of the file still loads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_windows")]
+    pub open_windows: Vec<SavedWindow>,
+    /// SplitGrid Remote (crate::remote): the relay, this Mac's id and each environment's switches.
+    #[serde(default, skip_serializing_if = "RemoteSettings::is_empty")]
+    pub remote: RemoteSettings,
+}
+
+/// `remote` in native-settings.json. Sign-in tokens are not here: they are sealed in their own file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSettings {
+    /// The relay's address (`wss://…`); empty: nothing is streamed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
+    /// This Mac, as the relay knows it: a random id made once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_id: String,
+    /// Per environment (= window): stream its agents, allow commands from the web. Both off by default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub envs: BTreeMap<String, RemoteEnv>,
+    /// What the web may start in a new pane (`spawn`), as typed in Settings → Remote; one for the app. None: never
+    /// set, so each window uses its defaults (crate::remote::launch); empty: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchers: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEnv {
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub control: bool,
+    /// Lets the phone open media files the agents named (images, audio, video, documents), read from this Mac.
+    #[serde(default)]
+    pub files: bool,
+}
+
+impl RemoteSettings {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn env(&self, env: &str) -> RemoteEnv {
+        self.envs.get(env).copied().unwrap_or_default()
+    }
+}
+
+/// One window in `openWindows`: the environment it shows and where it was.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedWindow {
+    pub env: String,
+    /// The windowed frame (for a fullscreen window, the frame it returns to), relative to its display.
+    pub bounds: SavedBounds,
+    #[serde(default)]
+    pub mode: WindowMode,
+    /// The display's UUID (stable across reboots); None when it couldn't be read.
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedBounds {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+fn lenient_windows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedWindow>, D::Error> {
+    let Value::Array(raw) = Value::deserialize(d)? else { return Ok(Vec::new()) };
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 fn default_env() -> String {
@@ -56,7 +143,15 @@ fn default_sidebar_width() -> f32 {
 
 impl Default for NativeSettings {
     fn default() -> Self {
-        Self { active_environment: default_env(), sidebar_width: default_sidebar_width(), sidebar_collapsed: false, ui_zoom_level: 0. }
+        Self {
+            active_environment: default_env(),
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+            ui_zoom_level: 0.,
+            enabled_plugins: Vec::new(),
+            open_windows: Vec::new(),
+            remote: RemoteSettings::default(),
+        }
     }
 }
 
@@ -68,6 +163,41 @@ pub struct Store {
 /// `~/Library/Application Support/<name>` on macOS.
 pub fn app_support_dir(name: &str) -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Library/Application Support").join(name)
+}
+
+/// Single ordered background writer for routine persistence so `write_atomic`
+/// (`fsync`) never stalls the GPUI main thread.
+enum IoMsg {
+    Run(Box<dyn FnOnce() + Send>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+static IO_TX: LazyLock<mpsc::Sender<IoMsg>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<IoMsg>();
+    let _ = std::thread::Builder::new().name("store-writer".into()).spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                IoMsg::Run(job) => job(),
+                IoMsg::Flush(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    tx
+});
+
+/// Run a disk write on the ordered background writer thread (FIFO).
+pub fn enqueue_io(job: impl FnOnce() + Send + 'static) {
+    let _ = IO_TX.send(IoMsg::Run(Box::new(job)));
+}
+
+/// Wait until all previously enqueued background writes have completed on disk.
+pub fn flush_pending_io() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if IO_TX.send(IoMsg::Flush(tx)).is_ok() {
+        let _ = rx.recv();
+    }
 }
 
 /// Write via a temp file + rename, so a crash mid-write never leaves half a file.
@@ -113,7 +243,7 @@ impl Store {
 
     /// The Electron app's `app-settings.json` (shared: both apps read and write it).
     pub fn app_settings(&self) -> Map<String, Value> {
-        fs::read(self.app_settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        (*crate::app_settings::read_cached(&self.app_settings_path())).clone()
     }
 
     /// Change some keys of `app-settings.json`, keeping every other one as it
@@ -239,6 +369,57 @@ impl Store {
         s.ui_zoom_level = level;
         self.save_settings(&s)
     }
+
+    /// Persist the enabled plugin ids alone (read-modify-write, like the zoom level).
+    pub fn save_enabled_plugins(&self, ids: &[String]) -> Result<()> {
+        let mut s = self.settings();
+        s.enabled_plugins = ids.to_vec();
+        self.save_settings(&s)
+    }
+
+    /// Persist SplitGrid Remote's settings alone (read-modify-write, like the zoom level): `edit` changes them.
+    pub fn update_remote(&self, edit: impl FnOnce(&mut RemoteSettings)) -> Result<RemoteSettings> {
+        let mut s = self.settings();
+        edit(&mut s.remote);
+        s.remote.envs.retain(|_, e| *e != RemoteEnv::default());
+        self.save_settings(&s)?;
+        Ok(s.remote)
+    }
+
+    /// This Mac's remote device id, made (and saved) on first use.
+    pub fn remote_device_id(&self) -> String {
+        let id = self.settings().remote.device_id;
+        if !id.is_empty() {
+            return id;
+        }
+        let fresh = random_uuid();
+        match self.update_remote(|r| r.device_id = fresh.clone()) {
+            Ok(r) => r.device_id,
+            Err(e) => {
+                log::error!("saving the remote device id: {e:#}");
+                fresh
+            }
+        }
+    }
+
+    /// Persist the open windows alone (read-modify-write: two windows never undo each other's other fields).
+    pub fn save_open_windows(&self, windows: &[SavedWindow]) -> Result<()> {
+        let mut s = self.settings();
+        if s.open_windows == windows {
+            return Ok(());
+        }
+        s.open_windows = windows.to_vec();
+        self.save_settings(&s)
+    }
+}
+
+/// A random (version 4) UUID.
+pub fn random_uuid() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 /// Environment ids become file names: keep them to safe characters, like SplitGrid does.
@@ -331,7 +512,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(store.settings(), NativeSettings::default());
-        let s = NativeSettings { active_environment: "env-x".into(), sidebar_width: 300., sidebar_collapsed: true, ui_zoom_level: 0. };
+        let s = NativeSettings { active_environment: "env-x".into(), sidebar_width: 300., sidebar_collapsed: true, ..NativeSettings::default() };
         store.save_settings(&s).unwrap();
         assert_eq!(store.settings(), s);
     }
@@ -347,6 +528,102 @@ mod tests {
         let s = store.settings();
         assert_eq!(s.ui_zoom_level, 1.5);
         assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
+    }
+
+    #[test]
+    fn remote_settings_persist_per_env_and_keep_the_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.save_enabled_plugins(&["forma".into()]).unwrap();
+        assert_eq!(store.settings().remote.env("env-a"), RemoteEnv::default(), "off by default");
+        store.update_remote(|r| {
+            r.relay_url = "wss://relay.example".into();
+            r.envs.insert("env-a".into(), RemoteEnv { stream: true, control: false, files: false });
+            r.envs.insert("env-b".into(), RemoteEnv::default());
+        })
+        .unwrap();
+        let s = store.settings();
+        assert_eq!(s.enabled_plugins, ["forma"]);
+        assert_eq!(s.remote.relay_url, "wss://relay.example");
+        assert_eq!(s.remote.env("env-a"), RemoteEnv { stream: true, control: false, files: false });
+        assert!(!s.remote.envs.contains_key("env-b"), "an all-off env is not kept");
+        let id = store.remote_device_id();
+        assert_eq!((id.len(), id.as_bytes()[14]), (36, b'4'));
+        assert_eq!(store.remote_device_id(), id, "made once");
+        let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"relayUrl\"") && raw.contains("\"deviceId\""), "{raw}");
+    }
+
+    #[test]
+    fn remote_launchers_tell_never_set_from_none() {
+        let old: RemoteSettings = serde_json::from_str(r#"{ "relayUrl": "wss://r", "envs": { "e": { "stream": true } } }"#).unwrap();
+        assert_eq!(old.launchers, None, "an older file: never set");
+        assert!(!serde_json::to_string(&old).unwrap().contains("launchers"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.update_remote(|r| r.launchers = Some(Vec::new())).unwrap();
+        assert_eq!(store.settings().remote.launchers, Some(Vec::new()), "set to none is kept");
+        store.update_remote(|r| r.launchers = Some(vec!["ccc".into()])).unwrap();
+        assert_eq!(store.settings().remote.launchers.as_deref(), Some(&["ccc".to_owned()][..]));
+        let raw = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(raw.contains("\"launchers\""), "{raw}");
+    }
+
+    #[test]
+    fn enabled_plugins_persist_alone_in_the_lite_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-x","sidebarWidth":250}"#).unwrap();
+        assert!(store.settings().enabled_plugins.is_empty(), "off until enabled");
+        store.save_enabled_plugins(&["forma".into()]).unwrap();
+        let s = store.settings();
+        assert_eq!(s.enabled_plugins, ["forma"]);
+        assert_eq!((s.active_environment.as_str(), s.sidebar_width), ("env-x", 250.), "the rest untouched");
+        assert!(!store.app_settings_path().exists(), "not in the shared app-settings.json");
+    }
+
+    fn window(env: &str, mode: WindowMode) -> SavedWindow {
+        SavedWindow { env: env.into(), bounds: SavedBounds { x: 10., y: 40., w: 1200., h: 800. }, mode, display: Some("D-1".into()) }
+    }
+
+    #[test]
+    fn open_windows_persist_alone_and_older_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-x","sidebarWidth":250,"enabledPlugins":["forma"]}"#).unwrap();
+        assert!(store.settings().open_windows.is_empty(), "a file without the key loads as before");
+        let list = vec![window("env-x", WindowMode::Fullscreen), window("default", WindowMode::Windowed)];
+        store.save_open_windows(&list).unwrap();
+        let s = store.settings();
+        assert_eq!(s.open_windows, list);
+        assert_eq!((s.active_environment.as_str(), s.sidebar_width, s.enabled_plugins.as_slice()), ("env-x", 250., &["forma".to_owned()][..]));
+        let raw: Value = serde_json::from_slice(&fs::read(dir.path().join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            raw["openWindows"][0],
+            serde_json::json!({"env": "env-x", "bounds": {"x": 10.0, "y": 40.0, "w": 1200.0, "h": 800.0}, "mode": "fullscreen", "display": "D-1"})
+        );
+        // An empty list leaves no key behind.
+        store.save_open_windows(&[]).unwrap();
+        assert!(!String::from_utf8(fs::read(dir.path().join(SETTINGS_FILE)).unwrap()).unwrap().contains("openWindows"));
+    }
+
+    #[test]
+    fn a_bad_window_entry_is_dropped_not_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let ok = r#"{"env":"a","bounds":{"x":0,"y":0,"w":900,"h":600}}"#;
+        let file = format!(
+            r#"{{"activeEnvironment":"env-x","sidebarWidth":250,"openWindows":[{ok},{{"env":"b","bounds":null}},{{"env":"c","bounds":{{"x":0,"y":0,"w":9,"h":9}},"mode":"minimized"}},7]}}"#
+        );
+        fs::write(dir.path().join(SETTINGS_FILE), file).unwrap();
+        let s = store.settings();
+        assert_eq!(s.active_environment, "env-x", "the rest of the file still loads");
+        assert_eq!(s.open_windows.len(), 1);
+        assert_eq!((s.open_windows[0].env.as_str(), s.open_windows[0].mode, s.open_windows[0].display.as_deref()), ("a", WindowMode::Windowed, None));
+        // Not a list at all: no windows, the rest still loads.
+        fs::write(dir.path().join(SETTINGS_FILE), br#"{"activeEnvironment":"env-y","openWindows":"x"}"#).unwrap();
+        let s = store.settings();
+        assert_eq!((s.active_environment.as_str(), s.open_windows.len()), ("env-y", 0));
     }
 }
 

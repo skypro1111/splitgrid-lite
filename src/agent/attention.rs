@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::activity::{self, State, TermActivity};
 
 /// The agent CLIs that get a status (SplitGrid's AGENT_COMMANDS).
-pub const AGENT_COMMANDS: [&str; 4] = ["claude", "codex", "cursor", "opencode"];
+pub const AGENT_COMMANDS: [&str; 5] = ["claude", "codex", "cursor", "opencode", "agy"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -56,6 +56,17 @@ impl Attention {
     /// The agent session terminal `id`'s hooks follow, while one runs.
     pub fn session(&self, id: &str) -> Option<&str> {
         self.activity.get(id)?.session.as_deref()
+    }
+
+    /// Terminal `id`'s turn state as its hooks left it (SplitGrid Remote reads it).
+    pub fn activity(&self, id: &str) -> Option<&TermActivity> {
+        self.activity.get(id)
+    }
+
+    /// The one-line detail of terminal `id`'s current state, when its last report was about that state.
+    pub fn current_detail(&self, id: &str) -> Option<&str> {
+        let state = self.activity.get(id)?.state;
+        self.detail.get(id).filter(|(s, _)| *s == state).and_then(|(_, d)| d.as_deref())
     }
 
     /// Its hooks last said terminal `id`'s agent is mid-turn.

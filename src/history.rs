@@ -103,6 +103,7 @@ pub fn config(store: &Store) -> HistoryConfig {
     HistoryConfig {
         root_dir: store.dir().join("history"),
         projects_dir: projects_dir(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(), &home),
+        antigravity_dirs: sg_history::antigravity::app_dirs(&home),
         workspaces: Arc::new(cached_workspaces(store.clone())),
         claude_binary: Arc::new(move || claude_binary(&settings.app_settings())),
         log: Arc::new(|line| log::info!("[history] {line}")),

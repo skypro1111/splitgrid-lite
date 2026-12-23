@@ -67,6 +67,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
         KeyBinding::new("tab", NoAction, Some("ResultGrid")),
         KeyBinding::new("shift-tab", NoAction, Some("ResultGrid")),
+        // A plugin pane gets every key its bindings don't claim, Tab included (plugin/pane.rs).
+        KeyBinding::new("tab", NoAction, Some("PluginPane")),
+        KeyBinding::new("shift-tab", NoAction, Some("PluginPane")),
         // Only from a terminal: in the notes or a text field ⌘W must not close a pane.
         KeyBinding::new("cmd-w", ClosePane, Some("Terminal")),
         KeyBinding::new("cmd-n", NewWorkspace, None),
@@ -84,11 +87,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-=", ZoomIn, Some("Terminal")),
         KeyBinding::new("cmd--", ZoomOut, Some("Terminal")),
         KeyBinding::new("cmd-0", ZoomReset, Some("Terminal")),
-        KeyBinding::new("cmd-=", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd-+", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd-shift-=", ZoomIn, Some("Ide")),
-        KeyBinding::new("cmd--", ZoomOut, Some("Ide")),
-        KeyBinding::new("cmd-0", ZoomReset, Some("Ide")),
+        KeyBinding::new("cmd-=", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd-+", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd-shift-=", ZoomIn, Some("Code")),
+        KeyBinding::new("cmd--", ZoomOut, Some("Code")),
+        KeyBinding::new("cmd-0", ZoomReset, Some("Code")),
         // Everywhere else (sidebar, title strip, SQL / SFTP panes, text fields):
         // the whole window's UI, like the Electron app's page zoom. The pane
         // bindings above are deeper in the context stack, so they win there.
@@ -111,10 +114,13 @@ pub fn ui_zoom(step: crate::ui::Step, cx: &mut App) {
         return;
     }
     crate::ui::apply(level, cx);
-    if let Some(shared) = cx.try_global::<crate::windows::Shared>()
-        && let Err(e) = shared.store.save_ui_zoom_level(level)
-    {
-        log::error!("saving the UI zoom: {e:#}");
+    if let Some(shared) = cx.try_global::<crate::windows::Shared>() {
+        let store = shared.store.clone();
+        crate::model::store::enqueue_io(move || {
+            if let Err(e) = store.save_ui_zoom_level(level) {
+                log::error!("saving the UI zoom: {e:#}");
+            }
+        });
     }
 }
 
@@ -202,6 +208,8 @@ pub struct AppView {
     pub(crate) collapsed_ui: crate::collapsed::CollapsedUi,
     /// Focus mode's open/close reveal: (start, closing).
     pub(crate) focus_anim: Option<(Instant, bool)>,
+    /// The window was in front at the last attention refresh (once a second): for [`Self::watched_pane`].
+    pub(crate) window_active: bool,
     /// The lifted pane's tile, relative to the grid: where the reveal starts and ends.
     pub(crate) focus_from: Option<Bounds<Pixels>>,
     /// Each pane's on-screen bounds and the grid area's, from the last frame.
@@ -241,6 +249,8 @@ pub struct AppView {
     pub(crate) renaming: Option<Renaming>,
     /// Agent sessions seen to be one-shot runs (`claude -p`), never offered for resume.
     pub(crate) one_shot_sessions: std::collections::HashSet<String>,
+    /// Antigravity conversations being handed over to Claude Code, or whose hand-over failed, by pane.
+    pub(crate) handoffs: HashMap<String, crate::agent::handoff::Handoff>,
     /// The notes text last pushed into the textarea, to tell its own edits from ours.
     notes_shown: String,
     _subscriptions: Vec<Subscription>,
@@ -260,20 +270,29 @@ pub struct AppView {
     /// The open Workspace Settings modal (SFTP sync, sync_settings.rs).
     pub(crate) sync_settings: Option<crate::sync_settings::SyncSettingsUi>,
     pub(crate) sftp_panes: HashMap<String, (Entity<crate::sftp_pane::SftpPane>, Subscription)>,
-    pub(crate) ide_panes: HashMap<String, (Entity<crate::ide::IdePane>, Subscription)>,
-    /// What each IDE pane was last told about its workspace's sync (push_ide_sync).
-    pub(crate) ide_sync_seen: HashMap<String, (bool, Option<serde_json::Value>)>,
+    /// IDE panes (crate::code, the Code pane), by container id.
+    pub(crate) ide_panes: HashMap<String, (Entity<crate::code::CodePane>, Subscription)>,
+    /// The last `sftp_sync::sync_rev()` pushed to each IDE pane (push_ide_sync).
+    pub(crate) ide_sync_seen: HashMap<String, u64>,
     /// A running IDE push / pull per IDE pane: its cancel flag.
     pub(crate) ide_sftp_runs: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    pub(crate) sql_panes: HashMap<String, (Entity<crate::sql_pane::SqlPane>, Subscription)>,
+    /// SQL panes (crate::query), by container id.
+    pub(crate) sql_panes: HashMap<String, (Entity<crate::query::SqlPane>, Subscription)>,
     /// Browser panes of every workspace in this window (browser/panes.rs).
     pub(crate) browser_panes: HashMap<String, crate::browser::panes::Entry>,
+    /// Plugin panes by container id, and when the plugins were last looked at (plugin/app.rs).
+    pub(crate) plugins: crate::plugin::app::PluginPanes,
+    /// Each type picker's measured body (unscaled px) by container id, for laying out its tiles (ssh_ui.rs).
+    pub(crate) picker_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
     pub(crate) settings_tab: Option<crate::settings::SettingsTab>,
     pub(crate) manager: crate::settings::ManagerState,
     /// The agent bridge (receiver port, token, switches); None when it couldn't start.
     pub(crate) agent: Option<Rc<crate::agent::AgentConfig>>,
     /// Agent terminals' Working / Waiting / Done, and what the user hasn't seen yet.
     pub(crate) attention: crate::agent::attention::Attention,
+    /// Discrete dot frame (`0..3`) and ~467ms timer for sidebar `Working` indicators.
+    pub(crate) working_step: usize,
+    pub(crate) working_tick: Option<Task<()>>,
     /// Terminals waiting for Claude's usage limit to reset (crate::agent::limit): the
     /// timer that types `continue`, dropped (cancelled) when the user goes on first.
     pub(crate) limit_waits: HashMap<String, Task<()>>,
@@ -285,6 +304,8 @@ pub struct AppView {
     debug_layout_seen: Option<String>,
     /// Terminals' process trees and ports, and their popovers / task manager (procs/ui.rs).
     pub(crate) procs: crate::procs::ui::Procs,
+    /// SplitGrid Remote: this window's sign-in and producer (crate::remote).
+    pub(crate) remote: crate::remote::WindowRemote,
 }
 
 impl AppView {
@@ -307,13 +328,15 @@ impl AppView {
         })
         .detach();
         let state = load_state(&store, &env_id);
+        // The plugins registry is app-wide; the first window reads the plugins folder.
+        crate::plugin::init(&store, cx);
 
         let notes = cx.new(|cx| TextareaState::new(window, cx).placeholder("Next steps, reminders, anything…"));
         let todo_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a task…  (Enter)"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         let ssh_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections…"));
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&notes, window, |this, input, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
@@ -338,6 +361,8 @@ impl AppView {
                 _ => {}
             }),
         ];
+        // Its frame, mode, display and activation, for the windows reopened next time.
+        subscriptions.extend(crate::windows::watch(window, cx));
 
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -355,6 +380,8 @@ impl AppView {
                     this.reconcile_sync_watchers(cx);
                     // Persistent terminals: session names, Settings status.
                     this.ptyd_poll(cx);
+                    // SplitGrid Remote: the layout, the activity sweep, settings saved in Settings.
+                    this.remote_sync(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -406,6 +433,7 @@ impl AppView {
             focus_by_ws: HashMap::new(),
             collapsed_ui: Default::default(),
             focus_anim: None,
+            window_active: false,
             focus_from: None,
             pane_bounds: Default::default(),
             ws_row_bounds: Default::default(),
@@ -428,6 +456,7 @@ impl AppView {
             rename_input,
             renaming: None,
             one_shot_sessions: Default::default(),
+            handoffs: Default::default(),
             notes_shown: String::new(),
             _subscriptions: subscriptions,
             _poll: poll,
@@ -446,6 +475,8 @@ impl AppView {
             ide_sftp_runs: HashMap::new(),
             sql_panes: HashMap::new(),
             browser_panes: HashMap::new(),
+            plugins: Default::default(),
+            picker_sizes: Default::default(),
             settings_tab: match std::env::var("SPLITGRID_DEBUG_OPEN").as_deref() {
                 Ok("settings") => Some(crate::settings::SettingsTab::Ssh),
                 Ok("skills") => Some(crate::settings::SettingsTab::Skills),
@@ -455,11 +486,14 @@ impl AppView {
             manager: Default::default(),
             agent: shared.agent.clone(),
             attention: Default::default(),
+            working_step: 0,
+            working_tick: None,
             limit_waits: HashMap::new(),
             limit_answered: HashMap::new(),
             app_settings_seen: None,
             debug_layout_seen: None,
             procs: Default::default(),
+            remote: Default::default(),
         }
     }
 
@@ -509,7 +543,7 @@ impl AppView {
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let _ = this.update(cx, |this, _| this.flush());
+            let _ = this.update(cx, |this, _| this.flush_async());
         }));
         cx.notify();
     }
@@ -554,8 +588,22 @@ impl AppView {
         .detach();
     }
 
+    fn flush_async(&mut self) {
+        self.save_task = None;
+        let store = self.store.clone();
+        let env_id = self.env_id.clone();
+        let state = self.state.clone();
+        crate::history::workspaces_saved(&self.env_id, &self.state);
+        crate::model::store::enqueue_io(move || {
+            if let Err(e) = store.save(&env_id, &state) {
+                log::error!("saving environment {env_id}: {e:#}");
+            }
+        });
+    }
+
     fn flush(&mut self) {
         self.save_task = None;
+        crate::model::store::flush_pending_io();
         if let Err(e) = self.store.save(&self.env_id, &self.state) {
             log::error!("saving environment {}: {e:#}", self.env_id);
         }
@@ -566,9 +614,18 @@ impl AppView {
         self.settings.active_environment = self.env_id.clone();
         // App-wide, and maybe changed from another window since this one loaded.
         self.settings.ui_zoom_level = crate::ui::level();
-        if let Err(e) = self.store.save_settings(&self.settings) {
-            log::error!("saving settings: {e:#}");
-        }
+        let store = self.store.clone();
+        let mut settings = self.settings.clone();
+        crate::model::store::enqueue_io(move || {
+            // Saved on their own (Store::save_enabled_plugins, save_open_windows): keep what is on disk, not this window's copy.
+            let on_disk = store.settings();
+            settings.enabled_plugins = on_disk.enabled_plugins;
+            settings.open_windows = on_disk.open_windows;
+            settings.remote = on_disk.remote;
+            if let Err(e) = store.save_settings(&settings) {
+                log::error!("saving settings: {e:#}");
+            }
+        });
     }
 
     // ── Environments ────────────────────────────────────────────────────────
@@ -626,6 +683,7 @@ impl AppView {
         self.envs = self.store.list_envs();
         if self.env_id == env_id {
             self.env_id = DEFAULT_ENV.into();
+            crate::windows::set_env(window.window_handle(), DEFAULT_ENV, cx);
             self.state = load_state(&self.store, DEFAULT_ENV);
             self.save_settings();
             self.after_switch(window, cx);
@@ -690,12 +748,34 @@ impl AppView {
     }
 
     pub(crate) fn new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = format!("Workspace {}", self.state.workspaces.len() + 1);
-        let ws = Workspace::new(name.clone(), None);
-        let id = ws.id.clone();
-        self.state.workspaces.push(ws);
+        let id = self.push_workspace(None, None);
+        let name = self.state.workspaces.last().map(|w| w.name.clone()).unwrap_or_default();
         self.switch_workspace(id.clone(), window, cx);
         self.start_rename(Renaming::Workspace(id), name, window, cx);
+    }
+
+    /// A new workspace at the end of the list (not switched to; the caller saves): named `name`, else after its
+    /// folder `dir`, else "Workspace N". Its id.
+    pub(crate) fn push_workspace(&mut self, name: Option<String>, dir: Option<String>) -> String {
+        let name = name
+            .or_else(|| dir.as_deref().and_then(|d| std::path::Path::new(d).file_name()).map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| format!("Workspace {}", self.state.workspaces.len() + 1));
+        let ws = Workspace::new(name, dir);
+        let id = ws.id.clone();
+        self.state.workspaces.push(ws);
+        id
+    }
+
+    /// Make `dir` workspace `ws_id`'s working directory (new panes start there); one still named "Workspace N"
+    /// takes the folder's name. The caller saves.
+    pub(crate) fn set_workspace_folder(&mut self, ws_id: &str, dir: &std::path::Path) {
+        if let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            let default_name = ws.name.starts_with("Workspace ");
+            ws.working_directory = Some(dir.to_string_lossy().into_owned());
+            if default_name && let Some(base) = dir.file_name() {
+                ws.name = base.to_string_lossy().into_owned();
+            }
+        }
     }
 
     /// A new workspace on a folder, named after it ("+ workspace → Open").
@@ -709,13 +789,7 @@ impl AppView {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                let name = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("Workspace {}", this.state.workspaces.len() + 1));
-                let ws = Workspace::new(name, Some(dir.to_string_lossy().into_owned()));
-                let id = ws.id.clone();
-                this.state.workspaces.push(ws);
+                let id = this.push_workspace(None, Some(dir.to_string_lossy().into_owned()));
                 this.switch_workspace(id, window, cx);
                 this.changed(cx);
             });
@@ -792,13 +866,7 @@ impl AppView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if let Some(ws) = this.state.workspaces.iter_mut().find(|w| w.id == ws_id) {
-                    let default_name = ws.name.starts_with("Workspace ");
-                    ws.working_directory = Some(dir.to_string_lossy().into_owned());
-                    if default_name && let Some(base) = dir.file_name() {
-                        ws.name = base.to_string_lossy().into_owned();
-                    }
-                }
+                this.set_workspace_folder(&ws_id, &dir);
                 this.changed(cx);
             });
         })
@@ -1133,10 +1201,10 @@ impl AppView {
             if !root.is_dir() {
                 continue;
             }
-            let pane = cx.new(|cx| crate::ide::IdePane::new(root, state, zoom, window, cx));
+            let pane = cx.new(|cx| crate::code::CodePane::new(root, state, zoom, window, cx));
             let pid = id.clone();
-            let sub = cx.subscribe(&pane, move |this, _, ev: &crate::ide::IdeEvent, cx| match ev {
-                crate::ide::IdeEvent::State(state) => {
+            let sub = cx.subscribe(&pane, move |this, _, ev: &crate::code::CodeEvent, cx| match ev {
+                crate::code::CodeEvent::State(state) => {
                     if let Some(c) = this.state.workspaces.iter_mut().find_map(|w| w.container_mut(&pid))
                         && let Ok(v) = serde_json::to_value(state)
                         && c.content.extra.get("ideState") != Some(&v)
@@ -1145,9 +1213,9 @@ impl AppView {
                         this.changed(cx);
                     }
                 }
-                crate::ide::IdeEvent::Cursor => cx.notify(),
-                crate::ide::IdeEvent::Sftp { push, paths, root } => this.ide_sftp(&pid, *push, paths.clone(), root.clone(), cx),
-                crate::ide::IdeEvent::SftpCancel => this.ide_sftp_cancel(&pid),
+                crate::code::CodeEvent::Cursor => cx.notify(),
+                crate::code::CodeEvent::Sftp { push, paths, root } => this.ide_sftp(&pid, *push, paths.clone(), root.clone(), cx),
+                crate::code::CodeEvent::SftpCancel => this.ide_sftp_cancel(&pid),
             });
             self.ide_panes.insert(id, (pane, sub));
         }
@@ -1176,7 +1244,7 @@ impl AppView {
     }
 
     /// A SQL pane's live view, made now if it has none (an agent drives a hidden workspace's pane).
-    pub(crate) fn sql_pane_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::sql_pane::SqlPane>> {
+    pub(crate) fn sql_pane_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::query::SqlPane>> {
         if let Some((pane, _)) = self.sql_panes.get(id) {
             return Some(pane.clone());
         }
@@ -1185,11 +1253,11 @@ impl AppView {
         Some(self.create_sql_pane(id.to_owned(), state, window, cx))
     }
 
-    fn create_sql_pane(&mut self, id: String, state: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::sql_pane::SqlPane> {
-        let pane = cx.new(|cx| crate::sql_pane::SqlPane::new(state.as_ref(), window, cx));
+    fn create_sql_pane(&mut self, id: String, state: Option<serde_json::Value>, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::query::SqlPane> {
+        let pane = cx.new(|cx| crate::query::SqlPane::new(state.as_ref(), window, cx));
         let pid = id.clone();
-        let sub = cx.subscribe(&pane, move |this, _, ev: &crate::sql_pane::SqlEvent, cx| match ev {
-            crate::sql_pane::SqlEvent::State(state) => {
+        let sub = cx.subscribe(&pane, move |this, _, ev: &crate::query::SqlEvent, cx| match ev {
+            crate::query::SqlEvent::State(state) => {
                 if let Some(c) = this.state.workspaces.iter_mut().find_map(|w| w.container_mut(&pid))
                     && c.content.extra.get("sqlState") != Some(state)
                 {
@@ -1197,7 +1265,7 @@ impl AppView {
                     this.changed(cx);
                 }
             }
-            crate::sql_pane::SqlEvent::Close => this.close_pane(&pid, cx),
+            crate::query::SqlEvent::Close => this.close_pane(&pid, cx),
         });
         self.sql_panes.insert(id, (pane.clone(), sub));
         pane
@@ -1290,7 +1358,9 @@ impl AppView {
         let pane_id = id.clone();
         let subscription = cx.subscribe(&view, move |this, _, ev: &TerminalEvent, cx| match ev {
             TerminalEvent::Exited => this.close_pane(&pane_id, cx),
-            TerminalEvent::TitleChanged => cx.notify(),
+            // TerminalView.title is not rendered by AppView; ignore OSC title spinners
+            // (e.g. Claude Code's ~10Hz Braille title updates) to avoid wasted redraws.
+            TerminalEvent::TitleChanged => {}
             TerminalEvent::Remote(status) => this.on_remote_status(&pane_id, status.clone(), cx),
             TerminalEvent::Command(command) => this.record_recent_command(command, cx),
             TerminalEvent::OpenLink(target) => this.open_link(target.clone(), cx),
@@ -1490,6 +1560,9 @@ impl AppView {
         } else if let Some(entry) = self.browser_panes.get(&id) {
             let pane = entry.pane.clone();
             window.defer(cx, move |window, cx| pane.update(cx, |p, cx| p.focus_page(window, cx)));
+        } else if let Some(pane) = self.plugin_pane(&id) {
+            let handle = pane.read(cx).focus_handle().clone();
+            window.defer(cx, move |window, cx| handle.focus(window, cx));
         }
     }
 
@@ -1569,7 +1642,7 @@ impl AppView {
     /// ⌘+ / ⌘− / ⌘0 from the View menu: the focused pane's font when the keyboard
     /// is in a terminal, IDE or browser pane, else the window zoom (propagated).
     fn pane_or_ui_zoom(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        let in_pane = window.context_stack().iter().any(|c| c.contains("Terminal") || c.contains("Ide") || c.contains("BrowserPane"));
+        let in_pane = window.context_stack().iter().any(|c| c.contains("Terminal") || c.contains("Code") || c.contains("BrowserPane"));
         if in_pane {
             self.zoom_focused(step, cx);
         } else {
@@ -1604,6 +1677,14 @@ impl AppView {
             if step.is_some() { ws.set_zoom(&id, applied) } else { ws.clear_zoom(&id) }
         }
         self.changed(cx);
+    }
+
+    /// The pane the user is looking at now (crate::presence): no alert is raised for it.
+    pub(crate) fn watched_pane(&self) -> Option<&str> {
+        let focused = self.state.active().and_then(|w| w.focused_container_id.as_deref());
+        // The idle time is asked for only when it decides.
+        let idle = if self.window_active && focused.is_some() { crate::presence::idle_secs() } else { f64::INFINITY };
+        crate::presence::watched(self.window_active, focused, idle)
     }
 
     pub(crate) fn set_focused_pane(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1794,16 +1875,21 @@ fn load_state(store: &Store, env: &str) -> WorkspaceState {
         state.workspaces.push(Workspace::new("Workspace 1", None));
     }
     state.normalize();
+    crate::sftp_sync::bump_sync_rev();
     state
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_panes(window, cx);
+        self.ensure_plugin_panes(window, cx);
         self.ensure_proc_poll(cx);
         if self.settings_tab == Some(crate::settings::SettingsTab::General) {
             self.ensure_appearance_controls(window, cx);
             self.ensure_resume_command_field(window, cx);
+        }
+        if self.settings_tab == Some(crate::settings::SettingsTab::Remote) {
+            self.ensure_relay_field(window, cx);
         }
         if self.focus_pending && self.renaming.is_none() && self.popover.is_none() && self.editor.is_none() && self.settings_tab.is_none() && self.sync_settings.is_none() && !self.procs.overlay_open() {
             self.focus_pending = false;

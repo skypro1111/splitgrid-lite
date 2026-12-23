@@ -154,7 +154,7 @@ fn is_terminal(c: &Container) -> bool {
 }
 
 /// Custom name, else the pane's label, else what runs in it (zsh, claude…).
-pub(super) fn label_of(c: &Container, process: Option<&str>) -> String {
+pub(crate) fn label_of(c: &Container, process: Option<&str>) -> String {
     c.content
         .custom_name
         .as_deref()
@@ -260,7 +260,7 @@ impl AppView {
         }
     }
 
-    pub(super) fn process_name(&self, id: &str) -> Option<&str> {
+    pub(crate) fn process_name(&self, id: &str) -> Option<&str> {
         self.panes.get(id).and_then(|p| p.process.as_ref()).map(|p| p.name.as_str())
     }
 
@@ -434,11 +434,9 @@ impl AppView {
                 "mine": target == terminal,
             })),
             "read" => {
-                let text = self.panes.get(&target).map(|p| p.view.read(cx).text()).unwrap_or_default();
-                let lines: Vec<&str> = text.split('\n').collect();
                 let n = take_tail(args).filter(|n| *n > 0).unwrap_or(DEFAULT_TAIL_LINES);
-                let slice = &lines[lines.len().saturating_sub(n)..];
-                ok(json!({ "id": target, "lines": slice.len(), "truncated": lines.len() > slice.len(), "output": slice.join("\n") }))
+                let (output, lines, truncated) = self.panes.get(&target).map(|p| p.view.read(cx).text_tail(n)).unwrap_or_else(|| (String::new(), 1, false));
+                ok(json!({ "id": target, "lines": lines, "truncated": truncated, "output": output }))
             }
             "tree" => {
                 let pid = self.panes.get(&target).and_then(|p| p.view.read(cx).shell_pid());

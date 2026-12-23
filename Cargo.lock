@@ -5469,7 +5469,7 @@ dependencies = [
  "tokio-util",
  "twox-hash",
  "url",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -8441,6 +8441,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg-editor"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "ropey",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "sg-history"
 version = "0.1.0"
 dependencies = [
@@ -8459,6 +8468,16 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "ureq",
+]
+
+[[package]]
+name = "sg-plugin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -8786,6 +8805,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "ignore",
+ "image",
  "libc",
  "log",
  "lsp-types",
@@ -8796,6 +8816,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
  "objc2-web-kit",
+ "png",
  "rand 0.9.5",
  "regex",
  "russh",
@@ -8804,7 +8825,9 @@ dependencies = [
  "scrypt 0.11.0",
  "serde",
  "serde_json",
+ "sg-editor",
  "sg-history",
+ "sg-plugin",
  "sg-ptyd",
  "sha2 0.10.9",
  "sql-core",
@@ -8816,8 +8839,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "trash",
+ "tree-sitter",
  "tungstenite",
  "ui-agent",
+ "unicode-segmentation",
+ "ureq",
  "wry",
 ]
 
@@ -10139,8 +10165,11 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls 0.23.46",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -10300,7 +10329,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -10737,6 +10766,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

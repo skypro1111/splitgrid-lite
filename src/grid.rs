@@ -16,11 +16,11 @@ use crate::theme::*;
 
 /// The splitter's hit area; its line is drawn centred in it.
 const HANDLE: f32 = 6.;
-const PANE_PADDING: f32 = 8.;
+pub(crate) const PANE_PADDING: f32 = 8.;
 /// Above the header there is less: the header reads as everything from the pane's top edge down to its bottom
 /// line, so its buttons sit in the middle of that (their centre is as far from the top edge as from the line).
-const PANE_PADDING_TOP: f32 = 1.;
-const HEADER_H: f32 = 32.;
+pub(crate) const PANE_PADDING_TOP: f32 = 1.;
+pub(crate) const HEADER_H: f32 = 32.;
 
 /// `/Users/me/x` → `~/x`.
 pub fn tilde(path: &str) -> String {
@@ -117,26 +117,21 @@ impl AppView {
                     }])
                     .child(self.render_pane(&id, true, window, cx))
                     .child(
-                        // The purple frame breathes (opacity 0.55 ↔ 1 over 3.4s), as in Electron,
-                        // with a glow inward (the lifted box clips anything outside it).
+                        // Static glowing purple frame around the lifted focus-mode pane
+                        // (avoids 60–120fps continuous blur-shadow redraws of the whole window).
                         div()
                             .absolute()
                             .inset_0()
                             .rounded(px(8.))
                             .border(px(2.))
-                            .border_color(hexa(0xb98aec, 1.))
+                            .border_color(hexa(0xb98aec, 0.85))
                             .shadow(vec![BoxShadow {
-                                color: c(hexa(0xb082e2, 0.55)),
+                                color: c(hexa(0xb082e2, 0.45)),
                                 offset: point(px(0.), px(0.)),
                                 blur_radius: px(18.),
                                 spread_radius: px(1.),
                                 inset: true,
-                            }])
-                            .with_animation(
-                                "focus-glow",
-                                Animation::new(std::time::Duration::from_millis(3400)).repeat(),
-                                |d, t| d.opacity(0.55 + 0.45 * (1. - (t * std::f32::consts::TAU).cos()) / 2.),
-                            ),
+                            }]),
                     );
                 let lifted = match (clip, size) {
                     // Content pinned at full size; the clipping box moves over it.
@@ -316,32 +311,39 @@ impl AppView {
                 let drag_path = path.clone();
                 let active = matches!(&self.drag, Some(Drag::Split { path: p, .. }) if *p == path);
 
-                // Each side gets `ratio − 3px`, the splitter the 6px between:
-                // the first side spans the full ratio and the splitter overlaps it.
+                // First and second meet cleanly at `ratio`; the 6px splitter handle overlays the seam
+                // after both panes so `second`'s background never clips or dims the 1px divider line.
                 let half = px(HANDLE / 2.);
                 let first = div()
                     .relative()
                     .flex_none()
                     .overflow_hidden()
-                    .map(|d| if horizontal { d.h_full().w(relative(ratio)).mr(-half) } else { d.w_full().h(relative(ratio)).mb(-half) })
+                    .map(|d| if horizontal { d.h_full().w(relative(ratio)) } else { d.w_full().h(relative(ratio)) })
                     .child(self.render_node(&s.first, first_path, lifted, window, cx));
+                let second = div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_node(&s.second, second_path, lifted, window, cx));
                 let line = div()
-                    .bg(if active { c(TEXT_MUTED) } else { c(BORDER_SUBTLE) })
+                    .bg(if active { c(TEXT_MUTED) } else { c(border_split()) })
                     .map(|d| {
                         let w = px(if active { 2. } else { 1. });
                         if horizontal { d.w(w).h_full() } else { d.h(w).w_full() }
                     });
                 let handle = div()
                     .id(SharedString::from(format!("split-{path:?}")))
-                    .flex_none()
+                    .absolute()
                     .flex()
                     .items_center()
                     .justify_center()
                     .map(|d| {
                         if horizontal {
-                            d.w(px(HANDLE)).h_full().cursor_col_resize()
+                            d.top_0().bottom_0().left(relative(ratio)).ml(-half).w(px(HANDLE)).cursor_col_resize()
                         } else {
-                            d.h(px(HANDLE)).w_full().cursor_row_resize()
+                            d.left_0().right_0().top(relative(ratio)).mt(-half).h(px(HANDLE)).cursor_row_resize()
                         }
                     })
                     .child(line)
@@ -356,14 +358,6 @@ impl AppView {
                             cx.notify();
                         }),
                     );
-                let second = div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .map(|d| if horizontal { d.ml(-half) } else { d.mt(-half) })
-                    .child(self.render_node(&s.second, second_path, lifted, window, cx));
 
                 div()
                     .relative()
@@ -372,8 +366,8 @@ impl AppView {
                     .map(|d| if horizontal { d.flex_row() } else { d.flex_col() })
                     .child(recorder)
                     .child(first)
-                    .child(handle)
                     .child(second)
+                    .child(handle)
                     .into_any_element()
             }
         }
@@ -403,6 +397,7 @@ impl AppView {
                 let title = self.browser_panes.get(id).map(|e| e.pane.read(cx).title()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Browser".into());
                 (title.into(), true, String::new(), None)
             }
+            ContentType::Plugin => (self.plugin_title(id, content, cx).into(), true, String::new(), None),
             ContentType::Sftp => {
                 let title = match self.sftp_panes.get(id) {
                     Some((pane, _)) => pane.read(cx).title(),
@@ -544,6 +539,7 @@ impl AppView {
             .child(div().flex_1().min_w_0().truncate().text_size(px(10.)).text_color(TEXT_MUTED).child(subtitle))
             .children(self.render_collapsed_chips(ws, id, cx))
             .children(self.render_resume_button(content, process.as_ref(), &pid, cx))
+            .children(self.render_handoff_button(&pid, cx))
             .when(ssh, |d| {
                 let rid = pid.clone();
                 d.child(
@@ -588,6 +584,10 @@ impl AppView {
             (ContentType::Sftp, _) => match self.sftp_panes.get(id) {
                 Some((pane, _)) => pane.clone().into_any_element(),
                 None => self.render_ssh_picker(id, true, window, cx),
+            },
+            (ContentType::Plugin, _) => match self.plugin_pane(id) {
+                Some(pane) => pane.into_any_element(),
+                None => self.render_plugin_placeholder(id, content, cx),
             },
             _ if ssh_state.is_some() => ssh_state.unwrap(),
             (_, Some(p)) => p.view.clone().into_any_element(),
@@ -699,6 +699,54 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.resume_agent_session(&id, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// "⇢ Claude" in an Antigravity terminal's header, "⇢ Antigravity" in a Claude Code one: continue its
+    /// conversation in the other agent (agent::handoff).
+    /// It reads "Handing over…" while Sonnet writes the hand-over, and "Hand-over failed" (the reason in its
+    /// tooltip, a click tries again) when that went wrong.
+    fn render_handoff_button(&self, pid: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::agent::handoff::{Handoff, To};
+        let (to, _) = self.handoff_target(pid)?;
+        let state = self.handoffs.get(pid).cloned();
+        let (label, tip) = match &state {
+            None => (
+                if to == To::Claude { "⇢ Claude" } else { "⇢ Antigravity" },
+                format!(
+                    "Continue this {} conversation in {}: Claude Sonnet writes a hand-over from it (about a minute), \
+                     then {} starts beside this pane, reads it and waits for you",
+                    if to == To::Claude { "Antigravity" } else { "Claude Code" },
+                    to.name(),
+                    to.name()
+                ),
+            ),
+            Some(Handoff::Running) => ("Handing over…", "Claude Sonnet is writing the hand-over".to_owned()),
+            Some(Handoff::Failed(e)) => ("Hand-over failed", format!("{e}\n\nClick to try again")),
+        };
+        let running = state == Some(Handoff::Running);
+        let failed = matches!(state, Some(Handoff::Failed(_)));
+        let id = pid.to_owned();
+        Some(
+            div()
+                .id(SharedString::from(format!("handoff-{pid}")))
+                .flex_none()
+                .px(px(7.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border())
+                .text_size(px(10.))
+                .text_color(if failed { ACCENT_RED } else { TEXT_MUTED })
+                .when(!running, |d| d.cursor_pointer().hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY)))
+                .child(label)
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.hand_over(&id, window, cx);
                 }))
                 .into_any_element(),
         )

@@ -97,7 +97,9 @@ impl AppView {
                 BrowserPaneEvent::Focused => {
                     this.set_focused_pane(&b, cx);
                     let handle = pane.read(cx).focus.clone();
-                    if !handle.contains_focused(window, cx) {
+                    // The page itself, not only something inside the pane (the address bar): the page now holds the
+                    // keyboard, and it may keep it only while its own handle has gpui's focus.
+                    if !handle.is_focused(window) {
                         handle.focus(window, cx);
                     }
                     cx.notify();

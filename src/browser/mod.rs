@@ -208,7 +208,12 @@ impl BrowserPane {
             // the web view must not keep the keyboard.
             cx.on_blur(&focus, window, |this, _, _| {
                 if let Some(n) = &this.native {
-                    n.release_keyboard();
+                    n.set_page_focused(false);
+                }
+            }),
+            cx.on_focus(&focus, window, |this, _, _| {
+                if let Some(n) = &this.native {
+                    n.set_page_focused(true);
                 }
             }),
         ];
@@ -338,8 +343,14 @@ impl BrowserPane {
     pub(crate) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         if let Some(n) = self.native.clone() {
-            // After this frame's layout: a page that was hidden shows first.
-            window.on_next_frame(move |_, _| n.focus());
+            // After this frame's layout: a page that was hidden shows first. Only if the pane still has the focus by
+            // then: a later focus change (another pane, a workspace switch) must not leave the page the keyboard.
+            let focus = self.focus.clone();
+            window.on_next_frame(move |window, _| {
+                if focus.is_focused(window) {
+                    n.focus();
+                }
+            });
         }
     }
 

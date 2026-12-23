@@ -1,5 +1,6 @@
 //! Workspace history (the Electron app's src/main/history): an OPT-IN archive
-//! of this machine's Claude Code sessions, one index per workspace, searchable
+//! of this machine's Claude Code sessions (and Google Antigravity
+//! conversations, see [`antigravity`]), one index per workspace, searchable
 //! by agents through `sg-history`.
 //!
 //! CONSENT: building a [`HistoryService`] does nothing. Until `enable()` it
@@ -20,9 +21,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+pub mod antigravity;
 pub mod distill;
 pub mod git_why;
+pub mod handoff;
 pub mod indexer;
+pub mod live;
 pub mod runtime;
 mod service;
 pub mod store;
@@ -48,6 +52,8 @@ pub struct HistoryConfig {
     pub root_dir: PathBuf,
     /// `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`.
     pub projects_dir: PathBuf,
+    /// Antigravity app dirs (`~/.gemini/antigravity-cli`, …; [`antigravity::app_dirs`]). Missing ones are skipped.
+    pub antigravity_dirs: Vec<PathBuf>,
     /// The current workspaces, read whenever the indexer needs them.
     pub workspaces: Arc<dyn Fn() -> Vec<IndexedWorkspace> + Send + Sync>,
     /// AppSettings.claudeBinaryPath (None/empty = find `claude`), for decision notes.
@@ -131,6 +137,9 @@ pub struct SearchHit {
     pub session_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<NoteRef>,
+    /// The agent the session came from when it is not Claude Code (`"antigravity"`), from the session's file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -255,6 +264,9 @@ pub struct SessionSummary {
     pub first_ts: i64,
     pub last_ts: i64,
     pub chunks: u64,
+    /// As [`SearchHit::agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

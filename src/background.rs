@@ -23,6 +23,7 @@ const SURFACE: f32 = 0.024;
 const INPUT: f32 = 0.04;
 const HOVER: f32 = 0.071;
 const BORDER: f32 = 0.142;
+const BORDER_SPLIT: f32 = 0.20;
 const TERMINAL_BLACK: f32 = 0.062;
 
 /// The curated bases (BACKGROUND_PRESETS): neutral first, then subtle tints.
@@ -133,6 +134,7 @@ pub fn derive(input: Option<&str>) -> Palette {
         hover: lift(HOVER),
         editor: lift(EDITOR),
         border: lift(BORDER),
+        border_split: lift(BORDER_SPLIT),
         terminal_black: lift(TERMINAL_BLACK),
     }
 }

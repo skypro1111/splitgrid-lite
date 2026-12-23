@@ -1,0 +1,365 @@
+// Wire types and validators for SplitGrid Remote protocol v1 (see PROTOCOL.md).
+// Shared by the relay (server.ts, lib/relay.ts) and the web UI (types only).
+import { z } from 'zod';
+
+/** Largest WebSocket frame either socket accepts. */
+export const MAX_FRAME_BYTES = 1024 * 1024;
+/** Items the relay keeps per session. */
+export const BACKLOG_CAP = 500;
+
+const id = z.string().min(1).max(512);
+const name = z.string().max(1024);
+const ms = z.number().finite();
+
+export const PaneSchema = z.object({
+  id,
+  title: name,
+  sessionIds: z.array(id).max(1000),
+});
+export const WorkspaceSchema = z.object({
+  id,
+  name,
+  cwd: z.string().max(4096).optional(),
+  panes: z.array(PaneSchema).max(1000),
+  // The one the window shows. Lenient: anything but `true` reads as absent, never drops the tree.
+  active: z.literal(true).optional().catch(undefined),
+});
+
+const QuestionSchema = z.object({
+  question: z.string().max(16384),
+  header: z.string().max(1024).optional(),
+  multi: z.boolean().optional(),
+  options: z.array(z.object({ label: z.string().max(4096), description: z.string().max(16384).optional() })).max(100),
+});
+// A dialog's option number: one digit, as typed into the pane.
+const optionNo = z.number().int().min(1).max(9);
+// Fingerprint of what is asked (Claude Code only); `permission`/`answer` echo it.
+const pendingKey = z.string().min(1).max(512);
+export const PendingSchema = z.union([
+  z.object({ kind: z.literal('question'), key: pendingKey.optional(), questions: z.array(QuestionSchema).max(20) }),
+  z.object({
+    kind: z.literal('permission'),
+    key: pendingKey.optional(),
+    tool: z.string().max(1024),
+    summary: z.string().max(16384),
+    // The dialog's numbered choices, read from the pane. A malformed list is dropped (the web offers Yes/No), not the session.
+    options: z
+      .array(z.object({ n: optionNo, label: z.string().max(1024) }))
+      .max(9)
+      .optional()
+      .catch(undefined),
+  }),
+]);
+
+/** Most bytes of an `answer`'s free text ("Type something else"). */
+export const MAX_OTHER_BYTES = 2048;
+// One question's answer: 1-based option numbers, or (single choice only) free text.
+export const AnswerSchema = z.object({
+  picks: z.array(optionNo).max(9),
+  other: z
+    .string()
+    .max(MAX_OTHER_BYTES)
+    .refine((s) => new TextEncoder().encode(s).length <= MAX_OTHER_BYTES, 'other is longer than 2 KiB')
+    .optional(),
+});
+
+// A subagent or background shell of a session. `kind` and `state` are open strings, like `state` above: an
+// unknown value is shown as is instead of making the whole `session` frame invalid.
+export const TaskSchema = z.object({
+  id,
+  kind: z.string().max(32), // "subagent" | "shell"
+  title: z.string().max(1024),
+  state: z.string().max(32), // "running" | "done" | "failed" | "killed"
+  startedAt: ms.optional(),
+  endedAt: ms.optional(),
+  background: z.boolean().optional(),
+  // A subagent whose transcript is streamed as a session of its own: that session's id.
+  sessionId: id.optional(),
+});
+
+export const SessionSchema = z.object({
+  id,
+  paneId: id,
+  workspaceId: id,
+  agent: z.string().max(64),
+  cwd: z.string().max(4096).optional(),
+  title: z.string().max(4096).optional(),
+  state: z.string().max(32), // "working" | "waiting" | "done" | "ready" | "ended"; unknown states shown as is
+  detail: z.string().max(4096).optional(),
+  // Claude Code: the model the transcript last named ("Opus 5.5"); absent: not known yet, or another agent.
+  model: z.string().max(200).optional(),
+  startedAt: ms,
+  updatedAt: ms,
+  pending: PendingSchema.nullable(),
+  // Running ones and the last finished; absent from older producers. A malformed list is dropped, not the session.
+  tasks: z.array(TaskSchema).max(200).optional().catch(undefined),
+  // Set on a subagent's own session: its parent session and the parent's task. Never in a pane's `sessionIds`.
+  parentId: id.optional(),
+  taskId: id.optional(),
+  // The user is looking at this session's pane on the Mac (window in front, pane focused, input in the last 30 s).
+  watched: z.literal(true).optional().catch(undefined),
+});
+
+/** The largest file a viewer may open (`/api/file`), and the most bytes of one `file` chunk Lite sends. */
+export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const FILE_CHUNK_BYTES = 256 * 1024;
+// A media file an item's text names that Lite found on disk (it serves only these).
+export const ItemFileSchema = z.object({
+  path: z.string().min(1).max(4096),
+  name: z.string().max(1024),
+  size: z.number().int().min(0),
+  kind: z.string().max(32), // "image" | "audio" | "video" | "document"
+});
+export const MAX_ITEM_FILES = 20;
+
+export const ItemSchema = z.object({
+  id,
+  seq: z.number().finite(),
+  ts: ms.optional(),
+  kind: z.string().max(32), // "user" | "assistant" | "tool_call" | "tool_result" | "notice"
+  text: z.string().max(256 * 1024).optional(),
+  tool: z.object({ name: z.string().max(256), summary: z.string().max(16384), input: z.unknown().optional() }).optional(),
+  callId: z.string().max(512).optional(),
+  isError: z.boolean().optional(),
+  // A malformed list is dropped (no file to open), not the item.
+  files: z.array(ItemFileSchema).max(MAX_ITEM_FILES).optional().catch(undefined),
+});
+
+// What `spawn` may start in a window: a command name only (arguments are never taken from the web): letters of any
+// script (a user's `ппп`), digits and `._-`.
+export const LauncherSchema = z.object({
+  cmd: z.string().regex(/^[\p{L}\p{M}\p{N}._-]{1,64}$/u),
+  agent: z.string().max(64).optional(), // "claude" | "antigravity" | "codex" | ...
+});
+export const MAX_LAUNCHERS = 50;
+
+export const HelloSchema = z.object({
+  t: z.literal('hello'),
+  v: z.literal(1),
+  producerId: id,
+  deviceId: id,
+  deviceName: name,
+  envId: id,
+  envName: name,
+  control: z.boolean(),
+  // A malformed list is dropped (the window can't spawn), not the hello: a bad hello would close the socket.
+  // An entry this relay can't take is left out, not the whole list.
+  launchers: z
+    .array(z.unknown())
+    .max(MAX_LAUNCHERS)
+    .transform((a) => a.flatMap((x) => {
+      const r = LauncherSchema.safeParse(x);
+      return r.success ? [r.data] : [];
+    }))
+    .optional()
+    .catch(undefined),
+  // The window lets viewers open the files items list (`/api/file`). Anything but `true` reads as off.
+  files: z.literal(true).optional().catch(undefined),
+  // The window takes attachments (`/api/upload`, cmd `upload`). Anything but `true` reads as off (an older Lite).
+  uploads: z.literal(true).optional().catch(undefined),
+});
+export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
+export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
+export const ItemsSchema = z.object({
+  t: z.literal('items'),
+  sessionId: id,
+  reset: z.boolean().optional(),
+  items: z.array(ItemSchema).max(5000),
+});
+// A session's slash commands (Claude Code, Antigravity); the whole list each time.
+export const SlashCommandSchema = z.object({
+  name: z.string().min(1).max(256), // without the slash: "compact", "plugin:skill"
+  description: z.string().max(1024).optional(),
+  source: z.string().max(32), // "builtin" | "user" | "project" | "plugin"
+  args: z.string().max(256).optional(), // argument hint, e.g. "[instructions]"
+});
+export const MAX_COMMANDS = 300;
+// An earlier main session of the same project that `/resume <id>` can open (Claude Code only).
+export const ResumableSchema = z.object({
+  id,
+  title: name,
+  updatedAt: ms,
+  prompts: z.number().int().min(0).optional(),
+});
+export const MAX_RESUMABLE = 50;
+export const CommandsSchema = z.object({
+  t: z.literal('commands'),
+  sessionId: id,
+  commands: z.array(SlashCommandSchema).max(MAX_COMMANDS),
+  // A malformed list is dropped (the web shows no earlier sessions), not the commands.
+  resumable: z.array(ResumableSchema).max(MAX_RESUMABLE).optional().catch(undefined),
+});
+export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
+export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
+/** Most folders a `listDir` listing carries. */
+export const MAX_DIRS = 1000;
+/** Longest workspace name `wsCreate`/`wsRename` take (after trimming). */
+export const MAX_WS_NAME = 100;
+const fsPath = z.string().max(4096);
+export const DirListingSchema = z.object({
+  path: fsPath,
+  parent: fsPath.optional(),
+  home: fsPath,
+  dirs: z.array(z.string().max(1024)).max(MAX_DIRS),
+  truncated: z.literal(true).optional(),
+});
+// One chunk of a file (`file`), base64: the relay's own, never forwarded to viewers.
+export const FileChunkSchema = z.object({
+  size: z.number().int().min(0),
+  offset: z.number().int().min(0),
+  data: z.string().max(Math.ceil(FILE_CHUNK_BYTES / 3) * 4),
+});
+/** The largest attachment a viewer may upload (`/api/upload`), and the most raw bytes of one `upload` chunk. */
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const UPLOAD_CHUNK_BYTES = 512 * 1024;
+/** An attachment's extension (`ext`), and the relay's id of one upload. */
+export const UPLOAD_EXT_RE = /^[a-z0-9]{1,10}$/;
+export const UPLOAD_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+// Lite's answer to an `upload` chunk: the bytes it has so far, or (the last chunk) where it put the file.
+export const UploadAckSchema = z.object({ received: z.number().int().min(0) });
+export const UploadDoneSchema = z.object({ path: z.string().min(1).max(4096), size: z.number().int().min(0) });
+export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id }), FileChunkSchema, UploadDoneSchema, UploadAckSchema]);
+export const CmdResultSchema = z.object({
+  t: z.literal('cmdResult'),
+  id,
+  ok: z.boolean(),
+  error: z.string().max(4096).optional(),
+  // listDir's listing, wsCreate's new workspace. Malformed data is dropped, not the result (the page would wait).
+  data: CmdDataSchema.optional().catch(undefined),
+});
+
+const producerSchemas = {
+  hello: HelloSchema,
+  tree: TreeSchema,
+  session: SessionUpSchema,
+  items: ItemsSchema,
+  commands: CommandsSchema,
+  gone: GoneSchema,
+  control: ControlSchema,
+  cmdResult: CmdResultSchema,
+} as const;
+
+export const OpenSchema = z.object({ t: z.literal('open'), producerId: id, sessionId: id });
+export const ViewerCmdSchema = z.object({
+  t: z.literal('cmd'),
+  id: z.string().min(1).max(128),
+  producerId: id,
+  sessionId: z.string().max(512), // empty for `spawn`
+  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn', 'close', 'wsCreate', 'wsRename', 'wsFolder', 'wsClose', 'wsActivate', 'listDir']),
+  text: z.string().max(64 * 1024).optional(),
+  key: pendingKey.optional(), // permission, answer
+  option: optionNo.optional(), // permission
+  answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
+  workspaceId: id.optional(), // spawn, wsRename, wsFolder, wsClose, wsActivate: a workspace of the window's tree
+  launcher: z.string().max(64).optional(), // spawn: a `cmd` of the window's hello.launchers
+  paneId: id.optional(), // close: a pane of the window's tree
+  name: z.string().max(MAX_WS_NAME).optional(), // wsCreate, wsRename
+  cwd: fsPath.optional(), // wsCreate, wsFolder: absolute or `~/…`
+  path: fsPath.optional(), // listDir: absolute or `~/…`; default the home folder
+});
+// The iPhone app says whether it is in front (and repeats it while it is): pushes wait while it is (see "Push").
+export const FocusSchema = z.object({ t: z.literal('focus'), active: z.boolean() });
+const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema, focus: FocusSchema } as const;
+
+export type Pane = z.infer<typeof PaneSchema>;
+export type Workspace = z.infer<typeof WorkspaceSchema>;
+export type Pending = z.infer<typeof PendingSchema>;
+export type Answer = z.infer<typeof AnswerSchema>;
+export type Task = z.infer<typeof TaskSchema>;
+export type Session = z.infer<typeof SessionSchema>;
+export type Item = z.infer<typeof ItemSchema>;
+export type Launcher = z.infer<typeof LauncherSchema>;
+export type SlashCommand = z.infer<typeof SlashCommandSchema>;
+export type Resumable = z.infer<typeof ResumableSchema>;
+export type Commands = z.infer<typeof CommandsSchema>;
+export type Hello = z.infer<typeof HelloSchema>;
+export type Tree = z.infer<typeof TreeSchema>;
+export type SessionUp = z.infer<typeof SessionUpSchema>;
+export type Items = z.infer<typeof ItemsSchema>;
+export type Gone = z.infer<typeof GoneSchema>;
+export type Control = z.infer<typeof ControlSchema>;
+export type CmdResult = z.infer<typeof CmdResultSchema>;
+export type DirListing = z.infer<typeof DirListingSchema>;
+export type CmdData = z.infer<typeof CmdDataSchema>;
+export type FileChunk = z.infer<typeof FileChunkSchema>;
+export type ItemFile = z.infer<typeof ItemFileSchema>;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult;
+export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
+export type Open = z.infer<typeof OpenSchema>;
+export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
+export type Focus = z.infer<typeof FocusSchema>;
+export type ViewerMsg = Open | ViewerCmd | Focus;
+
+export type RelayCmd =
+  | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'interrupt' }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'close'; paneId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsCreate'; name?: string; cwd?: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsRename'; workspaceId: string; name: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsFolder'; workspaceId: string; cwd: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsClose'; workspaceId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'wsActivate'; workspaceId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'listDir'; path?: string }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'file'; path: string; offset: number }
+  | { t: 'cmd'; id: string; sessionId: string; action: 'upload'; uploadId: string; ext: string; size: number; offset: number; data: string };
+
+export type ProducerState = {
+  producerId: string;
+  deviceId: string;
+  deviceName: string;
+  envId: string;
+  envName: string;
+  online: boolean;
+  control: boolean;
+  workspaces: Workspace[];
+  sessions: Session[];
+  /** What `spawn` may start; absent: none. */
+  launchers?: Launcher[];
+  /** Slash commands by session id. */
+  commands?: Record<string, SlashCommand[]>;
+  /** Earlier sessions `/resume` can open, by session id; only for sessions whose `commands` frame carried a list. */
+  resumable?: Record<string, Resumable[]>;
+  /** The window lets viewers open the files items list (`/api/file`). */
+  files?: true;
+  /** The window takes attachments (`/api/upload`). */
+  uploads?: true;
+};
+
+export type ToViewer =
+  | { t: 'snapshot'; producers: ProducerState[] }
+  | { t: 'backlog'; producerId: string; sessionId: string; items: Item[]; append?: boolean }
+  | { t: 'fwd'; producerId: string; msg: FwdMsg }
+  | { t: 'offline'; producerId: string }
+  | { t: 'removed'; producerId: string }
+  | { t: 'cmdResult'; id: string; ok: boolean; error?: string; data?: CmdData };
+
+export type Parsed<T> = { ok: true; msg: T } | { ok: false; ignore: boolean; error: string };
+
+function parseWith<T>(raw: string, schemas: Record<string, z.ZodType>): Parsed<T> {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { ok: false, ignore: false, error: 'invalid JSON' };
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return { ok: false, ignore: false, error: 'not an object' };
+  const t = (data as { t?: unknown }).t;
+  if (typeof t !== 'string') return { ok: false, ignore: false, error: 'missing t' };
+  const schema = Object.hasOwn(schemas, t) ? schemas[t] : undefined;
+  // Unknown `t` values are ignored (forward compatible).
+  if (!schema) return { ok: false, ignore: true, error: `unknown t: ${t.slice(0, 32)}` };
+  const r = schema.safeParse(data);
+  if (!r.success) return { ok: false, ignore: false, error: `invalid ${t}: ${r.error.issues[0]?.message ?? 'shape'}` };
+  return { ok: true, msg: r.data as T };
+}
+
+export function parseProducerMsg(raw: string): Parsed<ProducerMsg> {
+  return parseWith<ProducerMsg>(raw, producerSchemas);
+}
+
+export function parseViewerMsg(raw: string): Parsed<ViewerMsg> {
+  return parseWith<ViewerMsg>(raw, viewerSchemas);
+}

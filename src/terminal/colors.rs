@@ -131,9 +131,171 @@ pub fn hsla(c: Rgb) -> Hsla {
     Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: 1. }.into()
 }
 
+fn hsla_with_alpha(c: Rgb, alpha: u8) -> Hsla {
+    let mut h = hsla(c);
+    h.a = alpha as f32 / 255.;
+    h
+}
+
+/// Snapshot of theme colours for one terminal frame, avoiding per-cell `PALETTE`
+/// `RwLock` acquisitions and repeated `Rgba → Hsla` conversions.
+pub struct FramePalette {
+    bg_rgb: Rgb,
+    bg_hsla: Hsla,
+    black_rgb: Rgb,
+    black_hsla: Hsla,
+    fg_rgb: Rgb,
+    fg_hsla: Hsla,
+    dim_fg_hsla: Hsla,
+    cursor_rgb: Rgb,
+    cursor_hsla: Hsla,
+    base16_hsla: [Hsla; 16],
+    dim8_hsla: [Hsla; 8],
+}
+
+impl FramePalette {
+    pub fn snapshot() -> Self {
+        let p = crate::theme::palette();
+        let bg_rgb = hex(rgb_u32(p.primary));
+        let black_rgb = hex(rgb_u32(p.terminal_black));
+        let fg_rgb = hex(FOREGROUND.0);
+        let cursor_rgb = hex(CURSOR.0);
+        let base16_hsla = std::array::from_fn(|i| hsla_with_alpha(hex(BASE16[i].0), BASE16[i].1));
+        let dim8_hsla = std::array::from_fn(|i| hsla_with_alpha(hex(BASE16[i].0), 0xa8));
+        Self {
+            bg_rgb,
+            bg_hsla: hsla(bg_rgb),
+            black_rgb,
+            black_hsla: hsla(black_rgb),
+            fg_rgb,
+            fg_hsla: hsla_with_alpha(fg_rgb, FOREGROUND.1),
+            dim_fg_hsla: hsla_with_alpha(fg_rgb, 0xa0),
+            cursor_rgb,
+            cursor_hsla: hsla(cursor_rgb),
+            base16_hsla,
+            dim8_hsla,
+        }
+    }
+
+    #[inline]
+    fn indexed_rgb(&self, i: u8) -> Rgb {
+        match i {
+            0 => self.black_rgb,
+            1..=15 => hex(BASE16[i as usize].0),
+            16..=231 => {
+                let i = i - 16;
+                let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                Rgb { r: level(i / 36), g: level((i / 6) % 6), b: level(i % 6) }
+            }
+            _ => {
+                let v = 8 + (i - 232) * 10;
+                Rgb { r: v, g: v, b: v }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resolve(&self, color: Color, colors: &Colors) -> Rgb {
+        match color {
+            Color::Spec(rgb) => rgb,
+            Color::Named(n) => colors[n].unwrap_or_else(|| {
+                use NamedColor::*;
+                match n {
+                    Foreground | BrightForeground | DimForeground => self.fg_rgb,
+                    Background => self.bg_rgb,
+                    Black => self.black_rgb,
+                    Cursor => self.cursor_rgb,
+                    DimBlack | DimRed | DimGreen | DimYellow | DimBlue | DimMagenta | DimCyan | DimWhite => {
+                        hex(BASE16[n as usize - DimBlack as usize].0)
+                    }
+                    _ => hex(BASE16[(n as usize).min(15)].0),
+                }
+            }),
+            Color::Indexed(i) => colors[i as usize].unwrap_or_else(|| self.indexed_rgb(i)),
+        }
+    }
+
+    #[inline]
+    pub fn paint(&self, color: Color, colors: &Colors, bold: bool) -> Hsla {
+        let color = match color {
+            Color::Named(n) if bold && (n as usize) < 8 => Color::Indexed(n as u8 + 8),
+            Color::Indexed(i) if bold && i < 8 => Color::Indexed(i + 8),
+            other => other,
+        };
+        match color {
+            Color::Spec(rgb) => hsla(rgb),
+            Color::Named(n) => match colors[n] {
+                Some(rgb) => hsla(rgb),
+                None => {
+                    use NamedColor::*;
+                    match n {
+                        Foreground | BrightForeground => self.fg_hsla,
+                        Background => self.bg_hsla,
+                        Black => self.black_hsla,
+                        Cursor => self.cursor_hsla,
+                        DimForeground => self.dim_fg_hsla,
+                        DimBlack | DimRed | DimGreen | DimYellow | DimBlue | DimMagenta | DimCyan | DimWhite => {
+                            self.dim8_hsla[n as usize - DimBlack as usize]
+                        }
+                        _ => self.base16_hsla[(n as usize).min(15)],
+                    }
+                }
+            },
+            Color::Indexed(i) => match colors[i as usize] {
+                Some(rgb) => hsla(rgb),
+                None if i < 16 => self.base16_hsla[i as usize],
+                None => hsla(self.indexed_rgb(i)),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_palette_matches_direct_functions() {
+        let fp = FramePalette::snapshot();
+        let colors = Colors::default();
+        for i in 0..=255u8 {
+            let c = Color::Indexed(i);
+            assert_eq!(fp.resolve(c, &colors), resolve(c, &colors), "indexed {i}");
+            assert_eq!(fp.paint(c, &colors, false), paint(c, &colors, false), "paint indexed {i}");
+            assert_eq!(fp.paint(c, &colors, true), paint(c, &colors, true), "paint bold indexed {i}");
+        }
+        for n in [
+            NamedColor::Black,
+            NamedColor::Red,
+            NamedColor::Green,
+            NamedColor::Yellow,
+            NamedColor::Blue,
+            NamedColor::Magenta,
+            NamedColor::Cyan,
+            NamedColor::White,
+            NamedColor::BrightBlack,
+            NamedColor::BrightRed,
+            NamedColor::BrightGreen,
+            NamedColor::BrightYellow,
+            NamedColor::BrightBlue,
+            NamedColor::BrightMagenta,
+            NamedColor::BrightCyan,
+            NamedColor::BrightWhite,
+            NamedColor::Foreground,
+            NamedColor::Background,
+            NamedColor::Cursor,
+            NamedColor::DimBlack,
+            NamedColor::DimRed,
+            NamedColor::DimWhite,
+            NamedColor::BrightForeground,
+            NamedColor::DimForeground,
+        ] {
+            let c = Color::Named(n);
+            assert_eq!(fp.resolve(c, &colors), resolve(c, &colors), "named {n:?}");
+            assert_eq!(fp.paint(c, &colors, false), paint(c, &colors, false), "paint named {n:?}");
+            assert_eq!(fp.paint(c, &colors, true), paint(c, &colors, true), "paint bold named {n:?}");
+        }
+    }
 
     #[test]
     fn palette_cube_and_greys() {

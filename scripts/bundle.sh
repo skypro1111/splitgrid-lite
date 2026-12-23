@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "SplitGrid Lite.app" (release) and, with --install, put it in /Applications.
+# Build "SplitGrid Lite.app" (release) and, with --install, put it in /Applications (scripts/install.sh).
 # Signed with a stable identity when the keychain has one (see the signing step).
 set -eu
 cd "$(dirname "$0")/.."
@@ -76,6 +76,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <!-- SplitGrid Remote's sign-in callback (src/remote/auth.rs): WorkOS redirects to workos-auth://callback. -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.splitgrid.lite.workos-auth</string>
+      <key>CFBundleURLSchemes</key><array><string>workos-auth</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF
@@ -90,9 +98,15 @@ IDENTITY="${IDENTITY:--}"
 # Inside out: the helper bundle's extra executable, the helper bundle (it is
 # copied into the data dir and runs from there, so it must be signed on its
 # own), then Lite's bundle around it.
-codesign --force --sign "$IDENTITY" --identifier dev.splitgrid.lite.ptyd "$HELPER/Contents/MacOS/splitgrid-ptyd"
-codesign --force --sign "$IDENTITY" "$HELPER"
-codesign --force --sign "$IDENTITY" "$APP"
+# A Developer ID build (scripts/release.sh) is for notarization: hardened runtime and a secure timestamp.
+OPTS=""
+security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$IDENTITY" | grep -q '"Developer ID Application: ' && OPTS="--options runtime --timestamp"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" --identifier dev.splitgrid.lite.ptyd "$HELPER/Contents/MacOS/splitgrid-ptyd"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" "$HELPER"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 if [ "$IDENTITY" = "-" ]; then
   echo "signed ad-hoc (no codesigning certificate found): privacy grants reset on every rebuild"
@@ -101,18 +115,9 @@ else
 fi
 echo "built $APP"
 
+# --install [--restart]: put it in /Applications the one safe way (scripts/install.sh: the old
+# bundle is moved out of /Applications, never deleted, and Lite may keep running).
 if [ "${1:-}" = "--install" ]; then
-  DEST="/Applications/$NAME.app"
-  if pgrep -f "$DEST/Contents/MacOS/splitgrid" >/dev/null; then
-    echo "$NAME is running; quit it first" >&2
-    exit 1
-  fi
-  rm -rf "$DEST"
-  ditto "$APP" "$DEST"
-  # Leave one copy: a second "SplitGrid Lite.app" under target/ would show up in
-  # Spotlight, Launchpad and notification settings next to the installed one.
-  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-  "$LSREGISTER" -u "$APP" 2>/dev/null || true
-  rm -rf "$APP"
-  echo "installed $DEST"
+  shift
+  exec sh scripts/install.sh "$@"
 fi

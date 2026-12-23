@@ -8,6 +8,7 @@ mod assets;
 mod background;
 mod browser;
 mod chrome;
+mod code;
 mod collapsed;
 mod commands;
 mod grid;
@@ -17,8 +18,13 @@ mod layout_anim;
 mod model;
 mod open_link;
 mod overlay;
+mod picker_layout;
+mod presence;
+mod plugin;
 mod procs;
 mod quick_look;
+mod quit_signal;
+mod remote;
 mod prompts;
 mod ptyd;
 mod secrets;
@@ -30,7 +36,7 @@ mod sftp_sync;
 mod sidebar;
 mod sidebar_sort;
 mod single_instance;
-mod sql_pane;
+mod query;
 mod ssh;
 mod ssh_prompt;
 mod ssh_ui;
@@ -40,6 +46,7 @@ mod theme;
 mod ui;
 #[cfg(feature = "ui-agent")]
 mod ui_agent_host;
+mod window_state;
 mod windows;
 
 use gpui_kit::*;
@@ -112,6 +119,7 @@ fn main() {
     // The agent hooks and skills Agent integrations ask for (off: nothing is touched).
     let installer = agent::install::Installer::new(&data_dir);
     std::thread::spawn(move || installer.startup());
+    agent::install::watch_new_agents(data_dir.clone());
 
     let connections = match model::connections::ConnectionStore::open(&data_dir) {
         Ok(c) => c,
@@ -121,7 +129,17 @@ fn main() {
         }
     };
 
-    application().with_assets(assets::Assets).run(move |cx| {
+    // `workos-auth://` URLs (SplitGrid Remote's sign-in callback, crate::remote): macOS may hand them over before
+    // the app has finished launching, so they wait in a channel.
+    let (url_tx, url_rx) = futures::channel::mpsc::unbounded::<String>();
+    let app = application().with_assets(assets::Assets);
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = url_tx.unbounded_send(url);
+        }
+    });
+    let remote_dir = data_dir.clone();
+    app.run(move |cx| {
         gpui_kit::init(cx);
         // A `ui-agent` development build with SPLITGRID_DEBUG_UI_AGENT=1: serve gpui-agent.
         #[cfg(feature = "ui-agent")]
@@ -140,7 +158,8 @@ fn main() {
         ui::apply(level, cx);
         app::bind_keys(cx);
         ide::bind_keys(cx);
-        sql_pane::bind_keys(cx);
+        code::bind_keys(cx);
+        query::bind_keys(cx);
         browser::bind_keys(cx);
         // The focus-mode shortcut the user picked (Settings → Shortcuts), over the default.
         app_settings::apply_focus_hotkey(&store.app_settings(), cx);
@@ -169,8 +188,12 @@ fn main() {
                 disabled: false,
             },
         ]);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // The last window closing quits. Its window stays on the saved list (it reopens next
+        // time); one of several closing comes off it (windows::closed, before its view is released).
+        cx.on_window_closed(|cx, id| {
+            let last = cx.windows().is_empty();
+            windows::closed(id, last, cx);
+            if last {
                 cx.quit();
             }
         })
@@ -189,6 +212,8 @@ fn main() {
         // Workspace history: one service for the process, resumed only when
         // consent was given earlier (app-settings.json historyEnabled).
         history::init(&shared.store, cx);
+        // SplitGrid Remote: sign-in callbacks and the producers' events, routed to the windows.
+        remote::init(remote_dir, url_rx, cx);
         windows::init(shared, requests, cx);
         // Agent notifications: the click handler, and permission when they are on.
         let all = cx.global::<windows::Shared>().store.app_settings();
@@ -199,8 +224,13 @@ fn main() {
             let env = cx.global::<windows::Shared>().store.settings().active_environment;
             windows::open_env(Some(env), cx);
         });
-        let options = windows::options(cx);
-        open_window(options, cx, |window, cx| cx.new(|cx| AppView::new(None, window, cx))).expect("failed to open the window");
+        // `kill -TERM` / Ctrl-C quit like a normal quit (on_app_quit flushes run), without asking.
+        quit_signal::listen(cx);
+        // The windows open when Lite last went away; none (or none usable): the last active environment.
+        if !windows::restore(cx) {
+            let options = windows::options(cx);
+            open_window(options, cx, |window, cx| cx.new(|cx| AppView::new(None, window, cx))).expect("failed to open the window");
+        }
         // Development aid for screenshots: SPLITGRID_DEBUG_IDE=<folder> opens an IDE pane on it.
         if let Some(dir) = std::env::var_os("SPLITGRID_DEBUG_IDE") {
             let opts = WindowOptions {
@@ -214,7 +244,7 @@ fn main() {
                 if let Ok(file) = std::env::var("SPLITGRID_DEBUG_IDE_FILE") {
                     state.tabs.push(ide::TabState { file_path: file, is_preview: false });
                 }
-                cx.new(|cx| ide::IdePane::new(std::path::PathBuf::from(dir), state, 13., window, cx))
+                cx.new(|cx| code::CodePane::new(std::path::PathBuf::from(dir), state, 13., window, cx))
             });
         }
         cx.activate(true);

@@ -31,8 +31,18 @@ const SNAPSHOT_CAP: usize = 250;
 /// Runs at document start in every page; see the module docs.
 pub const INIT_SCRIPT: &str = r#"(function () {
   if (window.__sgBridge) return;
-  var B = window.__sgBridge = { q: { console: [], net: [] }, t: null, seq: 0, res: {},
+  var B = window.__sgBridge = { q: { console: [], net: [] }, t: null, seq: 0, res: {}, resKeys: [],
     page: Math.random().toString(36).slice(2, 8) + Date.now().toString(36) };
+  function putRes(url, val) {
+    if (!(url in B.res)) {
+      B.resKeys.push(url);
+      if (B.resKeys.length > 500) {
+        var drop = B.resKeys.splice(0, B.resKeys.length - 500);
+        for (var i = 0; i < drop.length; i++) delete B.res[drop[i]];
+      }
+    }
+    B.res[url] = val;
+  }
   function flush() {
     if (B.t) { clearTimeout(B.t); B.t = null; }
     if (!B.q.console.length && !B.q.net.length) return;
@@ -103,7 +113,7 @@ pub const INIT_SCRIPT: &str = r#"(function () {
       record('error', 'Failed to load resource: ' + url);
       var r = B.res[url];
       var id = r && !r.err ? r.id : nextId();
-      B.res[url] = { id: id, obs: r ? r.obs : false, err: true };
+      putRes(url, { id: id, obs: r ? r.obs : false, err: true });
       net({ requestId: id, url: url, method: 'GET', resourceType: kindOf(url, t.tagName.toLowerCase()), failed: true, errorText: 'net::ERR_FAILED', finished: true });
       return;
     }
@@ -116,7 +126,11 @@ pub const INIT_SCRIPT: &str = r#"(function () {
   });
 
   // ── Network ──
-  function net(entry) { B.q.net.push(entry); soon(); }
+  function net(entry) {
+    B.q.net.push(entry);
+    if (B.q.net.length > 600) B.q.net.splice(0, B.q.net.length - 600);
+    soon();
+  }
   function kindOf(url, initiator) {
     var path = String(url).split(/[?#]/)[0].toLowerCase();
     if (/\.css$/.test(path)) return 'Stylesheet';
@@ -174,7 +188,7 @@ pub const INIT_SCRIPT: &str = r#"(function () {
       var url = en.entryType === 'navigation' ? location.href : en.name;
       var r = B.res[url];
       var id = r && !r.obs ? r.id : nextId();
-      B.res[url] = { id: id, obs: true, err: r ? r.err : false };
+      putRes(url, { id: id, obs: true, err: r ? r.err : false });
       var e = { requestId: id, url: url, method: 'GET', resourceType: kindOf(url, init), finished: true };
       if (en.responseStatus) e.status = en.responseStatus;
       if (en.contentType) e.mimeType = en.contentType;
@@ -479,10 +493,18 @@ pub fn snapshot_script(viewport_only: bool) -> String {
     }
     function isGeneric(el) { return !SEMANTIC[el.tagName] && !el.getAttribute('role'); }
     function dedup(cands) {
+      var set = new Set(cands);
+      var hasDesc = new Set();
+      for (var i = 0; i < cands.length; i++) {
+        var p = cands[i].parentElement;
+        while (p) {
+          if (hasDesc.has(p)) break;
+          if (set.has(p)) hasDesc.add(p);
+          p = p.parentElement;
+        }
+      }
       return cands.filter(function (el) {
-        if (!isGeneric(el)) return true;
-        for (var i = 0; i < cands.length; i++) { if (cands[i] !== el && el.contains(cands[i])) return false; }
-        return true;
+        return !isGeneric(el) || !hasDesc.has(el);
       });
     }
     var out = [];

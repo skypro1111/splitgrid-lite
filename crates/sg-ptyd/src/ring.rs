@@ -52,8 +52,14 @@ impl Ring {
         };
         let overflow = (self.buf.len() + bytes.len()).saturating_sub(self.cap);
         if overflow > 0 {
-            let gone: Vec<u8> = self.buf.drain(..overflow).collect();
-            self.base.feed(&gone);
+            // Feed evicted prefix straight from the deque's slices (zero temporary Vec).
+            let (s1, s2) = self.buf.as_slices();
+            let first = overflow.min(s1.len());
+            self.base.feed(&s1[..first]);
+            if overflow > first {
+                self.base.feed(&s2[..overflow - first]);
+            }
+            self.buf.drain(..overflow);
             self.evicted += overflow as u64;
         }
         self.buf.extend(bytes);
@@ -66,22 +72,47 @@ impl Ring {
     /// modes as they are now, an approximation that costs nothing.
     pub fn replay(&self, max: Option<usize>) -> Vec<u8> {
         let skip = max.map(|m| self.buf.len().saturating_sub(m)).unwrap_or(0);
-        let mut body: Vec<u8> = self.buf.range(skip..).copied().collect();
+        let (a, b) = self.buf.as_slices();
+        let (s1, s2) = if skip < a.len() { (&a[skip..], b) } else { (&b[skip - a.len()..], &[][..]) };
+        let total = s1.len() + s2.len();
         if self.evicted == 0 && skip == 0 {
-            return body;
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(s1);
+            out.extend_from_slice(s2);
+            return out;
         }
         // Start after the first newline (when there is one in reach).
-        let cut = body.iter().take(64 * 1024).position(|&c| c == b'\n').map(|i| i + 1).unwrap_or(0);
+        let limit = (64 * 1024).min(total);
+        let cut = {
+            let in_s1 = limit.min(s1.len());
+            if let Some(i) = s1[..in_s1].iter().position(|&c| c == b'\n') {
+                i + 1
+            } else if limit > in_s1 {
+                s2[..limit - in_s1].iter().position(|&c| c == b'\n').map(|i| s1.len() + i + 1).unwrap_or(0)
+            } else {
+                0
+            }
+        };
         let modes = if skip == 0 {
             let mut m = self.base.clone();
-            m.feed(&body[..cut]);
+            let c1 = cut.min(s1.len());
+            m.feed(&s1[..c1]);
+            if cut > c1 {
+                m.feed(&s2[..cut - c1]);
+            }
             m
         } else {
             self.current.clone()
         };
-        body.drain(..cut);
-        let mut out = modes.restore_sequence();
-        out.extend_from_slice(&body);
+        let restore = modes.restore_sequence();
+        let mut out = Vec::with_capacity(restore.len() + total - cut);
+        out.extend_from_slice(&restore);
+        if cut < s1.len() {
+            out.extend_from_slice(&s1[cut..]);
+            out.extend_from_slice(s2);
+        } else {
+            out.extend_from_slice(&s2[cut - s1.len()..]);
+        }
         out
     }
 }

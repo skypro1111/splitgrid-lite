@@ -1,0 +1,635 @@
+import Foundation
+import Observation
+import SplitGridKit
+import UIKit
+
+/// A screen of the navigation stack.
+enum Route: Hashable {
+    case window(String)
+    case workspace(producerId: String, workspaceId: String)
+    case session(Selection)
+}
+
+/// The tabs at the bottom of the screen.
+enum AppTab: Hashable {
+    case home, devices, settings
+}
+
+enum AuthPhase: Equatable {
+    /// Reading the Keychain.
+    case unknown
+    case signedOut
+    case signedIn(AuthUser?)
+    /// Dev mode against a local relay: no sign-in.
+    case dev
+}
+
+/// The app's state: the relay socket and its view state, the sign-in, navigation, and the flows the web keeps in
+/// React effects (following a pane, "New agent", backlogs, notifications).
+@MainActor
+@Observable
+final class AppModel {
+    let settings: AppSettings
+    let auth: AuthClient
+    let notifier: Notifier
+
+    private(set) var view = ViewState()
+    var tab: AppTab = .home
+    /// Each tab's navigation stack (Settings has none).
+    var homePath: [Route] = []
+    var devicesPath: [Route] = []
+    /// The shown tab's stack.
+    var path: [Route] {
+        get {
+            switch tab {
+            case .home: homePath
+            case .devices: devicesPath
+            case .settings: []
+            }
+        }
+        set {
+            switch tab {
+            case .home: homePath = newValue
+            case .devices: devicesPath = newValue
+            case .settings: break
+            }
+        }
+    }
+    /// The tab bar steps aside while a list is scrolled (it comes back at the end of the list), while the keyboard
+    /// is up, and inside a session. Every screen of a stack sets the bar from this one value: a root screen's
+    /// `.visible` would otherwise win over a pushed chat's `.hidden`.
+    var scrollHidesTabBar = false
+    var keyboardShown = false
+    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil }
+    private(set) var authPhase: AuthPhase = .unknown
+    /// Why connecting failed last (nil once connected).
+    private(set) var problem: String?
+    private(set) var settingsError: String?
+    var loginError: String?
+    var signingIn = false
+    /// Ticks every few seconds: ages in the lists, command timeouts and the "New agent" hints.
+    private(set) var now = Date()
+    private(set) var spawns = SpawnTracker()
+    /// The last command sent from each session's chat, by `itemKey`.
+    private(set) var lastCmdBySession: [String: String] = [:]
+    /// The last prompt sent from each session's chat, by `itemKey`, shown until the transcript has it.
+    private(set) var sentPrompts: [String: SentPrompt] = [:]
+    /// Debug: a draft to put in the composer (launch argument `-SGDraft`).
+    var debugDraft: String?
+    /// Debug: a sheet to present (`present:` step of `-SGSteps`): folder, rename, new, settings.
+    var debugPresent: String?
+
+    /// Files the agents named, being fetched or shown (FileViews.swift).
+    let files = FileFetcher()
+    /// The composers' attachments and their uploads, by `itemKey` (Attach.swift).
+    let uploads: UploadQueue
+    /// The relay and account attachments are uploaded for (`uploadOrigin(_:_:)`); nil while not connected. Pending
+    /// attachments are dropped when it changes, and an upload is signed only for its own origin.
+    @ObservationIgnored var uploadOrigin: String?
+    /// Text a paste puts into a composer, or a debug send.
+    var composerEvent: ComposerEvent?
+    /// The relay's Bark setting, once asked (Settings).
+    private(set) var bark: BarkInfo?
+    /// What the relay says about native pushes, and how it would push an alert now (nil: not at all, or not asked).
+    private(set) var nativePush: NativePushInfo?
+    private(set) var pushRoute: PushRoute?
+    /// Why this phone gets no native pushes though the relay could send them (no permission, no entitlement).
+    private(set) var nativePushProblem: String?
+    /// The token the relay last took for this connection (cleared with it), so it isn't sent again on every resume.
+    @ObservationIgnored private var registeredToken: String?
+    /// Counts connections, so a registration answered after a sign-out or a relay switch is ignored.
+    @ObservationIgnored private var connectionGen = 0
+    /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
+    @ObservationIgnored private var pendingLink: (sel: Selection, until: Date)?
+    @ObservationIgnored private var focusSentAt = Date.distantPast
+
+    @ObservationIgnored private var relay: RelayClient?
+    /// Where the socket goes, for `/api/file` on the same relay.
+    @ObservationIgnored private(set) var target: RelayTarget?
+    @ObservationIgnored private var follower = PaneFollower()
+    @ObservationIgnored private var backlog = BacklogRequests()
+    @ObservationIgnored private var ticker: Task<Void, Never>?
+    @ObservationIgnored private var cmdSeq = 0
+    @ObservationIgnored private var appActive = true
+    @ObservationIgnored var debugScript: DebugScript?
+
+    init(settings: AppSettings = AppSettings(), store: TokenStore = KeychainTokenStore()) {
+        self.settings = settings
+        auth = AuthClient(store: store)
+        notifier = Notifier()
+        let ref = ModelRef()
+        uploads = UploadQueue(
+            uploader: HTTPUploader { t, ext, size, force in
+                await ref.model?.signedUpload(t, ext: ext, size: size, forceRefresh: force)
+            })
+        // A tap may launch the app: the session then opens once the relay shows it.
+        notifier.onOpen = { [weak self] sel in self?.open(sel) }
+        RemotePush.shared.onChange = { [weak self] in Task { await self?.syncDevice() } }
+        files.model = self
+        FileFetcher.removeLeftovers()
+        Self.removeAttachLeftovers()
+        ref.model = self
+        uploads.origin = nil
+    }
+
+    /// A request for a file an item lists (`/api/file`), signed like the socket; nil when not connected to a relay
+    /// or the sign-in can't give a token.
+    func fileRequest(_ file: ItemFile, _ sel: Selection, forceRefresh: Bool = false) async -> URLRequest? {
+        guard let target, let url = target.fileURL(producerId: sel.producerId, sessionId: sel.sessionId, path: file.path) else { return nil }
+        return await signed(url, forceRefresh: forceRefresh)
+    }
+
+    func signed(_ url: URL, forceRefresh: Bool = false) async -> URLRequest? {
+        guard let target else { return nil }
+        let token: String
+        switch target {
+        case .dev: token = RelayTarget.devToken
+        case .authenticated:
+            guard let t = try? await auth.accessToken(force: forceRefresh) else { return nil }
+            token = t
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 60
+        return req
+    }
+
+    // ── Pushes ──────────────────────────────────────────────────────────────
+
+    /// One `/api/push` call; nil on success, else what went wrong in words.
+    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, mute: Bool = false, body: [String: String]? = nil) async -> String? {
+        guard let url = target?.pushURL(test: test, device: device, mute: mute) else { return "Not connected to a relay." }
+        for attempt in 0..<2 {
+            guard var req = await signed(url, forceRefresh: attempt > 0) else { return "Sign in again." }
+            req.httpMethod = method
+            req.timeoutInterval = 20
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONEncoder().encode(body)
+            }
+            let data: Data
+            let status: Int
+            do {
+                let (d, r) = try await URLSession.shared.data(for: req)
+                data = d
+                status = (r as? HTTPURLResponse)?.statusCode ?? 0
+            } catch {
+                return "Couldn't reach the relay: \(error.localizedDescription)"
+            }
+            if status == 401 && attempt == 0 { continue }
+            let answer = try? JSONDecoder().decode(PushAnswer.self, from: data)
+            guard (200..<300).contains(status) else {
+                if status == 404 { return "This relay doesn't send pushes yet." }
+                return answer?.error ?? "The relay answered HTTP \(status)."
+            }
+            // Every answer tells the whole state, but a test answer from an older relay is only `{ok}`.
+            if let answer, !test || answer.native != nil {
+                bark = answer.bark
+                nativePush = answer.native
+                pushRoute = answer.route
+                settings.relayPushes = answer.relayPushes
+                if let m = answer.mutes { settings.mutes = m }
+            }
+            return nil
+        }
+        return "Sign in again."
+    }
+
+    func loadBark() async -> String? { await pushCall("GET") }
+
+    // ── Mutes ───────────────────────────────────────────────────────────────
+
+    /// The session (or its workspace) is muted: no push and no notification, though it still shows and counts.
+    func isMuted(_ producerId: String, _ s: Session) -> Bool { settings.mutes.muted(producerId, s) }
+    func isMuted(workspace producerId: String, _ workspaceId: String) -> Bool { settings.mutes.workspaceMuted(producerId, workspaceId) }
+    func isMuted(session producerId: String, _ sessionId: String) -> Bool { settings.mutes.sessionMuted(producerId, sessionId) }
+
+    /// Mutes or unmutes a workspace at once here, then at the relay; put back if the relay refuses.
+    func setMuted(workspace producerId: String, _ workspaceId: String, _ muted: Bool) {
+        let before = settings.mutes
+        settings.mutes.setWorkspace(producerId, workspaceId, muted: muted)
+        saveMute(kind: "workspace", producerId, workspaceId, muted, before)
+    }
+
+    func setMuted(session producerId: String, _ sessionId: String, _ muted: Bool) {
+        let before = settings.mutes
+        settings.mutes.setSession(producerId, sessionId, muted: muted)
+        saveMute(kind: "session", producerId, sessionId, muted, before)
+    }
+
+    private func saveMute(kind: String, _ producerId: String, _ id: String, _ muted: Bool, _ before: MuteSet) {
+        Task {
+            let body = ["kind": kind, "producerId": producerId, "id": id, "muted": muted ? "true" : "false"]
+            if let error = await pushCall("PUT", mute: true, body: body) {
+                settings.mutes = before
+                muteError = error
+            }
+        }
+    }
+
+    /// Why the last mute didn't take (shown once).
+    var muteError: String?
+    func saveBark(key: String, encryptionKey: String) async -> String? {
+        await pushCall("PUT", body: ["key": key, "encryptionKey": encryptionKey])
+    }
+    func removeBark() async -> String? { await pushCall("DELETE") }
+    /// A test push, the way the relay would push an alert now.
+    func testPush() async -> String? { await pushCall("POST", test: true) }
+
+    /// After connecting, and when the token or the "Notify me" switch changes: while the relay can push natively
+    /// and the person wants notifications, ask iOS for a token and hand it to the relay; otherwise take it back.
+    func syncDevice() async {
+        guard target != nil, relay != nil else { return }
+        let push = RemotePush.shared
+        guard nativePush?.available == true else { return }
+        guard settings.notify else { return await releaseDevice() }
+        guard await notifier.authorize() else {
+            nativePushProblem = "Notifications are off for SplitGrid in iOS Settings."
+            return await releaseDevice()
+        }
+        guard let token = push.token else {
+            if let f = push.failure {
+                nativePushProblem = "This build can't get pushes (\(f))."
+            } else {
+                push.register()
+            }
+            return
+        }
+        nativePushProblem = nil
+        guard registeredToken != token else { return }
+        let gen = connectionGen
+        let error = await pushCall("PUT", device: true, body: ["token": token, "env": push.environment])
+        // Signed out or switched relays meanwhile: that teardown already stopped the token.
+        guard gen == connectionGen else { return }
+        if let error {
+            nativePushProblem = error
+        } else {
+            registeredToken = token
+        }
+    }
+
+    /// Takes this phone's token back from the relay (best effort, while still signed in) and stops it at Apple's
+    /// end, so pushes stop even if the relay never heard.
+    private func releaseDevice() async {
+        let push = RemotePush.shared
+        if let t = registeredToken ?? push.token, target != nil {
+            _ = await pushCall("DELETE", device: true, body: ["token": t])
+        }
+        registeredToken = nil
+        // Also with no token in memory (a sign-out right after launch): Apple then answers the relay's next push to
+        // the old token with Unregistered, and the relay forgets it.
+        push.unregister()
+    }
+
+    /// Tells the relay whether the app is in front; repeated while it is, since the relay forgets it after a while.
+    private func sendFocus() {
+        if relay?.send(.focus(active: appActive)) == true { focusSentAt = Date() }
+    }
+
+    /// A `splitgrid://` link (from a Bark push): opens the session, now or once the relay shows it.
+    func openLink(_ url: URL) {
+        guard let sel = deepLinkSelection(url) else { return }
+        open(sel)
+    }
+
+    /// A session from a notification or a link: now, or once the relay shows it (within 30 s).
+    func open(_ sel: Selection) {
+        pendingLink = (sel, Date().addingTimeInterval(30))
+        openPendingLink()
+    }
+
+    private func openPendingLink() {
+        guard let p = pendingLink else { return }
+        if Date() > p.until {
+            pendingLink = nil
+            return
+        }
+        guard view.producers[p.sel.producerId]?.sessions.contains(where: { $0.id == p.sel.sessionId }) == true else { return }
+        pendingLink = nil
+        openFromNotification(p.sel)
+    }
+
+    // ── Lifecycle ───────────────────────────────────────────────────────────
+
+    func start() {
+        ticker?.cancel()
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                self?.tick()
+            }
+        }
+        Task { await reconfigure() }
+    }
+
+    /// (Re)builds the relay client for the current settings and sign-in.
+    func reconfigure() async {
+        relay?.stop()
+        relay = nil
+        target = nil
+        bark = nil
+        nativePush = nil
+        pushRoute = nil
+        nativePushProblem = nil
+        registeredToken = nil
+        connectionGen += 1
+        view = ViewState()
+        follower = PaneFollower()
+        backlog = BacklogRequests()
+        settingsError = nil
+        problem = nil
+        let target: RelayTarget
+        do {
+            target = try relayTarget(settings.relayURL, devMode: settings.devMode)
+        } catch {
+            settingsError = error.description
+            authPhase = await auth.isSignedIn ? .signedIn(await auth.user) : .signedOut
+            setUploadOrigin(nil)
+            return
+        }
+        switch target {
+        case .dev:
+            authPhase = .dev
+        case .authenticated:
+            guard await auth.isSignedIn else {
+                authPhase = .signedOut
+                setUploadOrigin(nil)
+                return
+            }
+            authPhase = .signedIn(await auth.user)
+        }
+        self.target = target
+        if case .signedIn(let user) = authPhase {
+            setUploadOrigin(uploadOriginKey(target, userId: user?.id ?? ""))
+        } else {
+            setUploadOrigin(uploadOriginKey(target, userId: nil))
+        }
+        let auth = self.auth
+        let client = RelayClient(
+            credentials: { force in
+                switch target {
+                case .dev(let url):
+                    return .ready(url: url, token: RelayTarget.devToken)
+                case .authenticated(let url):
+                    do throws(TokenError) {
+                        return .ready(url: url, token: try await auth.accessToken(force: force))
+                    } catch {
+                        switch error {
+                        case .terminal: return .signedOut
+                        case .transient(let why): return .unavailable("Couldn't refresh the sign-in: \(why)")
+                        }
+                    }
+                }
+            },
+            onEvent: { [weak self] event in self?.handle(event) })
+        relay = client
+        client.start()
+    }
+
+    func scenePhaseChanged(active: Bool) {
+        appActive = active
+        notifier.appActive = active
+        sendFocus()
+        if active {
+            now = Date()
+            relay?.resume()
+            // The person may have changed the permission in iOS Settings meanwhile.
+            if nativePush?.available == true { Task { await syncDevice() } }
+        }
+    }
+
+    // ── Sign-in ─────────────────────────────────────────────────────────────
+
+    /// Finishes a login from the browser sheet's callback URL.
+    func completeLogin(callback: URL, pkce: PKCE) async {
+        defer { signingIn = false }
+        do {
+            let code = try codeFromCallback(callback.absoluteString, pkce: pkce)
+            try await auth.signIn(code: code, verifier: pkce.verifier)
+            loginError = nil
+            await reconfigure()
+        } catch let e as LoginError {
+            switch e {
+            case .unknownState: loginError = "The sign-in answer didn't match this login. Try again."
+            case .denied(let why): loginError = why == "access_denied" ? "Sign-in was cancelled." : "Sign-in failed: \(why)."
+            }
+        } catch let e as TokenError {
+            switch e {
+            case .terminal(let why): loginError = "WorkOS refused the sign-in (\(why)). Try again."
+            case .transient(let why): loginError = "Couldn't reach WorkOS (\(why)). Check the connection and try again."
+            }
+        } catch {
+            loginError = "Sign-in failed."
+        }
+    }
+
+    func signOut() async {
+        // This phone's pushes are this account's: take the token back while still signed in.
+        await releaseDevice()
+        setUploadOrigin(nil)
+        await auth.signOut()
+        resetPaths()
+        await reconfigure()
+    }
+
+    func applySettings(relayURL: String, devMode: Bool) async {
+        // The old relay keeps no token of this phone.
+        await releaseDevice()
+        settings.relayURL = relayURL
+        settings.devMode = devMode
+        resetPaths()
+        await reconfigure()
+    }
+
+    // ── Relay events ────────────────────────────────────────────────────────
+
+    private func handle(_ event: RelayEvent) {
+        switch event {
+        case .problem(let p):
+            problem = p
+        case .status(let st):
+            if st == .signedOut {
+                authPhase = .signedOut
+                // No sign-in to take the token back from the relay with: stop it at Apple's end.
+                RemotePush.shared.unregister()
+                registeredToken = nil
+                setUploadOrigin(nil)
+                loginError = "Your sign-in ended. Sign in again."
+            }
+            apply(.status(st))
+            if st == .open {
+                sendFocus()
+                Task {
+                    _ = await loadBark()
+                    await syncDevice()
+                }
+            }
+        case .message(let m):
+            var previous: Session?
+            if case .fwd(let pid, .session(let s)) = m {
+                previous = view.producers[pid]?.sessions.first { $0.id == s.id }
+            }
+            apply(.msg(m))
+            if case .fwd(let pid, .session(let s)) = m, let alert = sessionAlert(previous: previous, next: s) {
+                let sel = Selection(producerId: pid, sessionId: s.id)
+                // In the background the relay's push says it instead, if it pushes (natively or through Bark); and
+                // nothing while the user is looking at that pane on the Mac.
+                if !(appActive && selection == sel) && s.watched != true && !isMuted(pid, s) && settings.notify && (appActive || !settings.relayPushes) {
+                    let p = view.producers[pid]
+                    let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
+                    notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)
+                }
+            }
+            if case .snapshot = m { debugScript?.snapshotArrived(self) }
+        }
+    }
+
+    private func apply(_ action: ViewAction) {
+        view = viewReducer(view, action)
+        afterChange()
+    }
+
+    /// The web's effects: follow the pane, open what a spawn started, ask for the selected session's backlog.
+    private func afterChange() {
+        openPendingLink()
+        if let moved = follower.settle(selection: selection, producers: view.producers) { setTop(moved, push: false) }
+        let r = spawns.tick(now: Date().timeIntervalSince1970 * 1000, producers: view.producers, cmds: view.cmds)
+        for sel in r.open {
+            setTop(sel, push: true)
+            _ = follower.settle(selection: selection, producers: view.producers)
+        }
+        if backlog.shouldOpen(selection, in: view), let sel = selection {
+            relay?.send(.open(producerId: sel.producerId, sessionId: sel.sessionId))
+        }
+    }
+
+    private func tick() {
+        now = Date()
+        if appActive && now.timeIntervalSince(focusSentAt) >= 25 { sendFocus() }
+        afterChange()
+    }
+
+    // ── Navigation ──────────────────────────────────────────────────────────
+
+    /// The session on screen: the top of the stack.
+    var selection: Selection? {
+        if case .session(let s)? = path.last { return s }
+        return nil
+    }
+
+    /// Opens a session: replaces the chat on top (following a pane), or pushes it.
+    func show(_ sel: Selection, push: Bool) {
+        setTop(sel, push: push)
+        afterChange()
+    }
+
+    private func setTop(_ sel: Selection, push: Bool) {
+        if case .session? = path.last {
+            path[path.count - 1] = .session(sel)
+        } else if push {
+            path.append(.session(sel))
+        }
+    }
+
+    /// Opens a session on Home, as from a notification: Back goes to the recent sessions.
+    func openFromNotification(_ sel: Selection) {
+        guard view.producers[sel.producerId]?.sessions.contains(where: { $0.id == sel.sessionId }) == true else { return }
+        tab = .home
+        homePath = [.session(sel)]
+        afterChange()
+    }
+
+    /// Another screen or tab: its list starts with the tab bar shown.
+    func pathChanged() {
+        scrollHidesTabBar = false
+        afterChange()
+    }
+
+    private func resetPaths() {
+        homePath = []
+        devicesPath = []
+    }
+
+    // ── Derived state ───────────────────────────────────────────────────────
+
+    var devices: [DeviceNode] { buildTree(view.producers) }
+    var totalWaiting: Int { devices.reduce(0) { $0 + $1.waiting } }
+
+    func env(_ pid: String) -> EnvNode? { devices.lazy.flatMap(\.envs).first { $0.producer.producerId == pid } }
+
+    func session(_ sel: Selection) -> Session? { view.producers[sel.producerId]?.sessions.first { $0.id == sel.sessionId } }
+
+    func canControl(_ pid: String) -> Bool {
+        guard let p = view.producers[pid] else { return false }
+        return p.online && p.control
+    }
+
+    var connected: Bool { view.status == .open }
+
+    // ── Commands ────────────────────────────────────────────────────────────
+
+    private func newCmdId() -> String {
+        cmdSeq += 1
+        return "i\(String(Int(Date().timeIntervalSince1970 * 1000), radix: 36))\(String(cmdSeq, radix: 36))"
+    }
+
+    /// Sends a command; its id, or nil when the socket is not open.
+    @discardableResult
+    func send(_ body: CmdBody, producerId: String, sessionId: String? = nil) -> String? {
+        let id = newCmdId()
+        guard relay?.send(.command(id: id, producerId: producerId, sessionId: sessionId, body: body)) == true else { return nil }
+        apply(.cmdSent(id: id, action: body.action, at: Date().timeIntervalSince1970 * 1000))
+        return id
+    }
+
+    /// Closes a session's pane from its chat and goes back to the screen it was opened from (the chat would only
+    /// say the session is gone).
+    func closePane(_ sel: Selection, paneId: String) {
+        guard sendFromChat(.close(paneId: paneId), sel) != nil else { return }
+        if let i = path.lastIndex(of: .session(sel)) { path.removeSubrange(i...) }
+    }
+
+    /// A command from a session's chat (prompt, interrupt, answers, close pane).
+    @discardableResult
+    func sendFromChat(_ body: CmdBody, _ sel: Selection) -> String? {
+        let id = send(body, producerId: sel.producerId, sessionId: sel.sessionId)
+        if let id {
+            lastCmdBySession[sel.key] = id
+            if case .prompt(let text) = body {
+                sentPrompts[sel.key] = SentPrompt(text: text, cmdId: id, items: view.items[sel.key] ?? [])
+            }
+        }
+        return id
+    }
+
+    /// A workspace or folder command whose outcome a form follows.
+    func track(_ body: CmdBody, producerId: String) -> TrackedCmd {
+        let id = send(body, producerId: producerId)
+        return TrackedCmd(id: id, action: body.action, at: Date().timeIntervalSince1970 * 1000, opens: view.opens)
+    }
+
+    func phase(_ t: TrackedCmd?) -> TrackedCmd.Phase? {
+        t?.phase(in: view, now: now.timeIntervalSince1970 * 1000)
+    }
+
+    func spawn(producerId: String, workspaceId: String, launcher: String) {
+        let id = send(.spawn(workspaceId: workspaceId, launcher: launcher), producerId: producerId)
+        spawns.start(
+            producerId: producerId, workspaceId: workspaceId, launcher: launcher, cmdId: id, at: Date().timeIntervalSince1970 * 1000,
+            producers: view.producers)
+        afterChange()
+    }
+
+    func dismissSpawn(_ key: String) { spawns.dismiss(key) }
+
+    func spawnStatus(producerId: String, workspaceId: String) -> (launcher: String, status: SpawnStatus)? {
+        let key = spawnKey(producerId, workspaceId)
+        guard let sp = spawns.spawns[key] else { return nil }
+        return (sp.launcher, spawns.status(sp, cmds: view.cmds))
+    }
+
+    func lastCmd(for sel: Selection) -> (id: String, state: CmdState)? {
+        guard let id = lastCmdBySession[sel.key], let st = view.cmds[id] else { return nil }
+        return (id, st)
+    }
+}

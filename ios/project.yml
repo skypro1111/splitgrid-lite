@@ -1,0 +1,74 @@
+# XcodeGen spec: `xcodegen generate` (in ios/) writes SplitGrid.xcodeproj, which is not committed.
+name: SplitGrid
+options:
+  bundleIdPrefix: dev.splitgrid
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    # The App Store version; scripts/archive-appstore.sh sets the build number (each upload needs a higher one).
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  SplitGridKit:
+    path: SplitGridKit
+targets:
+  SplitGrid:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App
+    dependencies:
+      - package: SplitGridKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.splitgrid.remote
+        PRODUCT_NAME: SplitGrid
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_FILE: App/Info.plist
+        # Push and time-sensitive notifications: needs a paid Apple team (install-device.sh drops it otherwise).
+        CODE_SIGN_ENTITLEMENTS: App/SplitGrid.entitlements
+        ENABLE_PREVIEWS: YES
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: SplitGrid
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        # SplitGrid's colors (Assets: Background, Surface, AccentColor), as Lite and splitgrid.dev; dark unless
+        # Settings picks light or the system's.
+        UILaunchScreen:
+          UIColorName: Background
+        UIApplicationSupportsIndirectInputEvents: true
+        # Only HTTPS/TLS (exempt from US export rules): App Store Connect then asks nothing about encryption.
+        ITSAppUsesNonExemptEncryption: false
+        # splitgrid://session?producer=…&session=…, the link a Bark push opens (it only navigates).
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.splitgrid.remote
+            CFBundleURLSchemes:
+              - splitgrid
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Dev mode talks to a relay on this Mac over plain http/ws; nothing else may skip TLS.
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            localhost:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+schemes:
+  SplitGrid:
+    build:
+      targets:
+        SplitGrid: all
+    run:
+      config: Debug

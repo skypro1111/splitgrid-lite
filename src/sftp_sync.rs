@@ -106,6 +106,17 @@ impl SyncTarget {
     }
 }
 
+static SYNC_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic revision bumped whenever any workspace's `extra["sync"]` changes.
+pub fn sync_rev() -> u64 {
+    SYNC_REV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn bump_sync_rev() {
+    SYNC_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl SyncConfig {
     pub fn of(ws: &Workspace) -> Option<SyncConfig> {
         ws.extra.get("sync").and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -114,6 +125,7 @@ impl SyncConfig {
     pub fn store(&self, ws: &mut Workspace) {
         if let Ok(v) = serde_json::to_value(self) {
             ws.extra.insert("sync".into(), v);
+            bump_sync_rev();
         }
     }
 
@@ -385,7 +397,7 @@ where
 pub async fn put_file(key: &str, spec: &ConnSpec, local: &Path, remote: &str) -> Result<()> {
     with_retry(key, spec, |c| async move {
         c.ensure_dir_all(&crate::sftp::parent(remote)).await;
-        c.upload(local, remote, &|_| {}).await
+        c.upload_file(local, remote, &|_| {}).await
     })
     .await
 }
@@ -395,7 +407,7 @@ pub async fn get_file(key: &str, spec: &ConnSpec, remote: &str, local: &Path) ->
     if let Some(dir) = local.parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
-    with_retry(key, spec, |c| async move { c.download(remote, local, &|_| {}).await }).await
+    with_retry(key, spec, |c| async move { c.download_file(remote, local, &|_| {}).await }).await
 }
 
 // ─── Jobs ───────────────────────────────────────────────────────────────────
@@ -508,9 +520,14 @@ pub async fn sync_now(job: Job) -> Value {
     if !job.sync.enabled || job.sync.targets.is_empty() {
         return json!({ "scanned": 0, "uploaded": 0, "skippedByGitIgnore": 0, "targetResults": [] });
     }
-    let matcher = Matcher::load(&job.local_root, job.sync.use_git_ignore);
     let root = job.local_root.clone();
-    let plan = plan_walk("", &mut local_lister(&root), matcher.as_ref(), &[".splitgrid"]);
+    let use_gitignore = job.sync.use_git_ignore;
+    let plan = tokio::task::spawn_blocking(move || {
+        let matcher = Matcher::load(&root, use_gitignore);
+        plan_walk("", &mut local_lister(&root), matcher.as_ref(), &[".splitgrid"])
+    })
+    .await
+    .unwrap_or_default();
 
     let agg: Mutex<HashMap<String, Agg>> = Mutex::new(job.sync.targets.iter().map(|t| (t.id.clone(), Agg { ok: true, ..Default::default() })).collect());
     let (targets, failed) = job.connect_targets().await;
@@ -767,6 +784,10 @@ fn watch_signature(root: &str, sync: &SyncConfig) -> String {
 pub fn reconcile_watchers(owner: &str, workspaces: &[Workspace], connections: &Connections) {
     let mut desired: HashMap<String, (PathBuf, SyncConfig, String)> = HashMap::new();
     for ws in workspaces {
+        // Fast pre-check before cloning/deserializing up to 5,000 fileStates.
+        if ws.extra.get("sync").and_then(|s| s.get("enabled")).and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
         let (Some(root), Some(sync)) = (ws.working_directory.as_deref().filter(|d| !d.is_empty()), SyncConfig::of(ws)) else { continue };
         if !sync.watchable() {
             continue;
@@ -810,25 +831,46 @@ pub fn watch_ignored(root: &Path, path: &Path, matcher: Option<&Matcher>) -> boo
 fn start_watch(ws_id: String, root: PathBuf, sync: SyncConfig, connections: Connections) -> Result<notify::RecommendedWatcher> {
     use notify::Watcher as _;
     let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, bool)>();
+    let cb_root = root.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         // A created or renamed-in folder gets its whole content pushed.
         let structural = matches!(ev.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)));
         for p in ev.paths {
+            // Drop events inside ALWAYS_IGNORE_SEGMENTS (.git, node_modules, target, ...)
+            // right here so builds/installs never reset the debounce timer or flood `pending`.
+            if let Some(rel) = rel_of(&cb_root, &p)
+                && rel.split('/').any(|seg| ALWAYS_IGNORE_SEGMENTS.contains(&seg))
+            {
+                continue;
+            }
             let _ = tx.send((p, structural));
         }
     })?;
     watcher.watch(&root, notify::RecursiveMode::Recursive)?;
     let job = Job { workspace_id: ws_id.clone(), local_root: root.clone(), sync, connections, cancel: Arc::new(AtomicBool::new(false)) };
     std::thread::Builder::new().name(format!("auto-sync {ws_id}")).spawn(move || {
+        const MAX_BATCH_AGE: Duration = Duration::from_secs(3);
         let mut pending: HashMap<PathBuf, bool> = HashMap::new();
+        let mut first_at: Option<std::time::Instant> = None;
         loop {
-            match rx.recv_timeout(WATCH_DEBOUNCE) {
+            let wait = match first_at {
+                Some(t) => WATCH_DEBOUNCE.min(MAX_BATCH_AGE.saturating_sub(t.elapsed())),
+                None => WATCH_DEBOUNCE,
+            };
+            match rx.recv_timeout(wait) {
                 Ok((p, structural)) => {
+                    first_at.get_or_insert_with(std::time::Instant::now);
                     *pending.entry(p).or_default() |= structural;
+                    if first_at.is_some_and(|t| t.elapsed() >= MAX_BATCH_AGE) && !pending.is_empty() {
+                        first_at = None;
+                        let batch = std::mem::take(&mut pending);
+                        crate::ssh::runtime().block_on(flush(&job, batch));
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if !pending.is_empty() {
+                        first_at = None;
                         let batch = std::mem::take(&mut pending);
                         crate::ssh::runtime().block_on(flush(&job, batch));
                     }
@@ -1148,11 +1190,18 @@ impl crate::app::AppView {
     }
 
     /// Tell each IDE pane whether its workspace syncs and which files are synced
-    /// (only when that changed).
+    /// (only when that changed — O(1) revision check on steady-state frames).
     pub(crate) fn push_ide_sync(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let panes = &self.ide_panes;
         self.ide_sync_seen.retain(|id, _| panes.contains_key(id));
+        if panes.is_empty() {
+            return;
+        }
+        let rev = sync_rev();
         for (id, (pane, _)) in &self.ide_panes {
+            if self.ide_sync_seen.get(id) == Some(&rev) {
+                continue;
+            }
             let Some(ws) = self
                 .state
                 .workspaces
@@ -1163,18 +1212,9 @@ impl crate::app::AppView {
             };
             let sync = SyncConfig::of(ws);
             let on = sync.as_ref().is_some_and(SyncConfig::configured);
-            let states = ws
-                .extra
-                .get("sync")
-                .and_then(|s| s.get("fileStates"))
-                .cloned();
-            let seen = (on, states);
-            if self.ide_sync_seen.get(id) == Some(&seen) {
-                continue;
-            }
             let synced = std::rc::Rc::new(sync.map(|s| s.synced_paths()).unwrap_or_default());
             pane.update(cx, |p, _| p.set_sync(on, synced));
-            self.ide_sync_seen.insert(id.clone(), seen);
+            self.ide_sync_seen.insert(id.clone(), rev);
         }
     }
 

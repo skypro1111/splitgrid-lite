@@ -39,6 +39,10 @@ fn base36(mut n: u64) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// `extra` keys of a plugin pane.
+pub const PLUGIN_ID_KEY: &str = "pluginId";
+pub const PLUGIN_STATE_KEY: &str = "pluginState";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ContentType {
@@ -51,6 +55,8 @@ pub enum ContentType {
     SshConnect,
     Agent,
     Git,
+    /// A plugin pane (crate::plugin): `extra.pluginId` names the plugin, `extra.pluginState` is what it persists.
+    Plugin,
     #[serde(other)]
     Unknown,
 }
@@ -68,6 +74,7 @@ impl ContentType {
             ContentType::SshConnect => "sshConnect",
             ContentType::Agent => "agent",
             ContentType::Git => "git",
+            ContentType::Plugin => "plugin",
             ContentType::Unknown => "unknown",
         }
     }
@@ -83,6 +90,7 @@ impl ContentType {
             ContentType::SshConnect => "SSH",
             ContentType::Agent => "Claude Code",
             ContentType::Git => "Git",
+            ContentType::Plugin => "Plugin",
             ContentType::Unknown => "Unknown",
         }
     }
@@ -152,6 +160,32 @@ impl ContainerContent {
             label: Some(label.to_owned()),
             ..Self::empty()
         }
+    }
+
+    /// A plugin pane for plugin `plugin_id`, labelled with its name (collapsed chips and the sidebar show it).
+    pub fn plugin(plugin_id: &str, name: &str) -> Self {
+        let mut c = ContainerContent { kind: ContentType::Plugin, label: Some(name.to_owned()), ..Self::empty() };
+        c.set_extra_str(PLUGIN_ID_KEY, Some(plugin_id.to_owned()));
+        c
+    }
+
+    /// A plugin pane's plugin id (`extra.pluginId`).
+    pub fn plugin_id(&self) -> Option<String> {
+        (self.kind == ContentType::Plugin).then(|| self.extra_str(PLUGIN_ID_KEY)).flatten()
+    }
+
+    /// A plugin pane's persisted state (`extra.pluginState`), handed back to the plugin in `init`.
+    pub fn plugin_state(&self) -> Option<&Value> {
+        self.extra.get(PLUGIN_STATE_KEY).filter(|v| !v.is_null())
+    }
+
+    /// Store a plugin's state; false when it is what is stored already.
+    pub fn set_plugin_state(&mut self, state: Value) -> bool {
+        if self.extra.get(PLUGIN_STATE_KEY) == Some(&state) {
+            return false;
+        }
+        self.extra.insert(PLUGIN_STATE_KEY.into(), state);
+        true
     }
 
     /// A string field this build keeps in `extra` (SFTP pane state: sftpConnectionId, sftpRemotePath, sftpLocalPath).
@@ -376,6 +410,34 @@ impl Workspace {
         id
     }
 
+    /// Add `container` beside the focused pane (the last one when none of the layout's is focused), split in
+    /// `direction(target)`, without taking the focus: a pane opened for someone else (SplitGrid Remote's
+    /// `spawn`). An empty layout gets it as its only pane (focused then, as there is nothing else).
+    pub fn add_beside_focused(&mut self, container: Container, direction: impl FnOnce(&str) -> Direction) {
+        let id = container.id.clone();
+        let leaves = self.leaves();
+        let target = self.focused_container_id.clone().filter(|f| leaves.contains(f)).or_else(|| leaves.last().cloned());
+        let placed = match (&mut self.layout_tree, target) {
+            (Some(tree), Some(t)) => {
+                let d = direction(&t);
+                tree.split_leaf(&t, &id, d)
+            }
+            _ => false,
+        };
+        if !placed {
+            match self.layout_tree.take() {
+                // A layout whose panes are all collapsed elsewhere can't happen; keep what is there all the same.
+                Some(tree) => self.layout_tree = Some(LayoutNode::split(Direction::Horizontal, 0.5, tree, LayoutNode::leaf(&id))),
+                None => {
+                    self.layout_tree = Some(LayoutNode::leaf(&id));
+                    self.focused_container_id = Some(id.clone());
+                }
+            }
+        }
+        self.containers.push(container);
+        self.updated_at = now_ms();
+    }
+
     /// Drop a container that isn't in the layout (a collapsed pane), and its zoom.
     fn forget(&mut self, container_id: &str) {
         self.containers.retain(|c| c.id != container_id);
@@ -551,6 +613,37 @@ mod tests {
     fn unknown_container_types_still_load() {
         let c: ContainerContent = serde_json::from_str(r#"{"type":"hologram"}"#).unwrap();
         assert_eq!(c.kind, ContentType::Unknown);
+    }
+
+    #[test]
+    fn plugin_content_round_trips() {
+        let mut c = ContainerContent::plugin("forma", "Forma");
+        assert_eq!(c.plugin_id().as_deref(), Some("forma"));
+        assert!(c.plugin_state().is_none());
+        assert!(c.set_plugin_state(serde_json::json!({"color": "#ff0000"})));
+        assert!(!c.set_plugin_state(serde_json::json!({"color": "#ff0000"})), "unchanged");
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["type"], "plugin");
+        assert_eq!(v["pluginId"], "forma");
+        assert_eq!(v["pluginState"]["color"], "#ff0000");
+        let back: ContainerContent = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.plugin_state(), Some(&serde_json::json!({"color": "#ff0000"})));
+        assert_eq!(ContentType::Plugin.wire_name(), "plugin");
+        assert_eq!(ContentType::Plugin.label(), "Plugin");
+    }
+
+    #[test]
+    fn a_plugin_container_nobody_knows_survives_load_and_save() {
+        let text = r#"{"type":"plugin","label":"Gone","pluginId":"not-here","pluginState":{"a":[1,2]},"futureKey":true}"#;
+        let c: ContainerContent = serde_json::from_str(text).unwrap();
+        assert_eq!(c.kind, ContentType::Plugin);
+        assert_eq!(c.plugin_id().as_deref(), Some("not-here"));
+        let back = serde_json::to_value(&c).unwrap();
+        assert_eq!(back, serde_json::from_str::<Value>(text).unwrap());
+        // Not a plugin pane: no plugin id even if the key is there.
+        let t: ContainerContent = serde_json::from_str(r#"{"type":"terminal","pluginId":"x"}"#).unwrap();
+        assert_eq!(t.plugin_id(), None);
     }
 
     #[test]

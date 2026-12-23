@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt as _;
+use futures::channel::mpsc::Sender;
 use futures::future::BoxFuture;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{ToSqlOutput, ValueRef};
@@ -96,10 +97,10 @@ impl Connection for SqliteConnection {
         &mut self,
         sql: &str,
         params: &[Value],
-        events: UnboundedSender<Event>,
+        mut events: Sender<Event>,
     ) -> anyhow::Result<()> {
         let (sql, params) = (sql.to_owned(), params.to_vec());
-        self.blocking(move |conn| run(conn, &sql, &params, &events))
+        self.blocking(move |conn| run(conn, &sql, &params, &mut events))
             .await
     }
 
@@ -183,11 +184,15 @@ fn table_ref(db: &str, name: &str) -> TableRef {
 
 /// Runs each statement in `sql` (the pane sends one, but a script still works:
 /// one result set per statement). Parameters bind to every statement that takes them.
+fn send_event(events: &mut Sender<Event>, ev: Event) -> bool {
+    futures::executor::block_on(events.send(ev)).is_ok()
+}
+
 fn run(
     conn: &rusqlite::Connection,
     sql: &str,
     params: &[Value],
-    events: &UnboundedSender<Event>,
+    events: &mut Sender<Event>,
 ) -> anyhow::Result<()> {
     let mut batch = Batch::new(conn, sql);
     while let Some(mut stmt) = batch.next()? {
@@ -207,12 +212,7 @@ fn run(
             } else {
                 conn.changes()
             };
-            if events
-                .unbounded_send(Event::ResultEnd {
-                    affected: Some(affected),
-                })
-                .is_err()
-            {
+            if !send_event(events, Event::ResultEnd { affected: Some(affected) }) {
                 return Ok(());
             }
             continue;
@@ -235,7 +235,7 @@ fn run(
                     .map(|t| table_ref(m.database_name().unwrap_or("main"), t)),
             })
             .collect();
-        if events.unbounded_send(Event::ResultStart(columns)).is_err() {
+        if !send_event(events, Event::ResultStart(columns)) {
             return Ok(());
         }
 
@@ -252,22 +252,16 @@ fn run(
             );
             // A slow query still shows its first rows without waiting for a full batch.
             if pending.len() >= BATCH || last_flush.elapsed() >= FLUSH_AFTER {
-                if events
-                    .unbounded_send(Event::Rows(std::mem::take(&mut pending)))
-                    .is_err()
-                {
+                if !send_event(events, Event::Rows(std::mem::take(&mut pending))) {
                     return Ok(());
                 }
                 last_flush = Instant::now();
             }
         }
-        if !pending.is_empty() && events.unbounded_send(Event::Rows(pending)).is_err() {
+        if !pending.is_empty() && !send_event(events, Event::Rows(pending)) {
             return Ok(());
         }
-        if events
-            .unbounded_send(Event::ResultEnd { affected: None })
-            .is_err()
-        {
+        if !send_event(events, Event::ResultEnd { affected: None }) {
             return Ok(());
         }
     }

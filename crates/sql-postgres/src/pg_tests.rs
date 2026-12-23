@@ -29,7 +29,7 @@ async fn run(
     sql: &str,
     params: &[Value],
 ) -> anyhow::Result<Vec<Event>> {
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     c.execute(sql, params, tx).await?;
     Ok(futures::StreamExt::collect(rx).await)
 }
@@ -161,7 +161,7 @@ async fn types_streaming_notices_and_cancel() {
     cancel.await.unwrap().unwrap();
 
     // A dropped receiver ends the statement quietly and leaves the connection usable.
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     drop(rx);
     c.execute("select g from generate_series(1, 1000000) g", &[], tx)
         .await

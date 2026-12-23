@@ -73,9 +73,19 @@ impl LineCapture {
     }
 
     /// The visible line the cursor is on, up to the cursor: what the output
-    /// since the last newline amounts to.
+    /// since the last newline amounts to. Grid text has already been parsed by
+    /// the VT emulator, so it needs no ANSI/OSC stripping.
     pub fn note_prompt_line(&mut self, line: &str) {
-        self.note_output(&format!("\n{line}"));
+        let tail = line.rsplit('\n').next().unwrap_or(line);
+        let skip = tail.chars().count().saturating_sub(160);
+        self.out_tail.clear();
+        self.out_tail.extend(tail.chars().skip(skip).filter(|&c| {
+            let u = c as u32;
+            u >= 0x20 || c == '\t' || c == '\r'
+        }));
+        if !self.armed_secret && self.out_tail.contains(':') {
+            self.armed_secret = SECRET_PROMPT.is_match(&self.out_tail);
+        }
     }
 
     /// The last line submitted (agent::resume learns the agent's launcher
@@ -117,7 +127,18 @@ impl LineCapture {
                 // completion: the resulting line can't be reconstructed. So with
                 // Ctrl-R / Ctrl-S search, whose query is what was typed.
                 '\x1b' | '\t' | '\x12' | '\x13' => self.dirty = true,
-                c if (c as u32) >= 0x20 => self.buf.push(c),
+                c if (c as u32) >= 0x20 => {
+                    if !self.dirty {
+                        if self.buf.len() >= MAX_COMMAND_LEN * 4 {
+                            // Already guaranteed longer than MAX_COMMAND_LEN UTF-16 units
+                            // (e.g. a multi-MB paste): stop buffering until Enter/reset.
+                            self.dirty = true;
+                            self.buf.clear();
+                        } else {
+                            self.buf.push(c);
+                        }
+                    }
+                }
                 // Other control characters are ignored.
                 _ => {}
             }

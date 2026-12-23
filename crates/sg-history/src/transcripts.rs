@@ -132,13 +132,13 @@ impl From<&TranscriptFile> for TranscriptSource {
 
 // ─── File discovery ──────────────────────────────────────────────────────────
 
-fn list_dir(dir: &Path) -> Vec<std::fs::DirEntry> {
+pub(crate) fn list_dir(dir: &Path) -> Vec<std::fs::DirEntry> {
     std::fs::read_dir(dir)
         .map(|it| it.filter_map(Result::ok).collect())
         .unwrap_or_default()
 }
 
-fn stat_file(file: PathBuf, id: String, parent: Option<String>) -> Option<TranscriptFile> {
+pub(crate) fn stat_file(file: PathBuf, id: String, parent: Option<String>) -> Option<TranscriptFile> {
     let meta = std::fs::metadata(&file).ok()?;
     if !meta.is_file() {
         return None;
@@ -203,7 +203,7 @@ fn tag_content(source: &str, tag: &str) -> Option<String> {
 }
 
 /// Inline wrappers that can ride along inside a real prompt.
-fn strip_inline_noise(text: &str) -> String {
+pub(crate) fn strip_inline_noise(text: &str) -> String {
     let mut out = text.to_string();
     for re in [
         r"(?s)<system-reminder>.*?</system-reminder>",
@@ -265,14 +265,14 @@ fn interpret_stored_user_text(raw: &str) -> StoredText {
     StoredText::Text
 }
 
-enum UserTextKind {
+pub(crate) enum UserTextKind {
     Prompt(String),
     Command(String),
     Notification(String),
     Ignore,
 }
 
-fn classify_user_text(raw: &str) -> UserTextKind {
+pub(crate) fn classify_user_text(raw: &str) -> UserTextKind {
     let source = js_trim(raw);
     if source.is_empty() {
         return UserTextKind::Ignore;
@@ -305,42 +305,43 @@ fn classify_user_text(raw: &str) -> UserTextKind {
     }
 }
 
-fn peer_message_body(text: &str) -> String {
-    let lead = cached_regex_owned(format!(
-        "^[{JS_WS}]*Another Claude session sent a message:[{JS_WS}]*"
-    ));
-    let out = lead.replacen(text, 1, "");
-    let out = cached_regex(r"<agent-message(?:[^A-Za-z0-9_>][^>]*)?>").replace_all(&out, "");
+pub(crate) fn peer_message_body(text: &str) -> String {
+    static LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            "^[{JS_WS}]*Another Claude session sent a message:[{JS_WS}]*"
+        ))
+        .unwrap()
+    });
+    static TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<agent-message(?:[^A-Za-z0-9_>][^>]*)?>").unwrap());
+    let out = LEAD_RE.replacen(text, 1, "");
+    let out = TAG_RE.replace_all(&out, "");
     let out = out.replace("</agent-message>", "");
     js_trim(&out).to_string()
 }
 
-fn cached_regex_owned(pattern: String) -> &'static Regex {
-    cached_regex(Box::leak(pattern.into_boxed_str()))
-}
-
 // ─── Record helpers ──────────────────────────────────────────────────────────
 
-fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
 /// `stringField`: a string whose trim is non-empty (returned untrimmed).
-fn string_field<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn string_field<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
     let s = input?.as_object()?.get(key)?.as_str()?;
     if js_trim(s).is_empty() { None } else { Some(s) }
 }
 
 /// `x?.kind` where `x` must be an object holding `kind` (any JSON value, null included).
-fn origin_kind(origin: Option<&Value>) -> Option<&Value> {
+pub(crate) fn origin_kind(origin: Option<&Value>) -> Option<&Value> {
     origin?.as_object()?.get("kind")
 }
 
-fn kind_is(k: Option<&Value>, s: &str) -> bool {
+pub(crate) fn kind_is(k: Option<&Value>, s: &str) -> bool {
     k.and_then(Value::as_str) == Some(s)
 }
 
-fn user_texts(content: Option<&Value>) -> Vec<String> {
+pub(crate) fn user_texts(content: Option<&Value>) -> Vec<String> {
     match content {
         Some(Value::String(s)) => {
             if js_trim(s).is_empty() {
@@ -360,7 +361,7 @@ fn user_texts(content: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn tool_marker(name: &str, input: Option<&Value>) -> String {
+pub(crate) fn tool_marker(name: &str, input: Option<&Value>) -> String {
     let pick = |key: &str| string_field(input, key);
     let detail: Option<String> = match name {
         "Bash" | "PowerShell" => pick("description")
@@ -403,7 +404,7 @@ fn tool_marker(name: &str, input: Option<&Value>) -> String {
     }
 }
 
-fn is_win_absolute(p: &str) -> bool {
+pub(crate) fn is_win_absolute(p: &str) -> bool {
     let b = p.as_bytes();
     matches!(b.first(), Some(b'/' | b'\\'))
         || (b.len() >= 3
@@ -645,7 +646,7 @@ const SKIPPED_TYPES: [&str; 19] = [
 ];
 const TYPE_PREFIX: &[u8] = b"{\"type\":\"";
 
-fn skipped_by_prefix(line: &[u8]) -> bool {
+pub(crate) fn skipped_by_prefix(line: &[u8]) -> bool {
     let head = &line[..line.len().min(48)];
     if !head.starts_with(TYPE_PREFIX) {
         return false;
@@ -685,7 +686,7 @@ fn resolve_source(source: &TranscriptSource) -> (String, String, Option<String>)
     (file, id, parent.filter(|p| !p.is_empty()))
 }
 
-struct Parser<'o, 'a> {
+pub(crate) struct Parser<'o, 'a> {
     redact: &'o mut ParseOptions<'a>,
     min_prompt: usize,
     turns: Vec<Turn>,
@@ -693,7 +694,7 @@ struct Parser<'o, 'a> {
     next_seq: i64,
 }
 
-impl Parser<'_, '_> {
+impl<'o, 'a> Parser<'o, 'a> {
     fn redact(&mut self, text: &str) -> String {
         match self.redact.on_redact.as_deref_mut() {
             Some(cb) => redact_secrets_with(text, cb),
@@ -739,7 +740,24 @@ impl Parser<'_, '_> {
         self.turns.len() - 1
     }
 
-    fn open_prompt(&mut self, raw: &str, ts: i64, queued: bool, exempt: bool) {
+    pub(crate) fn new(redact: &'o mut ParseOptions<'a>) -> Self {
+        let min_prompt = redact.min_prompt_chars.unwrap_or(MIN_PROMPT_CHARS);
+        Parser { redact, min_prompt, turns: Vec::new(), current: None, next_seq: 0 }
+    }
+
+    /// The turns as chunks; a prompt the assistant never answered in text is dropped.
+    pub(crate) fn into_chunks(self, session_id: &str, budget: usize) -> Vec<TranscriptChunk> {
+        let mut chunks = Vec::new();
+        for turn in self.turns {
+            if turn.kind == ChunkKind::Turn && !turn.has_assistant_text {
+                continue;
+            }
+            chunks.extend(chunks_for_turn(turn, session_id, budget));
+        }
+        chunks
+    }
+
+    pub(crate) fn open_prompt(&mut self, raw: &str, ts: i64, queued: bool, exempt: bool) {
         let text = self.redact(js_trim(raw));
         if text.is_empty() {
             return;
@@ -762,7 +780,7 @@ impl Parser<'_, '_> {
         self.current = Some(self.open_turn(ChunkKind::Turn, Some(text), ts, queued));
     }
 
-    fn push_assistant(&mut self, text: &str, ts: i64, is_text: bool, files: Vec<String>) {
+    pub(crate) fn push_assistant(&mut self, text: &str, ts: i64, is_text: bool, files: Vec<String>) {
         if self.current.is_none() {
             self.current = Some(self.open_turn(ChunkKind::Turn, None, ts, false));
         }
@@ -955,6 +973,10 @@ impl Parser<'_, '_> {
     }
 }
 
+pub(crate) fn chunk_budget(opts: &ParseOptions<'_>) -> usize {
+    opts.max_chunk_chars.unwrap_or(MAX_CHUNK_CHARS).max(2000)
+}
+
 /// Parse transcript content (already read) into session meta and chunks.
 /// Lines that are not valid JSON (a truncated tail of a live file) are skipped.
 pub fn parse_transcript_content(
@@ -963,8 +985,7 @@ pub fn parse_transcript_content(
     mut opts: ParseOptions<'_>,
 ) -> ParsedTranscript {
     let (file, id, parent_session_id) = resolve_source(source);
-    let budget = opts.max_chunk_chars.unwrap_or(MAX_CHUNK_CHARS).max(2000);
-    let min_prompt = opts.min_prompt_chars.unwrap_or(MIN_PROMPT_CHARS);
+    let budget = chunk_budget(&opts);
 
     let mut cwds: Vec<String> = Vec::new();
     let mut cwd_set: HashSet<String> = HashSet::new();
@@ -983,13 +1004,7 @@ pub fn parse_transcript_content(
     let mut git_branch: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut p = Parser {
-        redact: &mut opts,
-        min_prompt,
-        turns: Vec::new(),
-        current: None,
-        next_seq: 0,
-    };
+    let mut p = Parser::new(&mut opts);
 
     for line in content.split(|&b| b == b'\n') {
         if line.is_empty() || skipped_by_prefix(line) {
@@ -1047,14 +1062,7 @@ pub fn parse_transcript_content(
         }
     }
 
-    let turns = std::mem::take(&mut p.turns);
-    let mut chunks = Vec::new();
-    for turn in turns {
-        if turn.kind == ChunkKind::Turn && !turn.has_assistant_text {
-            continue;
-        }
-        chunks.extend(chunks_for_turn(turn, &id, budget));
-    }
+    let chunks = p.into_chunks(&id, budget);
     let title = custom_title.or(ai_title).map(|t| redact_secrets(&t));
     ParsedTranscript {
         meta: SessionMeta {

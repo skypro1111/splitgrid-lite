@@ -69,6 +69,7 @@ struct Side {
     /// Only the latest listing is applied.
     token: u64,
     focus: FocusHandle,
+    scroll: UniformListScrollHandle,
     /// The half's width last frame, to drop columns as it narrows.
     width: std::rc::Rc<std::cell::Cell<f32>>,
 }
@@ -89,25 +90,34 @@ impl Side {
             busy: false,
             token: 0,
             focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
             width: Default::default(),
         }
     }
 
-    fn sorted(&self) -> Vec<Entry> {
-        let mut v = self.entries.clone();
+    /// Keep `self.entries` sorted in place (called on `load` and column-header click),
+    /// pre-lowercasing names once instead of cloning & re-sorting on every render/click/key.
+    fn resort(&mut self) {
         let (col, asc) = self.sort;
-        v.sort_by(|a, b| {
-            let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+        let mut keyed: Vec<(Entry, String)> = self
+            .entries
+            .drain(..)
+            .map(|e| {
+                let lower = e.name.to_lowercase();
+                (e, lower)
+            })
+            .collect();
+        keyed.sort_by(|(a, al), (b, bl)| {
             let ord = match col {
-                Col::Name => by_name(),
-                Col::Size => a.size.cmp(&b.size).then_with(by_name),
-                Col::Modified => a.modified.cmp(&b.modified).then_with(by_name),
-                Col::Mode => a.mode.cmp(&b.mode).then_with(by_name),
+                Col::Name => al.cmp(bl),
+                Col::Size => a.size.cmp(&b.size).then_with(|| al.cmp(bl)),
+                Col::Modified => a.modified.cmp(&b.modified).then_with(|| al.cmp(bl)),
+                Col::Mode => a.mode.cmp(&b.mode).then_with(|| al.cmp(bl)),
             };
             // Folders first whatever the direction.
             b.is_dir.cmp(&a.is_dir).then(if asc { ord } else { ord.reverse() })
         });
-        v
+        self.entries = keyed.into_iter().map(|(e, _)| e).collect();
     }
 
     fn join(&self, name: &str) -> String {
@@ -316,7 +326,10 @@ impl SftpPane {
                 side.selected.clear();
                 side.anchor = None;
                 match result {
-                    Ok(entries) => side.entries = entries,
+                    Ok(entries) => {
+                        side.entries = entries;
+                        side.resort();
+                    }
                     Err(e) => {
                         side.entries.clear();
                         side.error = Some(format!("{e:#}"));
@@ -343,8 +356,7 @@ impl SftpPane {
     // ── Selection and keys ──────────────────────────────────────────────────
 
     fn click_row(&mut self, kind: SideKind, ix: usize, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.side_ref(kind).sorted();
-        let Some(entry) = rows.get(ix).cloned() else { return };
+        let Some(entry) = self.side_ref(kind).entries.get(ix).cloned() else { return };
         if ev.click_count() >= 2 {
             let path = self.side_ref(kind).join(&entry.name);
             if entry.is_dir {
@@ -364,7 +376,8 @@ impl SftpPane {
             side.anchor = Some(ix);
         } else if m.shift && let Some(a) = side.anchor {
             let (lo, hi) = if a <= ix { (a, ix) } else { (ix, a) };
-            side.selected = rows[lo..=hi].iter().map(|e| e.name.clone()).collect();
+            let hi = hi.min(side.entries.len().saturating_sub(1));
+            side.selected = side.entries[lo..=hi].iter().map(|e| e.name.clone()).collect();
         } else {
             side.selected = [entry.name.clone()].into();
             side.anchor = Some(ix);
@@ -377,17 +390,16 @@ impl SftpPane {
         if self.inline.is_some() || self.side_ref(kind).confirm_delete {
             return;
         }
-        let rows = self.side_ref(kind).sorted();
         let side = self.side(kind);
-        let current = side.selected.iter().next().and_then(|n| rows.iter().position(|e| &e.name == n));
+        let current = side.selected.iter().next().and_then(|n| side.entries.iter().position(|e| &e.name == n));
         match ev.keystroke.key.as_str() {
-            "up" | "down" if !rows.is_empty() => {
+            "up" | "down" if !side.entries.is_empty() => {
                 let next = match (current, ev.keystroke.key.as_str()) {
                     (None, _) => 0,
                     (Some(i), "up") => i.saturating_sub(1),
-                    (Some(i), _) => (i + 1).min(rows.len() - 1),
+                    (Some(i), _) => (i + 1).min(side.entries.len() - 1),
                 };
-                side.selected = [rows[next].name.clone()].into();
+                side.selected = [side.entries[next].name.clone()].into();
                 side.anchor = Some(next);
                 cx.notify();
             }
@@ -395,11 +407,13 @@ impl SftpPane {
                 if let Some(i) = current
                     && side.selected.len() == 1
                 {
-                    let path = side.join(&rows[i].name);
-                    if rows[i].is_dir {
+                    let path = side.join(&side.entries[i].name);
+                    let is_dir = side.entries[i].is_dir;
+                    let size = side.entries[i].size;
+                    if is_dir {
                         self.navigate(kind, path, cx);
                     } else if kind == SideKind::Remote {
-                        self.open_remote(path, rows[i].size, window, cx);
+                        self.open_remote(path, size, window, cx);
                     }
                 }
             }
@@ -521,12 +535,21 @@ impl SftpPane {
         cx.spawn(async move |this, cx| {
             use futures::{FutureExt as _, StreamExt as _};
             let mut done = Box::pin(sftp::call(job)).fuse();
+            let mut last_notify = std::time::Instant::now() - std::time::Duration::from_secs(1);
             let result = loop {
                 futures::select_biased! {
-                    p = rx.next() => if let Some(p) = p {
+                    p = rx.next() => if let Some(mut p) = p {
+                        // Drain burst progress updates and throttle UI redraws to ~20Hz.
+                        while let Ok(newer) = rx.try_recv() {
+                            p = newer;
+                        }
+                        let should_notify = p.current <= 1 || p.current >= p.total || last_notify.elapsed() >= std::time::Duration::from_millis(50);
                         let _ = this.update(cx, |this, cx| {
                             if let Some(t) = this.transfer.as_mut() { t.progress = Some(p); }
-                            cx.notify();
+                            if should_notify {
+                                last_notify = std::time::Instant::now();
+                                cx.notify();
+                            }
                         });
                     },
                     r = done => break r,
@@ -965,8 +988,11 @@ impl Render for SftpPane {
                 )
         });
 
+        // Remote editor covers the entire pane: skip rendering both occluded tables beneath it.
+        if let Some(remote_editor) = self.render_remote_editor(cx) {
+            return div().relative().size_full().child(remote_editor).into_any_element();
+        }
         let menu = self.menu.map(|(kind, at)| self.render_menu(kind, at, cx));
-        let remote_editor = self.render_remote_editor(cx);
 
         div()
             .relative()
@@ -1008,7 +1034,6 @@ impl Render for SftpPane {
             })
             .children(progress)
             .children(menu)
-            .children(remote_editor)
             .into_any_element()
     }
 }
@@ -1056,7 +1081,7 @@ impl SftpPane {
 
     fn render_table(&self, kind: SideKind, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let side = self.side_ref(kind);
-        let rows = side.sorted();
+        let rows = &side.entries;
         let width = side.width.get();
         let (show_size, show_mod, show_mode) = (width >= 240., width >= 360., width >= 460.);
         let fs = px(FONT * 0.92);
@@ -1141,6 +1166,7 @@ impl SftpPane {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let side = this.side(kind);
                     side.sort = if side.sort.0 == col { (col, !side.sort.1) } else { (col, true) };
+                    side.resort();
                     cx.notify();
                 }))
         };
@@ -1181,9 +1207,9 @@ impl SftpPane {
                 .child(Input::new(&self.inline_input).appearance(false).xsmall())
         };
 
-        let mut body: Vec<AnyElement> = Vec::new();
+        let mut pinned_top: Vec<AnyElement> = Vec::new();
         if let Some(parent) = side.parent() {
-            body.push(
+            pinned_top.push(
                 div()
                     .id(SharedString::from(format!("up-{kind:?}")))
                     .flex()
@@ -1196,72 +1222,37 @@ impl SftpPane {
             );
         }
         if inline == Some(Inline::NewFolder) {
-            body.push(div().flex().child(cell(None).flex().items_center().gap(px(6.)).child("📁").child(editor())).into_any_element());
+            pinned_top.push(div().flex().child(cell(None).flex().items_center().gap(px(6.)).child("📁").child(editor())).into_any_element());
         }
-        if let Some(err) = &side.error {
-            body.push(
-                div()
-                    .p(px(14.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().text_color(ACCENT_RED).text_size(px(12.)).child(err.clone()))
-                    .child(small_btn(SharedString::from(format!("retry-{kind:?}")), "Retry", true).on_click(cx.listener(move |this, _, _, cx| this.load(kind, cx))))
-                    .into_any_element(),
-            );
+        let rows_area: AnyElement = if let Some(err) = &side.error {
+            div()
+                .flex_1()
+                .p(px(14.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_color(ACCENT_RED).text_size(px(12.)).child(err.clone()))
+                .child(small_btn(SharedString::from(format!("retry-{kind:?}")), "Retry", true).on_click(cx.listener(move |this, _, _, cx| this.load(kind, cx))))
+                .into_any_element()
         } else if rows.is_empty() && !side.loading {
-            body.push(div().px(px(10.)).py(px(20.)).flex().justify_center().text_color(TEXT_MUTED).child("Empty directory").into_any_element());
-        }
-        for (ix, e) in rows.iter().enumerate() {
-            let selected = side.selected.contains(&e.name);
-            let renaming = inline.as_ref() == Some(&Inline::Rename(e.name.clone()));
-            let name = e.name.clone();
-            let name_cell = cell(None).flex().items_center().gap(px(6.)).child(if e.is_dir { "📁" } else { "📄" }).map(|d| {
-                if renaming {
-                    d.child(editor())
-                } else {
-                    d.child(div().min_w_0().truncate().child(e.name.clone()))
-                        .when(e.is_symlink, |d| d.child(div().text_color(TEXT_MUTED).child("↗")))
-                }
-            });
-            body.push(
-                div()
-                    .id(SharedString::from(format!("row-{kind:?}-{}", e.name)))
-                    .flex()
-                    .when(selected, |d| {
-                        d.bg(bg_hover()).shadow(vec![BoxShadow {
-                            color: c(ACCENT),
-                            offset: point(px(2.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                            inset: true,
-                        }])
-                    })
-                    .when(!selected, |d| d.hover(|d| d.bg(bg_hover())))
-                    .when(e.is_dir, |d| d.cursor_pointer())
-                    .child(name_cell)
-                    .when(show_size, |d| d.child(cell(Some(6.5)).flex().justify_end().child(if e.is_dir { "—".into() } else { sftp_format::size(e.size) })))
-                    .when(show_mod, |d| d.child(cell(Some(8.5)).child(e.modified.map(|m| sftp_format::mtime(m, now)).unwrap_or_default())))
-                    .when(show_mode, |d| {
-                        d.child(cell(Some(8.)).font_family(MONO).text_size(px(FONT * 0.92 * 0.85)).text_color(TEXT_MUTED).child(e.mode.map(sftp_format::mode).unwrap_or_default()))
-                    })
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_row(kind, ix, ev, window, cx)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            let side = this.side(kind);
-                            if !side.selected.contains(&name) {
-                                side.selected = [name.clone()].into();
-                                side.anchor = Some(ix);
-                            }
-                            this.menu = Some((kind, ev.position));
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-            );
-        }
+            div().flex_1().px(px(10.)).py(px(20.)).flex().justify_center().text_color(TEXT_MUTED).child("Empty directory").into_any_element()
+        } else {
+            let count = rows.len();
+            uniform_list(
+                SharedString::from(format!("rows-{kind:?}")),
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|ix| this.render_table_row(kind, ix, show_size, show_mod, show_mode, now, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&side.scroll)
+            .flex_1()
+            .size_full()
+            .into_any_element()
+        };
 
         let confirm = side.confirm_delete.then(|| {
             let n = side.selected.len();
@@ -1334,7 +1325,92 @@ impl SftpPane {
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.drop_files(kind, paths, cx)))
                     .child(recorder)
                     .child(header)
-                    .child(div().id(SharedString::from(format!("rows-{kind:?}"))).flex_1().min_h_0().overflow_y_scroll().text_size(fs).children(body)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .text_size(fs)
+                            .children(pinned_top)
+                            .child(rows_area),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_table_row(&self, kind: SideKind, ix: usize, show_size: bool, show_mod: bool, show_mode: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        let side = self.side_ref(kind);
+        let Some(e) = side.entries.get(ix) else {
+            return div().h(px(26.)).into_any_element();
+        };
+        let cell = |w: Option<f32>| {
+            div().px(px(8.)).py(px(4.)).map(|d| match w {
+                Some(w) => d.w(px(w * FONT * 0.92)).flex_none(),
+                None => d.flex_1().min_w_0(),
+            })
+        };
+        let selected = side.selected.contains(&e.name);
+        let renaming = self.inline.as_ref().is_some_and(|(k, i)| *k == kind && *i == Inline::Rename(e.name.clone()));
+        let name = e.name.clone();
+        let name_cell = cell(None).flex().items_center().gap(px(6.)).child(if e.is_dir { "📁" } else { "📄" }).map(|d| {
+            if renaming {
+                d.child(
+                    div()
+                        .flex_1()
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .bg(bg_primary())
+                        .border_1()
+                        .border_color(ACCENT)
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "escape" {
+                                this.inline = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(Input::new(&self.inline_input).appearance(false).xsmall()),
+                )
+            } else {
+                d.child(div().min_w_0().truncate().child(e.name.clone()))
+                    .when(e.is_symlink, |d| d.child(div().text_color(TEXT_MUTED).child("↗")))
+            }
+        });
+        div()
+            .id(SharedString::from(format!("row-{kind:?}-{ix}")))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .when(selected, |d| {
+                d.bg(bg_hover()).shadow(vec![BoxShadow {
+                    color: c(ACCENT),
+                    offset: point(px(2.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                }])
+            })
+            .when(!selected, |d| d.hover(|d| d.bg(bg_hover())))
+            .when(e.is_dir, |d| d.cursor_pointer())
+            .child(name_cell)
+            .when(show_size, |d| d.child(cell(Some(6.5)).flex().justify_end().child(if e.is_dir { "—".into() } else { sftp_format::size(e.size) })))
+            .when(show_mod, |d| d.child(cell(Some(8.5)).child(e.modified.map(|m| sftp_format::mtime(m, now)).unwrap_or_default())))
+            .when(show_mode, |d| {
+                d.child(cell(Some(8.)).font_family(MONO).text_size(px(FONT * 0.92 * 0.85)).text_color(TEXT_MUTED).child(e.mode.map(sftp_format::mode).unwrap_or_default()))
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_row(kind, ix, ev, window, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let side = this.side(kind);
+                    if !side.selected.contains(&name) {
+                        side.selected = [name.clone()].into();
+                        side.anchor = Some(ix);
+                    }
+                    this.menu = Some((kind, ev.position));
+                    cx.notify();
+                }),
             )
             .into_any_element()
     }

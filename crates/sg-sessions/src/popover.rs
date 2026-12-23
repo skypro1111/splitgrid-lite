@@ -67,6 +67,8 @@ struct State {
     syncing: bool,
     /// The outline view has been loaded once.
     loaded: bool,
+    /// Last scan sequence processed while the popover was closed.
+    last_closed_scan: u64,
 }
 
 define_class!(
@@ -377,10 +379,27 @@ impl Popover {
         state.items.entry(key.to_owned()).or_insert_with(|| NSString::from_str(key)).clone()
     }
 
-    /// Every second: the status item's count, and the list (reloaded only
-    /// when it changed, so a closed popover opens already filled).
+    /// Every second: update the status item's count; only rebuild and reload the
+    /// NSOutlineView while the popover is actually visible (toggle: refreshes on open).
     pub fn tick(&self) {
-        self.refresh();
+        let iv = self.ivars();
+        if iv.popover.isShown() {
+            self.refresh();
+            return;
+        }
+        let (_, scans) = scan::count();
+        {
+            let mut state = iv.state.borrow_mut();
+            if state.last_closed_scan == scans {
+                return;
+            }
+            state.last_closed_scan = scans;
+        }
+        let scan = scan::last();
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let home = std::env::var("HOME").ok();
+        let (nodes, _) = model::hide_idle(model::build(scan.sessions, &scan.broken, now_ms, home.as_deref()));
+        status_item::set_count(&iv.item, model::total(&nodes), self.mtm());
     }
 
     /// Rebuild the tree from the last scan; reload the outline view only when

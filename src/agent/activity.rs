@@ -110,10 +110,13 @@ pub fn apply(prev: Option<&TermActivity>, event: HookEvent, payload: &Value, now
     if event == HookEvent::SessionStart {
         // Another session starting while this one works is one it spawned
         // (`claude -p`); otherwise it replaces this one (/clear, a restart).
+        // A `source` of resume/clear/compact is this process switching its own
+        // session (`/resume <id>` is typed as a prompt, so it comes mid-turn).
+        let switched = matches!(s(payload, "source"), Some("resume" | "clear" | "compact"));
         if let (Some(sid), Some(mine)) = (&sid, &cur.session)
             && sid != mine
         {
-            if cur.state == State::Working {
+            if cur.state == State::Working && !switched {
                 return None;
             }
             let sid = sid.clone();
@@ -165,6 +168,15 @@ pub fn apply(prev: Option<&TermActivity>, event: HookEvent, payload: &Value, now
                 }
             }
             (Some("PostToolUse"), _) => to(&owned, now, State::Working, clear, None),
+            // No approval shows any more (Antigravity's CLI state): a permission wait is over.
+            // Anything else stays as it is, a question waiting on its answer included.
+            (Some("PermissionResolved"), _) => {
+                let asking = owned.pending.as_ref().is_some_and(|p| p.tool_name == "AskUserQuestion");
+                if owned.state != State::Waiting || asking {
+                    return None;
+                }
+                to(&owned, now, State::Working, |_| {}, None)
+            }
             _ => to(&owned, now, State::Working, |a| a.awaiting_background = false, None),
         },
         HookEvent::Stop => {
@@ -351,6 +363,21 @@ mod tests {
         ]);
         assert_eq!(cur.state, State::Working);
         assert!(cur.awaiting_background);
+        assert_eq!(cur.session.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_resume_mid_turn_switches_the_session() {
+        let (cur, _) = run(&[
+            ("session-start", json!({ "session_id": "s1", "source": "startup" })),
+            // `/resume s0` is submitted as a prompt, then the session switches.
+            ("prompt", json!({ "session_id": "s1" })),
+            ("session-start", json!({ "session_id": "s0", "source": "resume" })),
+        ]);
+        assert_eq!(cur.session.as_deref(), Some("s0"));
+        assert_eq!(cur.state, State::Ready);
+        // A spawned `claude -p` mid-turn still doesn't.
+        let (cur, _) = run(&[("prompt", json!({ "session_id": "s1" })), ("session-start", json!({ "session_id": "s2", "source": "startup" }))]);
         assert_eq!(cur.session.as_deref(), Some("s1"));
     }
 

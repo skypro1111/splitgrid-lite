@@ -30,7 +30,7 @@ fn config() -> Option<ConnectConfig> {
 }
 
 async fn run(conn: &mut Box<dyn Connection>, sql: &str, params: &[Value]) -> anyhow::Result<Vec<Event>> {
-    let (tx, rx) = mpsc::unbounded();
+    let (tx, rx) = mpsc::channel(64);
     conn.execute(sql, params, tx).await?;
     Ok(rx.collect().await)
 }

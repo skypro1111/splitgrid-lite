@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::antigravity::{AgyTranscript, discover_antigravity_transcripts, parse_antigravity};
 use crate::distill::{
     DISTILL_GROUP_CHARS, DISTILL_MAX_ATTEMPTS, DISTILL_OUTPUT_TOKENS_PER_GROUP,
     DISTILL_PROMPT_OVERHEAD_TOKENS, DistillGroup, DistillRunResult, build_note_chunks,
@@ -79,6 +80,8 @@ pub fn db_file_name(workspace_id: &str) -> String {
 pub struct IndexerOptions {
     /// Claude Code's projects dir.
     pub projects_dir: PathBuf,
+    /// Antigravity app dirs (`~/.gemini/antigravity-cli`, …); missing ones are skipped.
+    pub antigravity_dirs: Vec<PathBuf>,
     /// Where the per-workspace DBs and files.json live (`<root>/db`).
     pub data_dir: PathBuf,
     /// Current workspaces, read on every pass.
@@ -221,8 +224,12 @@ impl HistoryIndexer {
         Ok(())
     }
 
-    fn parse(&self, file: &TranscriptFile) -> Option<ParsedTranscript> {
-        match parse_transcript(&TranscriptSource::from(file)) {
+    fn parse(&self, file: &TranscriptFile, agy: Option<&AgyTranscript>) -> Option<ParsedTranscript> {
+        let parsed = match agy {
+            Some(conv) => parse_antigravity(conv),
+            None => parse_transcript(&TranscriptSource::from(file)),
+        };
+        match parsed {
             Ok(p) => Some(p),
             Err(e) => {
                 // Vanished between stat and read, or unreadable: skip it this pass.
@@ -245,6 +252,26 @@ impl HistoryIndexer {
         let mut pending = 0usize;
         let mut dirty = false;
 
+        // Memoize `fs::canonicalize()` and per-workspace `files` rows across the
+        // entire scan pass instead of repeating O(F × W) realpath syscalls and point queries.
+        let realpath_cache: std::cell::RefCell<HashMap<String, Option<String>>> =
+            std::cell::RefCell::new(HashMap::new());
+        let cached_realpath = |raw: &str| -> Option<String> {
+            if let Some(hit) = realpath_cache.borrow().get(raw) {
+                return hit.clone();
+            }
+            let res = std::fs::canonicalize(raw)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            realpath_cache.borrow_mut().insert(raw.to_owned(), res.clone());
+            res
+        };
+        let belongs_opts = crate::transcripts::BelongsToOptions {
+            platform: crate::transcripts::Platform::Darwin,
+            realpath: &cached_realpath,
+        };
+        let mut ws_files: HashMap<String, HashMap<String, (u64, i64)>> = HashMap::new();
+
         for file in &files {
             if should_stop() {
                 break;
@@ -255,7 +282,7 @@ impl HistoryIndexer {
                 .get(&file.file)
                 .is_none_or(|p| p.size != file.size || p.mtime_ms != file.mtime_ms);
             if changed {
-                let Some(p) = self.parse(file) else { continue };
+                let Some(p) = self.parse(file, None) else { continue };
                 seen.insert(
                     file.file.clone(),
                     SeenFile {
@@ -268,35 +295,17 @@ impl HistoryIndexer {
                 dirty = true;
             }
             let cwds = seen[&file.file].cwds.clone();
-            for (ws_id, folder) in &workspaces {
-                if !transcript_belongs_to(&cwds, Some(folder), None) {
-                    continue;
-                }
-                let Some(store) = self.usable_store(ws_id, true) else {
-                    continue;
-                };
-                // The DB keeps mtime rounded to whole ms (as the Electron app writes it).
-                if let Some(state) = store.get_file_state(&file.file)?
-                    && state.size == file.size
-                    && state.mtime_ms as i64 == js_round(file.mtime_ms)
-                {
-                    continue;
-                }
-                if parsed.is_none() {
-                    parsed = self.parse(file);
-                }
-                let Some(p) = parsed.as_ref() else { break };
-                store.upsert_session(&p.meta)?;
-                pending += store.replace_session_chunks(&p.meta.id, &p.chunks)?.len();
-                store.set_file_state(
-                    &file.file,
-                    &crate::store::FileState {
-                        size: file.size,
-                        mtime_ms: file.mtime_ms,
-                        session_id: Some(p.meta.id.clone()),
-                    },
-                )?;
+            pending += self.write_file(file, None, &cwds, parsed, &workspaces, &belongs_opts, &mut ws_files)?;
+        }
+
+        // Antigravity conversations: their folders come from Antigravity's own metadata, read on every pass, so
+        // they stay out of files.json (the Electron app rewrites it with only the Claude files it discovers).
+        // Whether a DB is current is decided by its `files` row, as for Claude.
+        for conv in discover_antigravity_transcripts(&self.opts.antigravity_dirs) {
+            if should_stop() {
+                break;
             }
+            pending += self.write_file(&conv.file, Some(&conv), &conv.dirs, None, &workspaces, &belongs_opts, &mut ws_files)?;
         }
 
         // Transcripts Claude Code deleted are kept in the DBs on purpose (that is
@@ -308,6 +317,54 @@ impl HistoryIndexer {
         }
         if dirty {
             self.save_seen(&seen)?;
+        }
+        Ok(pending)
+    }
+
+    /// Write one transcript into every workspace DB whose folder contains one of `cwds` and that has not seen this
+    /// size/mtime yet, parsing it at most once. Returns the number of chunks that now need embedding.
+    fn write_file(
+        &self,
+        file: &TranscriptFile,
+        agy: Option<&AgyTranscript>,
+        cwds: &[String],
+        mut parsed: Option<ParsedTranscript>,
+        workspaces: &[(String, String)],
+        belongs_opts: &crate::transcripts::BelongsToOptions<'_>,
+        ws_files: &mut HashMap<String, HashMap<String, (u64, i64)>>,
+    ) -> Result<usize> {
+        let mut pending = 0;
+        let rounded_mtime = js_round(file.mtime_ms);
+        for (ws_id, folder) in workspaces {
+            if !transcript_belongs_to(cwds, Some(folder), Some(belongs_opts)) {
+                continue;
+            }
+            let Some(store) = self.usable_store(ws_id, true) else {
+                continue;
+            };
+            let known = match ws_files.entry(ws_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(store.all_file_states()?),
+            };
+            // The DB keeps mtime rounded to whole ms (as the Electron app writes it).
+            if known.get(&file.file) == Some(&(file.size, rounded_mtime)) {
+                continue;
+            }
+            if parsed.is_none() {
+                parsed = self.parse(file, agy);
+            }
+            let Some(p) = parsed.as_ref() else { break };
+            store.upsert_session(&p.meta)?;
+            pending += store.replace_session_chunks(&p.meta.id, &p.chunks)?.len();
+            store.set_file_state(
+                &file.file,
+                &crate::store::FileState {
+                    size: file.size,
+                    mtime_ms: file.mtime_ms,
+                    session_id: Some(p.meta.id.clone()),
+                },
+            )?;
+            known.insert(file.file.clone(), (file.size, rounded_mtime));
         }
         Ok(pending)
     }
@@ -535,11 +592,7 @@ impl HistoryIndexer {
         let Some(store) = self.usable_store(&item.workspace_id, false) else {
             return Ok(None);
         };
-        let Some(cand) = store
-            .distill_candidates()?
-            .into_iter()
-            .find(|c| c.session_id == item.session_id)
-        else {
+        let Some(cand) = store.distill_candidate(&item.session_id)? else {
             return Ok(None);
         };
         let groups = group_session_chunks(&cand.chunks, DISTILL_GROUP_CHARS);
@@ -771,6 +824,7 @@ impl HistoryIndexer {
                 first_ts: s.meta.first_ts,
                 last_ts: s.meta.last_ts,
                 chunks: s.chunk_count,
+                agent: crate::antigravity::session_agent(&s.meta.file).map(str::to_string),
             })
             .collect())
     }

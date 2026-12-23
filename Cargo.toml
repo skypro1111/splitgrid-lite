@@ -32,8 +32,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# The browser extension's WebSocket on the agent receiver (src/agent/ext_channel.rs).
-tungstenite = "0.29"
+# The browser extension's WebSocket on the agent receiver (src/agent/ext_channel.rs), and SplitGrid Remote's
+# producer socket (src/remote/client.rs, wss through rustls, the copy ureq already brings).
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+# SplitGrid Remote (src/remote/auth.rs): the WorkOS token endpoint (already in the tree through sg-history).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 trash = "5"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "fs", "io-util"] }
 log = "0.4"
@@ -72,6 +75,17 @@ rust_xlsxwriter = { version = "0.102", default-features = false }
 sg-history = { path = "crates/sg-history" }
 # Persistent terminals (src/ptyd.rs): the splitgrid-ptyd protocol and client.
 sg-ptyd = { path = "crates/sg-ptyd" }
+# Plugin panes (src/plugin/): manifests, discovery and the plugin process session.
+sg-plugin = { path = "crates/sg-plugin" }
+# The Code pane's editor model (src/code/editor/).
+sg-editor = { path = "crates/sg-editor" }
+unicode-segmentation = "1"
+# The highlighter's edits are tree-sitter's own `InputEdit` (the copy gpui-component already brings).
+tree-sitter = "0.26"
+# Plugin frames become gpui RenderImages, which hold `image::Frame`s (the same 0.25 line gpui uses).
+image = { version = "0.25", default-features = false }
+# A plugin pane's latest frame as PNG for agents (already in the tree through `image`).
+png = "0.18"
 
 # Development aid, off by default and never in release bundles (scripts/bundle.sh checks):
 # lets the gpui-agent command line see and drive this build (src/ui_agent_host.rs,

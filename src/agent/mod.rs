@@ -8,15 +8,18 @@
 //! live in `app-settings.json` shared with the Electron app.
 
 pub mod activity;
+pub mod antigravity;
 pub mod attention;
 pub mod browser_cmd;
 pub mod ext_channel;
 pub mod ext_protocol;
 pub mod ext_route;
+pub mod handoff;
 pub mod history_cmd;
 pub mod install;
 pub mod limit;
 pub mod notify;
+pub mod plugin_cmd;
 pub mod resume;
 pub mod server;
 pub mod sql_cmd;
@@ -75,9 +78,9 @@ impl AgentConfig {
         self.ext.as_ref()
     }
 
-    /// Read fresh each time: the user may flip them in either app.
+    /// Read fresh each time: the user may flip them in either app (cached by file stamp).
     pub fn switches(&self) -> Switches {
-        let v: Value = std::fs::read(&self.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let v = crate::app_settings::read_cached(&self.settings_file);
         let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         let integrations = on("agentIntegrations");
         Switches { integrations, terminal_control: integrations && on("agentTerminalControl") }
@@ -85,7 +88,7 @@ impl AgentConfig {
 
     /// (system notifications on, notify on Waiting, mute all), as the user set them.
     pub fn notify_prefs(&self) -> (bool, bool, bool) {
-        let v: Value = std::fs::read(&self.settings_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let v = crate::app_settings::read_cached(&self.settings_file);
         let flag = |k: &str, default: bool| v.get(k).and_then(Value::as_bool).unwrap_or(default);
         (flag("systemNotifications", true), flag("notifyOnWaiting", true), flag("muteAll", false))
     }
@@ -110,6 +113,10 @@ impl AgentConfig {
         env.insert("SPLITGRID_BROWSER_ENDPOINT".into(), format!("{base}/browser"));
         env.insert("SPLITGRID_BROWSER_CLI".into(), helper("splitgrid-browser.sh"));
         env.insert("SPLITGRID_BROWSER_TOKEN".into(), self.token.clone());
+        // Plugin panes ride the master switch too (each plugin is also off until the user enables it).
+        env.insert("SPLITGRID_PLUGIN_ENDPOINT".into(), format!("{base}/plugin"));
+        env.insert("SPLITGRID_PLUGIN_CLI".into(), helper("splitgrid-plugin.sh"));
+        env.insert("SPLITGRID_PLUGIN_TOKEN".into(), self.token.clone());
         if sw.terminal_control {
             env.insert("SPLITGRID_TERMINAL_ENDPOINT".into(), format!("{base}/terminal"));
             env.insert("SPLITGRID_TERMINAL_CLI".into(), helper("splitgrid-terminal.sh"));
@@ -289,6 +296,7 @@ impl crate::app::AppView {
         let now = now_ms();
         self.attention.sweep(now);
         let focused = window.is_window_active();
+        self.window_active = focused;
         let viewing = focused.then(|| self.state.active_workspace_id.clone()).flatten();
         let terms: Vec<Term> = self
             .state
@@ -316,16 +324,21 @@ impl crate::app::AppView {
             cx.notify();
         }
 
+        if alerts.is_empty() {
+            return;
+        }
         let Some(cfg) = self.agent.clone() else { return };
         let (system, on_waiting, mute_all) = cfg.notify_prefs();
+        let watched = self.watched_pane().map(str::to_owned);
         for (alert, id, ws_id) in alerts {
             if alert == Alert::Waiting && !on_waiting {
                 continue;
             }
             let Some(ws) = self.state.workspaces.iter().find(|w| w.id == ws_id) else { continue };
-            // The sound plays focused or not (useAgentAttention); the banner only in the background.
+            // The sound plays focused or not (useAgentAttention); the banner unless the user is looking at that
+            // pane (crate::presence): another pane, another workspace or a minute away from the Mac gets one.
             crate::app_settings::play_alert_sound(&self.store.app_settings(), &ws.extra);
-            if mute_all || !system || focused || ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true) {
+            if mute_all || !system || watched.as_deref() == Some(id.as_str()) || ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             let label = ws
@@ -371,8 +384,27 @@ impl crate::app::AppView {
             // Agent lifecycle hooks: no token (they only report state).
             "hook" => {
                 let terminal = req.query("terminal").map(str::to_owned).or_else(|| req.body["terminal"].as_str().map(str::to_owned));
-                let event = req.query("event").map(str::to_owned).or_else(|| req.body["event"].as_str().map(str::to_owned));
+                let mut event = req.query("event").map(str::to_owned).or_else(|| req.body["event"].as_str().map(str::to_owned));
+                let pre_normalized = req.antigravity_event.clone();
                 req.respond(json!({}));
+                // Antigravity's payloads are pre-normalized on the HTTP worker thread in server.rs.
+                let mut req_body = req_body;
+                let from_antigravity = if let Some(ev) = pre_normalized {
+                    event = Some(ev);
+                    true
+                } else if antigravity::is_antigravity(&req_body) {
+                    let home = std::env::home_dir().unwrap_or_default();
+                    match antigravity::normalize(&req_body, &home) {
+                        Some((e, body)) => {
+                            event = Some(e.to_owned());
+                            req_body = body;
+                            true
+                        }
+                        None => return,
+                    }
+                } else {
+                    false
+                };
                 if let (Some(terminal), Some(event)) = (terminal, event)
                     && self.state.workspaces.iter().any(|w| w.container(&terminal).is_some())
                 {
@@ -382,6 +414,8 @@ impl crate::app::AppView {
                     if changed {
                         self.refresh_attention(window, cx);
                     }
+                    // SplitGrid Remote: the session, its new state and what its transcript gained.
+                    self.remote_on_hook(&terminal, from_antigravity, &req_body, cx);
                 }
             }
             "terminal" => {
@@ -412,6 +446,26 @@ impl crate::app::AppView {
                 let argv: Vec<String> =
                     req.body["argv"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                 match self.run_browser_command(&terminal, &argv, window, cx) {
+                    browser_cmd::Answer::Now(v) => req.respond(v),
+                    browser_cmd::Answer::Later(task) => cx.spawn(async move |_, _| req.respond(task.await)).detach(),
+                }
+            }
+            "plugin" => {
+                if !cfg.is_token(&req.body["token"]) {
+                    req.respond(json!({ "ok": false, "error": "unauthorized" }));
+                    return;
+                }
+                if !cfg.switches().integrations {
+                    req.respond(json!({ "ok": false, "error": "agent_integrations_disabled",
+                                        "message": "Agent integrations are off. Enable them in Settings → Agent integrations." }));
+                    return;
+                }
+                let terminal = req.body["terminal"].as_str().unwrap_or_default().to_owned();
+                let argv: Vec<String> =
+                    req.body["argv"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                // The agent's shell's directory, for commands that take relative paths.
+                let cwd = req.body["cwd"].as_str().filter(|c| c.starts_with('/')).map(PathBuf::from);
+                match self.run_plugin_command(&terminal, &argv, cwd, window, cx) {
                     browser_cmd::Answer::Now(v) => req.respond(v),
                     browser_cmd::Answer::Later(task) => cx.spawn(async move |_, _| req.respond(task.await)).detach(),
                 }
@@ -457,6 +511,10 @@ mod tests {
         assert_eq!(env["SPLITGRID_BROWSER_ENDPOINT"], "http://127.0.0.1:19568/browser");
         assert!(env["SPLITGRID_BROWSER_CLI"].ends_with("splitgrid-browser.sh"));
         assert_eq!(env["SPLITGRID_BROWSER_TOKEN"], cfg.token);
+        assert_eq!(env["SPLITGRID_PLUGIN_ENDPOINT"], "http://127.0.0.1:19568/plugin");
+        assert!(env["SPLITGRID_PLUGIN_CLI"].ends_with("splitgrid-plugin.sh"));
+        assert!(std::path::Path::new(&env["SPLITGRID_PLUGIN_CLI"]).is_file(), "the helper ships in resources/helpers");
+        assert_eq!(env["SPLITGRID_PLUGIN_TOKEN"], cfg.token);
 
         std::fs::write(dir.path().join("app-settings.json"), r#"{"agentIntegrations":true,"agentTerminalControl":true}"#).unwrap();
         let env = cfg.env_for("c-1");

@@ -254,6 +254,11 @@ impl Terminal {
         matches!(self.io, Io::Remote(_))
     }
 
+    /// Last applied grid dimensions without locking `Term`.
+    pub fn grid_dims(&self) -> (usize, usize) {
+        (self.size.cols as usize, self.size.rows as usize)
+    }
+
     /// The foreground process (name, cwd), e.g. ("claude", "/path/to/repo").
     pub fn foreground(&self) -> Option<procinfo::Process> {
         match &self.io {

@@ -603,14 +603,25 @@ pub fn distill_args() -> Vec<String> {
     .collect()
 }
 
+/// Variables a running Claude Code session gives its children, which would tie
+/// a run to that session (Lite started from one inherits them).
+const SESSION_VARS: [&str; 4] = [
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_EXECPATH",
+];
+const SESSION_VAR_PREFIXES: [&str; 2] = ["CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_"];
+
 /// The run's environment minus every SPLITGRID_* variable and the in-session
-/// markers (CLAUDECODE, CLAUDE_CODE_ENTRYPOINT).
+/// markers (CLAUDECODE, CLAUDE_CODE_ENTRYPOINT, the session's id and channels).
 pub fn distill_env(base: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
     base.into_iter()
         .filter(|(k, _)| {
             !k.to_ascii_uppercase().starts_with("SPLITGRID_")
                 && k != "CLAUDECODE"
-                && k != "CLAUDE_CODE_ENTRYPOINT"
+                && !SESSION_VARS.contains(&k.as_str())
+                && !SESSION_VAR_PREFIXES.iter().any(|p| k.starts_with(p))
         })
         .collect()
 }
@@ -706,6 +717,116 @@ pub fn resolve_claude_executable(configured: Option<&Path>) -> Option<PathBuf> {
     .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
 }
 
+/// One finished run of the Claude Code CLI.
+pub struct CliRun {
+    /// stdout, up to the cap.
+    pub out: Vec<u8>,
+    /// Bytes written to stdout in all (past the cap the run was stopped).
+    pub out_total: usize,
+    /// The head of stderr.
+    pub err: Vec<u8>,
+    pub status: Option<std::process::ExitStatus>,
+    pub timed_out: bool,
+}
+
+/// Run `exe args` in `cwd` with exactly `env` and `input` on stdin, below normal priority. stdout is kept up to
+/// `max_out` bytes, past which the run is stopped (a runaway); a cancel or the `timeout` stops it too (SIGTERM,
+/// then a kill after a grace period). An npm install's `cli.js` is run with node.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli(
+    exe: PathBuf,
+    mut args: Vec<String>,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    input: &str,
+    max_out: usize,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> std::io::Result<CliRun> {
+    let exe_str = exe.to_string_lossy().to_string();
+    let command = if [".js", ".cjs", ".mjs"]
+        .iter()
+        .any(|ext| exe_str.to_ascii_lowercase().ends_with(ext))
+    {
+        args.insert(0, exe_str);
+        PathBuf::from("node")
+    } else {
+        exe
+    };
+    let mut cmd = Command::new(&command);
+    cmd.args(&args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    lower_priority(pid);
+    // stdout: kept up to the cap; past it the run is killed (a runaway).
+    let stdout = {
+        let mut out = child.stdout.take().expect("piped");
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut total = 0usize;
+            let mut chunk = [0u8; 16 * 1024];
+            while let Ok(n) = out.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if total <= max_out {
+                    buf.extend_from_slice(&chunk[..n]);
+                } else {
+                    signal(pid, libc::SIGTERM);
+                }
+            }
+            (buf, total)
+        })
+    };
+    let stderr = drain(child.stderr.take().expect("piped"), MAX_STDERR_BYTES, false);
+    let mut stdin = child.stdin.take().expect("piped");
+    let payload = input.to_string();
+    let writer = std::thread::spawn(move || {
+        // EPIPE when it exits before reading everything; the exit reports it.
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut term_sent: Option<Instant> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if term_sent.is_none() && (cancel.is_cancelled() || Instant::now() >= deadline) {
+            if !cancel.is_cancelled() {
+                timed_out = true;
+            }
+            signal(pid, libc::SIGTERM);
+            term_sent = Some(Instant::now());
+        }
+        if term_sent.is_some_and(|t| t.elapsed() >= KILL_GRACE) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = writer.join();
+    let (out, out_total) = stdout.join().unwrap_or_default();
+    let (err, _) = stderr.join().unwrap_or_default();
+    Ok(CliRun {
+        out,
+        out_total,
+        err,
+        status,
+        timed_out,
+    })
+}
+
 /// Supplies the base environment of a run.
 pub type EnvFn = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
@@ -754,88 +875,28 @@ impl DistillRunner for ClaudeCliDistillRunner {
         };
         let _ = std::fs::create_dir_all(&self.cwd);
         let env = distill_env(self.env.as_ref().map_or_else(claude_env, |f| f()));
-        let mut args = distill_args();
-        // An npm install can resolve to the package's cli.js: run it with node.
-        let exe_str = exe.to_string_lossy().to_string();
-        let command = if [".js", ".cjs", ".mjs"]
-            .iter()
-            .any(|ext| exe_str.to_ascii_lowercase().ends_with(ext))
-        {
-            args.insert(0, exe_str);
-            PathBuf::from("node")
-        } else {
-            exe
-        };
-        let mut cmd = Command::new(&command);
-        cmd.args(&args)
-            .current_dir(&self.cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        let run = match run_cli(
+            exe,
+            distill_args(),
+            &self.cwd,
+            env,
+            input,
+            MAX_STDOUT_BYTES,
+            self.timeout,
+            cancel,
+        ) {
+            Ok(r) => r,
             Err(e) => {
                 return DistillRunResult::failed(format!("could not start Claude Code: {e}"), false);
             }
         };
-        let pid = child.id();
-        lower_priority(pid);
-        // stdout: kept up to the cap; past it the run is killed (a runaway).
-        let stdout = {
-            let mut out = child.stdout.take().expect("piped");
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut buf = Vec::new();
-                let mut total = 0usize;
-                let mut chunk = [0u8; 16 * 1024];
-                while let Ok(n) = out.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                    if total <= MAX_STDOUT_BYTES {
-                        buf.extend_from_slice(&chunk[..n]);
-                    } else {
-                        signal(pid, libc::SIGTERM);
-                    }
-                }
-                (buf, total)
-            })
-        };
-        let stderr = drain(child.stderr.take().expect("piped"), MAX_STDERR_BYTES, false);
-        let mut stdin = child.stdin.take().expect("piped");
-        let payload = input.to_string();
-        let writer = std::thread::spawn(move || {
-            // EPIPE when it exits before reading everything; the exit reports it.
-            let _ = stdin.write_all(payload.as_bytes());
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let mut timed_out = false;
-        let mut term_sent: Option<Instant> = None;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break Some(s),
-                Ok(None) => {}
-                Err(_) => break None,
-            }
-            if term_sent.is_none() && (cancel.is_cancelled() || Instant::now() >= deadline) {
-                if !cancel.is_cancelled() {
-                    timed_out = true;
-                }
-                signal(pid, libc::SIGTERM);
-                term_sent = Some(Instant::now());
-            }
-            if term_sent.is_some_and(|t| t.elapsed() >= KILL_GRACE) {
-                let _ = child.kill();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let _ = writer.join();
-        let (out, out_total) = stdout.join().unwrap_or_default();
-        let (err, _) = stderr.join().unwrap_or_default();
+        let CliRun {
+            out,
+            out_total,
+            err,
+            status,
+            timed_out,
+        } = run;
         if cancel.is_cancelled() {
             return DistillRunResult::aborted();
         }

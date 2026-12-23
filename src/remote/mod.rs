@@ -1,0 +1,1043 @@
+//! SplitGrid Remote: a window's AI-agent sessions streamed to a relay as structured JSON (remote/PROTOCOL.md,
+//! the producer side), and a few commands back.
+//!
+//! Per window (= environment): its own WorkOS sign-in ([`auth`]), its switches in Settings → Remote
+//! (`remote` in native-settings.json: stream, allow control; the relay URL is one for the app), and while
+//! streaming is on, signed in and a relay is set, its own producer thread ([`client`]).
+//!
+//! Only agent sessions are sent. A session is known once a hook for it came from one of the window's panes
+//! and it is the one that pane's activity follows; what the window sends is diffed from its own state after
+//! every hook and on the existing one-second poll (layout, renames, closed panes, the activity sweep), so no
+//! mutation site needs to know about Remote. Transcripts are read by the producer thread, after hooks only.
+//!
+//! Results come back to the UI thread the way the agent receiver's requests do: one channel, and each event is
+//! routed to the window showing its environment.
+
+pub mod auth;
+pub mod client;
+pub mod launch;
+pub mod media;
+pub mod messages;
+pub mod resume;
+pub mod slash;
+pub mod tail;
+pub mod tasks;
+pub mod uploads;
+pub mod wrappers;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use gpui_kit::{App, Context, Global, Window};
+use serde_json::Value;
+
+use crate::app::AppView;
+use crate::model::store::RemoteSettings;
+use crate::secrets::SecretBox;
+use auth::AuthUser;
+use client::ToProducer;
+use messages::{Action, Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
+
+/// A container's content key: started from the web for an agent, so it closes when that agent exits.
+const CLOSE_WITH_AGENT: &str = "remoteCloseWithAgent";
+
+/// Sessions kept per pane (newest first); older ones are dropped from the tree.
+const SESSIONS_PER_PANE: usize = 5;
+
+/// How long a spawned pane's shell gets to draw its prompt before its launcher is typed anyway, and how often it
+/// is looked at meanwhile.
+const SHELL_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const SHELL_READY_TICK: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Time between the keys a `permission`/`answer` types.
+const KEY_GAP: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The producer's connection, as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ConnStatus {
+    #[default]
+    Off,
+    Connecting,
+    Connected,
+    Retrying(String),
+}
+
+/// What the background threads tell the windows.
+pub enum Event {
+    Status { env: String, producer: u64, status: ConnStatus },
+    /// The stored sign-in, read at startup or after a switch of environment.
+    User { env: String, user: Option<AuthUser> },
+    SignedIn { env: String, user: AuthUser },
+    SignedOut { env: String },
+    LoginFailed { env: String, error: String },
+    Cmd { env: String, cmd: Cmd },
+}
+
+impl Event {
+    fn env(&self) -> &str {
+        match self {
+            Event::Status { env, .. }
+            | Event::User { env, .. }
+            | Event::SignedIn { env, .. }
+            | Event::SignedOut { env }
+            | Event::LoginFailed { env, .. }
+            | Event::Cmd { env, .. } => env,
+        }
+    }
+}
+
+/// App-wide: the event channel, the data dir and the logins waiting for their callback.
+#[derive(Clone)]
+pub struct Hub {
+    events: UnboundedSender<Event>,
+    dir: PathBuf,
+    logins: Arc<Mutex<auth::Logins>>,
+}
+
+impl Global for Hub {}
+
+/// Bumped whenever Remote's saved settings or a sign-in change, so windows re-read them (once) on their poll.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn bump() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Lite's credential key, opened once (scrypt: call it off the UI thread the first time).
+static KEYS: OnceLock<Option<Arc<SecretBox>>> = OnceLock::new();
+
+fn keys(dir: &Path) -> Option<Arc<SecretBox>> {
+    KEYS.get_or_init(|| SecretBox::open(dir).inspect_err(|e| log::error!("remote: credential key: {e:#}")).ok().map(Arc::new)).clone()
+}
+
+/// Start routing events and `workos-auth://` URLs (from the app's open-URLs hook) to the windows.
+pub fn init(dir: PathBuf, mut urls: UnboundedReceiver<String>, cx: &mut App) {
+    let (tx, mut rx) = unbounded::<Event>();
+    // Attachments are kept a week: pruned now and once a day, whether or not Remote is on.
+    let uploads = dir.join(uploads::DIR);
+    let pruner = std::thread::Builder::new().name("remote-uploads-prune".into()).spawn(move || {
+        // Checked hourly against the wall clock: a sleeping Mac doesn't advance a 24 h sleep.
+        let mut last: Option<std::time::SystemTime> = None;
+        loop {
+            let now = std::time::SystemTime::now();
+            if last.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d >= uploads::PRUNE_EVERY)) {
+                last = Some(now);
+                let n = uploads::prune(&uploads, now);
+                if n > 0 {
+                    log::info!("[remote] deleted {n} attachment(s) older than a week");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+        }
+    });
+    if let Err(e) = pruner {
+        log::warn!("[remote] attachment pruning: {e}");
+    }
+    cx.set_global(Hub { events: tx, dir, logins: Arc::default() });
+    cx.spawn(async move |cx| {
+        while let Some(ev) = rx.next().await {
+            cx.update(|cx| dispatch(ev, cx));
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Some(url) = urls.next().await {
+            cx.update(|cx| on_url(&url, cx));
+        }
+    })
+    .detach();
+}
+
+fn dispatch(ev: Event, cx: &mut App) {
+    let Some(handle) = crate::windows::window_for(ev.env(), cx) else { return };
+    let Some(view) = crate::windows::app_view(handle, cx) else { return };
+    // With the window: a `spawn` starts a terminal view.
+    let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.on_remote_event(ev, window, cx)));
+}
+
+/// A URL macOS handed us: a sign-in callback, matched to its window by `state`.
+fn on_url(url: &str, cx: &mut App) {
+    let Some(cb) = auth::parse_callback(url) else {
+        log::info!("[remote] ignoring a URL that is not a sign-in callback");
+        return;
+    };
+    let hub = cx.global::<Hub>().clone();
+    let taken = hub.logins.lock().unwrap_or_else(|e| e.into_inner()).take(&cb, Instant::now());
+    let (pending, code) = match taken {
+        Ok(found) => found,
+        Err((Some(env), e)) => {
+            let error = match e {
+                auth::CallbackError::Expired => "The sign-in took too long; try again.".to_owned(),
+                auth::CallbackError::Denied(why) => format!("Sign-in was not completed ({why})."),
+                auth::CallbackError::UnknownState => "Unknown sign-in.".to_owned(),
+            };
+            let _ = hub.events.unbounded_send(Event::LoginFailed { env, error });
+            return;
+        }
+        Err((None, _)) => {
+            log::info!("[remote] ignoring a sign-in callback no window started (or already used)");
+            return;
+        }
+    };
+    cx.activate(true);
+    std::thread::spawn(move || {
+        let env = pending.env.clone();
+        let result = keys(&hub.dir).ok_or_else(|| "Lite's credential key can't be opened.".to_owned()).and_then(|k| {
+            let tokens = auth::exchange_code(&code, &pending.verifier).map_err(|e| match e {
+                auth::TokenError::Terminal(w) | auth::TokenError::Transient(w) => format!("WorkOS refused the sign-in ({w})."),
+            })?;
+            auth::store(&hub.dir, &k, &env, Some(&tokens)).map_err(|e| format!("Saving the sign-in failed: {e}"))?;
+            Ok(tokens.user)
+        });
+        bump();
+        let _ = hub.events.unbounded_send(match result {
+            Ok(user) => Event::SignedIn { env, user },
+            Err(error) => Event::LoginFailed { env, error },
+        });
+    });
+}
+
+/// This Mac's name, as the relay shows it.
+fn device_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it on success.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]).into_owned() } else { String::new() };
+    let name = name.trim_end_matches(".local").to_owned();
+    if name.is_empty() { "Mac".into() } else { name }
+}
+
+/// A session seen through the window's hooks.
+struct Known {
+    pane: String,
+    agent: String,
+    cwd: Option<String>,
+    started_at: u64,
+}
+
+struct Running {
+    id: u64,
+    env: String,
+    url: String,
+    tx: std::sync::mpsc::Sender<ToProducer>,
+    hello: Option<Value>,
+    tree: Option<Value>,
+    /// The sessions last sent, without `updatedAt`.
+    sent: HashMap<String, Value>,
+    /// The `updatedAt` each was last sent with.
+    updated: HashMap<String, u64>,
+}
+
+/// A window's Remote state (on AppView).
+#[derive(Default)]
+pub struct WindowRemote {
+    /// The environment the rest is about; another one means start over.
+    env: String,
+    /// Remote's saved settings, re-read when [`GENERATION`] moves.
+    cfg: RemoteSettings,
+    cfg_gen: u64,
+    /// The signed-in WorkOS user; `user_known`: it was read (None then means not signed in).
+    pub user: Option<AuthUser>,
+    pub user_known: bool,
+    pub login_started: Option<Instant>,
+    pub login_error: Option<String>,
+    pub status: ConnStatus,
+    sessions: HashMap<String, Known>,
+    pane_sessions: HashMap<String, Vec<String>>,
+    /// Each session's transcript, as its hooks named it (checked by the producer before it is read).
+    transcripts: HashMap<String, PathBuf>,
+    /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
+    /// was idle since Lite started): shown as ready until a hook says more.
+    seeded: std::collections::HashSet<String>,
+    /// Antigravity has no conversation until its first prompt, so a pane where `agy` was just started (from the
+    /// phone, say) has nothing to show: such a pane gets a draft session ([`draft_id`]), shown as ready, that the
+    /// phone can open and prompt. Pane → its draft, until a hook names the conversation.
+    drafts: HashMap<String, String>,
+    /// A conversation that began in a draft: its id → the draft's, the id it keeps being shown under.
+    aliases: HashMap<String, String>,
+    /// Panes marked [`CLOSE_WITH_AGENT`] whose agent was seen running (so a shell again means it exited).
+    agent_seen: std::collections::HashSet<String>,
+    /// The pending key a `permission`/`answer` was last typed for, per session: a repeat is refused until the
+    /// session's pending changes (else a second `1` could land on the next dialog, unseen).
+    typed: HashMap<String, String>,
+    /// This Mac's id, read when streaming starts.
+    device: String,
+    running: Option<Running>,
+}
+
+impl WindowRemote {
+    pub fn login_pending(&self) -> bool {
+        self.login_started.is_some_and(|t| t.elapsed() < auth::LOGIN_TTL)
+    }
+}
+
+/// The id a pane's draft session is shown under (see `WindowRemote::drafts`).
+fn draft_id(pane: &str) -> String {
+    format!("draft-{pane}")
+}
+
+fn now_ms() -> u64 {
+    crate::model::workspace::now_ms().max(0) as u64
+}
+
+impl AppView {
+    /// A hook from terminal `terminal` (after the activity machine took it). `antigravity`: the raw payload was
+    /// Antigravity's (before it was read as Claude's).
+    pub(crate) fn remote_on_hook(&mut self, terminal: &str, antigravity: bool, payload: &Value, cx: &mut Context<Self>) {
+        let Some(real) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        // Only the session the pane follows (a nested `claude -p` reports another one).
+        if self.attention.session(terminal) != Some(real) {
+            return;
+        }
+        // The pane's draft becomes this conversation (it keeps the draft's id, the one the phone has open).
+        if let Some(draft) = self.remote.drafts.remove(terminal) {
+            log::info!("[remote] env={}: the draft session of {terminal} is now {real}", self.env_id);
+            self.remote.seeded.remove(&draft);
+            self.remote.aliases.insert(real.to_owned(), draft);
+        }
+        let sid = self.remote.aliases.get(real).cloned().unwrap_or_else(|| real.to_owned());
+        let sid = sid.as_str();
+        let transcript = payload.get("transcript_path").and_then(Value::as_str).filter(|t| !t.is_empty());
+        let agent = if antigravity {
+            "antigravity"
+        } else if transcript.is_some_and(|t| t.contains("/.codex/")) {
+            "codex"
+        } else {
+            "claude"
+        };
+        let r = &mut self.remote;
+        if let Some(t) = transcript {
+            r.transcripts.insert(sid.to_owned(), PathBuf::from(t));
+        }
+        let known = r.sessions.entry(sid.to_owned()).or_insert_with(|| Known { pane: terminal.to_owned(), agent: agent.to_owned(), cwd: None, started_at: now_ms() });
+        known.pane = terminal.to_owned();
+        if let Some(cwd) = payload.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+            known.cwd = Some(cwd.to_owned());
+        }
+        let list = r.pane_sessions.entry(terminal.to_owned()).or_default();
+        if list.first().map(String::as_str) != Some(sid) {
+            list.retain(|s| s != sid);
+            list.insert(0, sid.to_owned());
+            for old in list.split_off(list.len().min(SESSIONS_PER_PANE)) {
+                r.sessions.remove(&old);
+            }
+        }
+        self.remote_sync(cx);
+        if let (Some(run), Some(path)) = (&self.remote.running, transcript) {
+            let settle = agent == "claude" && messages::stop_without_background(payload);
+            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path: PathBuf::from(path), settle });
+        }
+    }
+
+    /// Bring the producer and what it was told in line with the window (after hooks, on the poll, on events).
+    pub(crate) fn remote_sync(&mut self, cx: &mut Context<Self>) {
+        self.remote_reconcile(cx);
+        self.remote_close_finished(cx);
+        // When Remote is off, skip per-second filesystem `stat()` / `find_transcript` scans on the UI thread.
+        if self.remote.running.is_none() {
+            return;
+        }
+        // A session the pane left without a word (an agent started, then `/resume`d or `/clear`ed) has no
+        // transcript: nothing to show, so it leaves the list.
+        let empty: Vec<(String, String)> = self
+            .remote
+            .pane_sessions
+            .iter()
+            .flat_map(|(pane, list)| list.iter().map(move |id| (pane.clone(), id.clone())))
+            .filter(|(pane, id)| !self.remote_is_current(pane, id) && self.remote.transcripts.get(id).is_none_or(|t| !t.exists()))
+            .collect();
+        for (pane, id) in empty {
+            if let Some(list) = self.remote.pane_sessions.get_mut(&pane) {
+                list.retain(|s| *s != id);
+            }
+        }
+        // Closed panes take their sessions with them.
+        let r = &mut self.remote;
+        r.pane_sessions.retain(|pane, list| !list.is_empty() && self.state.workspaces.iter().any(|w| w.container(pane).is_some()));
+        let kept: std::collections::HashSet<&String> = r.pane_sessions.values().flatten().collect();
+        r.sessions.retain(|id, _| kept.contains(id));
+        r.transcripts.retain(|id, _| kept.contains(id));
+        r.seeded.retain(|id| kept.contains(id));
+        r.drafts.retain(|_, id| kept.contains(id));
+        r.aliases.retain(|_, id| kept.contains(id));
+
+        self.remote_seed();
+        let Some(run) = &self.remote.running else { return };
+        let tx = run.tx.clone();
+
+        // Hello and control.
+        let device = self.remote.device.clone();
+        let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
+        let control = self.remote.cfg.env(&self.env_id).control;
+        let mut hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
+        if self.remote.cfg.env(&self.env_id).files {
+            // The phone may open the media files the agents named (super::media); the producer checks it per chunk.
+            hello["files"] = true.into();
+        }
+        let tree = messages::tree(&self.remote_workspaces(cx));
+        let sessions = self.remote_sessions(cx);
+        self.remote.typed.retain(|id, key| sessions.get(id).and_then(|s| s["pending"].get("key")).and_then(Value::as_str) == Some(key.as_str()));
+
+        let run = self.remote.running.as_mut().expect("checked");
+        match &run.hello {
+            Some(h) if *h == hello => {}
+            Some(h) if { let mut x = h.clone(); x["control"] = control.into(); x == hello } => {
+                let _ = tx.send(ToProducer::Control(control));
+                run.hello = Some(hello);
+            }
+            _ => {
+                let _ = tx.send(ToProducer::Hello(hello.clone()));
+                run.hello = Some(hello);
+            }
+        }
+        if run.tree.as_ref() != Some(&tree) {
+            let _ = tx.send(ToProducer::Tree(tree.clone()));
+            run.tree = Some(tree);
+        }
+        let now = now_ms();
+        for (id, mut s) in sessions.iter().map(|(k, v)| (k.clone(), v.clone())) {
+            if run.sent.get(&id) == Some(&s) {
+                continue;
+            }
+            // Only the user looking at it or not (`watched`): not news, so its place in the phone's Recent stays.
+            let unwatched = |v: &Value| {
+                let mut v = v.clone();
+                v.as_object_mut().map(|o| o.remove("watched"));
+                v
+            };
+            let only_watched = run.sent.get(&id).is_some_and(|old| unwatched(old) == unwatched(&s));
+            let at = run.updated.get(&id).copied().filter(|_| only_watched).unwrap_or(now);
+            run.sent.insert(id.clone(), s.clone());
+            run.updated.insert(id.clone(), at);
+            s["updatedAt"] = at.into();
+            let _ = tx.send(ToProducer::Session(id, s));
+        }
+        let gone: Vec<String> = run.sent.keys().filter(|k| !sessions.contains_key(*k)).cloned().collect();
+        for id in gone {
+            run.sent.remove(&id);
+            run.updated.remove(&id);
+            let _ = tx.send(ToProducer::Gone(id));
+        }
+    }
+
+    /// The `(agentResume.agent, agentResume.launcher)` pairs of this window's panes.
+    pub(crate) fn saved_launchers(&self) -> Vec<(String, String)> {
+        self.state
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.containers)
+            .filter_map(|c| crate::agent::resume::Resume::load(&c.content.extra))
+            .filter_map(|r| Some((r.agent, r.launcher?)))
+            // The user's own wrappers (their shell startup files), after those saved sessions name.
+            .chain(std::env::home_dir().map(|h| wrappers::found(&h)).unwrap_or_default().into_iter().map(|(cmd, agent)| (agent, cmd)))
+            .collect()
+    }
+
+    /// What `spawn` may start in this window (`hello.launchers`): Settings' list, else the defaults.
+    pub(crate) fn remote_launchers(&self) -> Vec<launch::Launcher> {
+        launch::launchers(self.remote.cfg.launchers.as_deref(), &self.saved_launchers())
+    }
+
+    /// The defaults this window would use (Settings shows them while the list is not set).
+    pub(crate) fn remote_default_launchers(&self) -> Vec<launch::Launcher> {
+        launch::launchers(None, &self.saved_launchers())
+    }
+
+    /// Panes started from the web for an agent ([`CLOSE_WITH_AGENT`]) close once that agent exits: the agent was
+    /// seen in the foreground, and now the shell is again. A pane whose agent never ran (yet) is left alone.
+    fn remote_close_finished(&mut self, cx: &mut Context<Self>) {
+        let marked: Vec<String> = self
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.containers)
+            .filter(|c| c.content.extra.get(CLOSE_WITH_AGENT).and_then(Value::as_bool) == Some(true))
+            .map(|c| c.id.clone())
+            .collect();
+        self.remote.agent_seen.retain(|p| marked.contains(p));
+        let mut done = Vec::new();
+        for pane in marked {
+            match self.process_name(&pane) {
+                Some(p) if crate::agent::attention::AGENT_COMMANDS.contains(&p) => {
+                    self.remote.agent_seen.insert(pane);
+                }
+                Some(p) if sg_ptyd::tree::is_shell(p) && self.remote.agent_seen.contains(&pane) => done.push(pane),
+                _ => {}
+            }
+        }
+        for pane in done {
+            log::info!("[remote] env={}: the agent in {pane} exited; closing its pane", self.env_id);
+            self.remote.agent_seen.remove(&pane);
+            self.close_pane(&pane, cx);
+        }
+    }
+
+    /// Panes whose agent runs but sent no hook since Lite started: their saved session (the one "Resume" offers),
+    /// with its transcript when it can be found, so the web shows them before the agent next does something.
+    fn remote_seed(&mut self) {
+        let home = std::env::home_dir().unwrap_or_default();
+        let mut found = Vec::new();
+        for c in self.state.workspaces.iter().flat_map(|w| &w.containers) {
+            if self.remote.pane_sessions.contains_key(&c.id) {
+                continue;
+            }
+            let Some(process) = self.process_name(&c.id) else { continue };
+            let Some(saved) = crate::agent::resume::Resume::load(&c.content.extra) else { continue };
+            if saved.agent != process {
+                continue;
+            }
+            let agent = if saved.agent == "agy" { "antigravity" } else { saved.agent.as_str() };
+            found.push((c.id.clone(), agent.to_owned(), saved.session_id.clone(), saved.cwd.clone()));
+        }
+        let found_panes: std::collections::HashSet<String> = found.iter().map(|f| f.0.clone()).collect();
+        let fresh_agy: Vec<(String, Option<String>)> = self
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|w| w.containers.iter().map(move |c| (w, c)))
+            .filter(|(_, c)| !self.remote.pane_sessions.contains_key(&c.id) && !found_panes.contains(&c.id))
+            .filter(|(_, c)| self.process_name(&c.id) == Some("agy") && self.attention.session(&c.id).is_none())
+            .map(|(w, c)| (c.id.clone(), c.content.cwd.clone().or_else(|| w.working_directory.clone()).filter(|d| !d.is_empty())))
+            .collect();
+        for (pane, cwd) in fresh_agy {
+            let draft = draft_id(&pane);
+            log::info!("[remote] env={}: showing a draft session for the new agy in {pane}", self.env_id);
+            let r = &mut self.remote;
+            r.sessions.insert(draft.clone(), Known { pane: pane.clone(), agent: "antigravity".into(), cwd, started_at: now_ms() });
+            r.pane_sessions.insert(pane.clone(), vec![draft.clone()]);
+            r.seeded.insert(draft.clone());
+            r.drafts.insert(pane, draft);
+        }
+        for (pane, agent, sid, cwd) in found {
+            let r = &mut self.remote;
+            if r.sessions.contains_key(&sid) || r.aliases.contains_key(&sid) {
+                continue;
+            }
+            log::info!("[remote] env={}: showing {agent} session of {pane} from its saved resume", self.env_id);
+            r.sessions.insert(sid.clone(), Known { pane: pane.clone(), agent: agent.clone(), cwd, started_at: now_ms() });
+            r.pane_sessions.insert(pane, vec![sid.clone()]);
+            r.seeded.insert(sid.clone());
+            let Some(path) = messages::find_transcript(&agent, &sid, &home) else { continue };
+            r.transcripts.insert(sid.clone(), path.clone());
+            if let Some(run) = &r.running {
+                let _ = run.tx.send(ToProducer::Transcript { session_id: sid, agent, path, settle: false });
+            }
+        }
+    }
+
+    /// Whether `session` is the one pane `pane` runs now: the session its hooks follow, or a seeded one (from the
+    /// pane's saved resume) while its agent runs and no hook named another. Shown and commanded alike.
+    fn remote_is_current(&self, pane: &str, session: &str) -> bool {
+        match self.attention.activity(pane).and_then(|a| a.session.as_deref()) {
+            Some(s) => s == session || self.remote.aliases.get(s).is_some_and(|a| a == session),
+            None => {
+                self.remote.seeded.contains(session)
+                    && self.process_name(pane).is_some_and(|p| crate::agent::attention::AGENT_COMMANDS.contains(&p))
+            }
+        }
+    }
+
+    /// Every workspace of the window with its agent panes (newest session first), the shown one `active`.
+    fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
+        self.state
+            .workspaces
+            .iter()
+            .map(|ws| WorkspaceInfo {
+                active: self.state.active_workspace_id.as_deref() == Some(ws.id.as_str()),
+                id: ws.id.clone(),
+                name: ws.name.clone(),
+                cwd: ws.working_directory.clone().filter(|c| !c.is_empty()),
+                panes: ws
+                    .containers
+                    .iter()
+                    .filter_map(|c| {
+                        let ids = self.remote.pane_sessions.get(&c.id)?;
+                        Some(PaneInfo { id: c.id.clone(), title: crate::agent::terminal_cmd::label_of(c, self.process_name(&c.id)), session_ids: ids.clone() })
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Each published session's object, without `updatedAt` (added when it changes). A Claude Code session waiting
+    /// on a permission has its pane's visible screen read for the dialog's options (only then: one screen of text
+    /// per such session per call).
+    fn remote_sessions(&self, cx: &App) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        let watched = self.watched_pane().map(str::to_owned);
+        for ws in &self.state.workspaces {
+            for c in &ws.containers {
+                let Some(ids) = self.remote.pane_sessions.get(&c.id) else { continue };
+                let activity = self.attention.activity(&c.id);
+                for id in ids {
+                    let Some(k) = self.remote.sessions.get(id) else { continue };
+                    let current = self.remote_is_current(&c.id, id);
+                    let state = messages::state_name(activity.map_or(crate::agent::activity::State::Ready, |a| a.state), current);
+                    let detail = current.then(|| self.attention.current_detail(&c.id)).flatten();
+                    let call = activity.filter(|_| current).and_then(|a| a.pending.as_ref());
+                    let claude = k.agent == "claude";
+                    let asks_permission = claude && state == "waiting" && call.is_none_or(|c| c.tool_name != "AskUserQuestion");
+                    let options = match self.panes.get(&c.id) {
+                        Some(p) if asks_permission => messages::permission_options(&p.view.read(cx).screen_text()),
+                        _ => Vec::new(),
+                    };
+                    // Antigravity's questions can be answered from the phone too, its permissions not (yet).
+                    let keyed = claude || (k.agent == "antigravity" && call.is_some_and(|c| c.tool_name == "AskUserQuestion"));
+                    let pending = messages::pending(state, call, detail, keyed.then_some(options.as_slice()));
+                    let mut s = messages::session(&SessionInfo {
+                        id: id.clone(),
+                        pane_id: c.id.clone(),
+                        workspace_id: ws.id.clone(),
+                        agent: k.agent.clone(),
+                        cwd: k.cwd.clone(),
+                        // The name the user gave the pane (its header); a title given to the session wins in the producer.
+                        title: c.content.custom_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned),
+                        state,
+                        detail: detail.map(str::to_owned),
+                        started_at: k.started_at,
+                        updated_at: 0,
+                        pending,
+                    });
+                    s.as_object_mut().expect("object").remove("updatedAt");
+                    // The user is looking at it on the Mac: the relay pushes nothing for it (PROTOCOL.md, "Push").
+                    if current && watched.as_deref() == Some(c.id.as_str()) {
+                        s["watched"] = true.into();
+                    }
+                    out.insert(id.clone(), s);
+                }
+            }
+        }
+        out
+    }
+
+    /// Start, stop or restart the producer to match the settings, the sign-in and the environment.
+    fn remote_reconcile(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        // Another environment: forget the last one's state, read this one's sign-in.
+        if self.remote.env != self.env_id {
+            self.remote_stop();
+            self.remote.env = self.env_id.clone();
+            self.remote.sessions.clear();
+            self.remote.pane_sessions.clear();
+            self.remote.transcripts.clear();
+            self.remote.seeded.clear();
+            self.remote.drafts.clear();
+            self.remote.aliases.clear();
+            self.remote.typed.clear();
+            self.remote.user = None;
+            self.remote.user_known = false;
+            self.remote.login_started = None;
+            self.remote.login_error = None;
+            self.remote.cfg_gen = 0;
+            let (env, dir, events) = (self.env_id.clone(), hub.dir.clone(), hub.events.clone());
+            std::thread::spawn(move || {
+                let user = keys(&dir).and_then(|k| auth::load(&dir, &k, &env)).map(|a| a.user);
+                let _ = events.unbounded_send(Event::User { env, user });
+            });
+        }
+        let generation = GENERATION.load(Ordering::Relaxed);
+        if self.remote.cfg_gen != generation {
+            self.remote.cfg = self.store.settings().remote;
+            self.remote.cfg_gen = generation;
+        }
+        let url = client::producer_url(&self.remote.cfg.relay_url);
+        let wanted = self.remote.cfg.env(&self.env_id).stream && self.remote.user.is_some();
+        let keys = KEYS.get().cloned().flatten();
+        match (&self.remote.running, wanted, url, keys) {
+            (Some(run), true, Some(url), _) if run.url == url && run.env == self.env_id => {}
+            (_, true, Some(url), Some(keys)) => {
+                self.remote_stop();
+                if self.remote.device.is_empty() {
+                    self.remote.device = self.store.remote_device_id();
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let producer = client::Producer::new(id, self.env_id.clone(), url.clone(), hub.dir.clone(), keys, rx, hub.events.clone());
+                if let Err(e) = std::thread::Builder::new().name("remote-producer".into()).spawn(move || producer.run()) {
+                    log::error!("remote: starting the producer: {e}");
+                    return;
+                }
+                log::info!("[remote] env={}: streaming", self.env_id);
+                self.remote.running = Some(Running { id, env: self.env_id.clone(), url, tx, hello: None, tree: None, sent: HashMap::new(), updated: HashMap::new() });
+                self.remote.status = ConnStatus::Connecting;
+                // What the hooks told us before: each known session's transcript.
+                for (id, k) in &self.remote.sessions {
+                    if let Some(path) = self.remote.transcripts.get(id).cloned() {
+                        let tx = &self.remote.running.as_ref().expect("just set").tx;
+                        let _ = tx.send(ToProducer::Transcript { session_id: id.clone(), agent: k.agent.clone(), path, settle: false });
+                    }
+                }
+                cx.notify();
+            }
+            (Some(_), _, _, _) => {
+                self.remote_stop();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn remote_stop(&mut self) {
+        if self.remote.running.take().is_some() {
+            log::info!("[remote] env={}: stopped streaming", self.remote.env);
+        }
+        self.remote.status = ConnStatus::Off;
+    }
+
+    pub(crate) fn on_remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            // Only the running producer's (a stopped one may still be winding down).
+            Event::Status { status, producer, .. } => {
+                if self.remote.running.as_ref().is_some_and(|r| r.id == producer) {
+                    self.remote.status = status;
+                }
+            }
+            Event::User { user, .. } => {
+                self.remote.user = user;
+                self.remote.user_known = true;
+            }
+            Event::SignedIn { user, .. } => {
+                self.remote.user = Some(user);
+                self.remote.user_known = true;
+                self.remote.login_started = None;
+                self.remote.login_error = None;
+            }
+            Event::SignedOut { .. } => {
+                self.remote.user = None;
+                self.remote.user_known = true;
+                self.remote_stop();
+            }
+            Event::LoginFailed { error, .. } => {
+                self.remote.login_started = None;
+                self.remote.login_error = Some(error);
+            }
+            Event::Cmd { cmd, .. } => self.remote_cmd(cmd, window, cx),
+        }
+        self.remote_sync(cx);
+        cx.notify();
+    }
+
+    /// A command from the web: gated, then typed into the session's pane; always answered. A `permission` or
+    /// `answer` must match the session's current pending (Claude Code only); its keys are typed one step at a
+    /// time, and `ok` means queued, not confirmed.
+    fn remote_cmd(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = &self.remote.running else { return };
+        let tx = run.tx.clone();
+        let control = self.remote.cfg.env(&self.env_id).control;
+        if let Action::Spawn { workspace_id, launcher } = &cmd.action {
+            let result = self.remote_spawn(control, workspace_id, launcher, window, cx);
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            return;
+        }
+        if let Action::Close { pane_id } = &cmd.action {
+            // Only a pane the web is shown (one with an agent session), never any other of the window's.
+            let result = if !control {
+                Err("control_disabled")
+            } else if !self.remote.pane_sessions.contains_key(pane_id) || !self.state.workspaces.iter().any(|w| w.container(pane_id).is_some()) {
+                Err("unknown_pane")
+            } else {
+                log::info!("[remote] env={}: closing {pane_id}", self.env_id);
+                self.close_pane(pane_id, cx);
+                Ok(())
+            };
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
+        if cmd.session_id.is_empty() {
+            let result = self.remote_workspace_cmd(control, &cmd.action, window, cx);
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result_data(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
+        let published = run.sent.contains_key(&cmd.session_id);
+        let pane_id = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.clone());
+        let pane = pane_id.as_deref().and_then(|p| self.panes.get(p));
+        let current = pane_id.as_deref().is_some_and(|p| self.remote_is_current(p, &cmd.session_id));
+        let mut result = messages::gate(control, published, pane.is_some(), current);
+        let (Ok(()), Some(pane_id)) = (result, pane_id) else {
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            return;
+        };
+        match &cmd.action {
+            Action::Prompt(_) | Action::Interrupt => {
+                let (text, submit) = messages::keystrokes(&cmd.action);
+                log::info!("[remote] env={}: {} into {pane_id}", self.env_id, cmd.action.name());
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    pane.view.update(cx, |v, _| {
+                        if let Some(t) = text {
+                            v.paste_text(t);
+                        }
+                        v.write_input(submit.to_vec());
+                    });
+                }
+            }
+            Action::Spawn { .. }
+            | Action::Close { .. }
+            | Action::WsCreate { .. }
+            | Action::WsRename { .. }
+            | Action::WsFolder { .. }
+            | Action::WsClose { .. }
+            | Action::WsActivate { .. }
+            | Action::ListDir { .. } => unreachable!("handled above"),
+            Action::Permission { .. } | Action::Answer { .. } => {
+                let steps = self.remote_pending_steps(&cmd, cx);
+                result = steps.as_ref().map(|_| ()).map_err(|e| *e);
+                if let Ok(steps) = steps {
+                    let key = cmd.action.key().unwrap_or_default().to_owned();
+                    self.remote.typed.insert(cmd.session_id.clone(), key);
+                    log::info!("[remote] env={}: {} into {pane_id} ({} keys)", self.env_id, cmd.action.name(), steps.len());
+                    self.remote_type_steps(pane_id, cmd.session_id.clone(), steps, cx);
+                }
+            }
+        }
+        let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+    }
+
+    /// The workspace commands (remote/PROTOCOL.md "Workspace management"), as Lite's own UI does them, without its
+    /// dialogs. Ok carries `data` (null: none). Names and folders were checked when the command was parsed.
+    fn remote_workspace_cmd(&mut self, control: bool, action: &Action, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, &'static str> {
+        let env = self.env_id.clone();
+        let exists = |this: &Self, id: &str| this.state.workspaces.iter().any(|w| w.id == id);
+        match action {
+            Action::WsCreate { name, cwd } => {
+                messages::gate_workspace(control, true)?;
+                let id = self.push_workspace(name.clone(), cwd.clone());
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsCreate {id}");
+                Ok(serde_json::json!({ "workspaceId": id }))
+            }
+            Action::WsRename { workspace_id, name } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                if let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == *workspace_id) {
+                    ws.name = name.clone();
+                }
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsRename {workspace_id}");
+                Ok(Value::Null)
+            }
+            Action::WsFolder { workspace_id, cwd } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                self.set_workspace_folder(workspace_id, Path::new(cwd));
+                self.changed(cx);
+                log::info!("[remote] env={env}: wsFolder {workspace_id}");
+                Ok(Value::Null)
+            }
+            Action::WsClose { workspace_id } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                log::info!("[remote] env={env}: wsClose {workspace_id}");
+                self.close_workspace(workspace_id, window, cx);
+                Ok(Value::Null)
+            }
+            Action::WsActivate { workspace_id } => {
+                messages::gate_workspace(control, exists(self, workspace_id))?;
+                log::info!("[remote] env={env}: wsActivate {workspace_id}");
+                self.switch_workspace(workspace_id.clone(), window, cx);
+                Ok(Value::Null)
+            }
+            Action::ListDir { path } => {
+                messages::gate_workspace(control, true)?;
+                let home = std::env::home_dir().unwrap_or_default();
+                let home = std::fs::canonicalize(&home).unwrap_or(home);
+                let listing = messages::list_dir(Path::new(path), &home);
+                match &listing {
+                    Ok(l) => log::info!("[remote] env={env}: listDir ({} dirs{})", l.dirs.len(), if l.truncated { ", truncated" } else { "" }),
+                    Err(e) => log::info!("[remote] env={env}: listDir failed ({e})"),
+                }
+                listing.map(|l| l.to_json())
+            }
+            _ => Err("unknown_action"),
+        }
+    }
+
+    /// The keys a `permission`/`answer` types, after checking it against the session's pending as published.
+    fn remote_pending_steps(&self, cmd: &Cmd, cx: &App) -> Result<Vec<Vec<u8>>, &'static str> {
+        let sessions = self.remote_sessions(cx);
+        let s = sessions.get(&cmd.session_id).ok_or("unknown_session")?;
+        let str_of = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let pending = &s["pending"];
+        messages::pending_matches(&str_of(&s["agent"]), &str_of(&s["state"]), pending, &cmd.action)?;
+        if self.remote.typed.get(&cmd.session_id).map(String::as_str) == cmd.action.key() {
+            return Err("stale_pending");
+        }
+        match &cmd.action {
+            Action::Permission { option, .. } => {
+                let options: Vec<(u32, String)> = pending
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| Some((o.get("n")?.as_u64()? as u32, str_of(&o["label"]))))
+                    .collect();
+                messages::permission_steps(*option, &options)
+            }
+            Action::Answer { answers, .. } => {
+                let pane = self.remote.sessions.get(&cmd.session_id).map(|k| k.pane.as_str()).unwrap_or_default();
+                let call = self.attention.activity(pane).and_then(|a| a.pending.as_ref()).ok_or("stale_pending")?;
+                if s["agent"] != "antigravity" {
+                    return messages::answer_steps(call, answers);
+                }
+                let screen = self.panes.get(pane).map(|p| p.view.read(cx).screen_text()).unwrap_or_default();
+                if !messages::antigravity_question_shows(&screen, call) {
+                    return Err("stale_pending");
+                }
+                messages::antigravity_answer_steps(call, answers)
+            }
+            _ => Err("unknown_action"),
+        }
+    }
+
+    /// `spawn`: a new local terminal in workspace `workspace_id`, in its working directory, beside its focused
+    /// (else last) pane, without taking the focus or switching workspaces; started at once (also in a workspace
+    /// that isn't shown, whose panes would otherwise start only when it is), persistent when terminals are. Its
+    /// launcher is typed once the shell has drawn its prompt ([`Self::remote_type_launcher`]); Ok means the pane
+    /// was created.
+    fn remote_spawn(&mut self, control: bool, workspace_id: &str, launcher: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let known = self.remote_launchers().iter().any(|l| l.cmd == launcher);
+        let ws_ix = self.state.workspaces.iter().position(|w| w.id == workspace_id);
+        messages::gate_spawn(control, known, ws_ix.is_some())?;
+        let ws_ix = ws_ix.expect("gated");
+        let id = crate::model::workspace::new_id("c");
+        let ws = &mut self.state.workspaces[ws_ix];
+        let cwd = ws.working_directory.clone().filter(|c| !c.trim().is_empty());
+        let mut content = crate::model::workspace::ContainerContent::local_terminal(cwd.clone());
+        // Started for its agent: the pane closes when the agent exits (see `remote_close_finished`).
+        content.extra.insert(CLOSE_WITH_AGENT.into(), true.into());
+        // Across the target's longer side, as a pane brought back from its chip is (when it is on screen).
+        let bounds = self.pane_bounds.borrow();
+        let direction = |target: &str| match bounds.get(target) {
+            Some(b) if b.size.height > b.size.width => crate::model::layout::Direction::Vertical,
+            _ => crate::model::layout::Direction::Horizontal,
+        };
+        ws.add_beside_focused(crate::model::workspace::Container { id: id.clone(), content }, direction);
+        drop(bounds);
+        // The container is in the workspace now: the persistent session's metadata names it.
+        let spawned = crate::terminal::view::TerminalView::spawn_local(&id, cwd.map(PathBuf::from), self.agent_env(&id), self.ptyd_meta(&id));
+        match spawned {
+            Ok(spawned) => self.add_pane(id.clone(), spawned, None, window, cx),
+            Err(e) => {
+                // The pane stays, as one whose shell failed at startup does: tried again when its workspace shows.
+                log::error!("[remote] env={}: starting a shell for {id}: {e:#}", self.env_id);
+                self.changed(cx);
+                return Err("open_failed");
+            }
+        }
+        self.changed(cx);
+        log::info!("[remote] env={}: spawn {launcher} in {id} (workspace {workspace_id})", self.env_id);
+        self.remote_type_launcher(id, launcher.to_owned(), cx);
+        Ok(())
+    }
+
+    /// Type `launcher` and Enter into a new pane once its shell is ready: its screen shows something (the prompt)
+    /// and stayed the same for one look, or [`SHELL_READY_WAIT`] passed. Typed as the Resume button types its
+    /// line, so the pane learns the launcher (agentResume) from it. Stops if the pane closes first.
+    pub(crate) fn remote_type_launcher(&self, pane_id: String, launcher: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut last: Option<String> = None;
+            loop {
+                cx.background_executor().timer(SHELL_READY_TICK).await;
+                let screen = this.update(cx, |view, cx| view.panes.get(&pane_id).map(|p| p.view.read(cx).screen_text()));
+                let Ok(Some(screen)) = screen else {
+                    log::info!("[remote] {pane_id}: closed before its launcher was typed");
+                    return;
+                };
+                let drawn = !screen.trim().is_empty();
+                if (drawn && last.as_deref() == Some(screen.as_str())) || started.elapsed() >= SHELL_READY_WAIT {
+                    break;
+                }
+                last = drawn.then_some(screen);
+            }
+            let _ = this.update(cx, |view, cx| {
+                if let Some(pane) = view.panes.get(&pane_id) {
+                    pane.view.update(cx, |v, cx| v.type_text(&format!("{launcher}\r"), cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Type `steps` into a pane ~120 ms apart, as a person would; stops when the pane closes or follows another
+    /// session.
+    fn remote_type_steps(&self, pane_id: String, session_id: String, steps: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for (i, step) in steps.into_iter().enumerate() {
+                if i > 0 {
+                    cx.background_executor().timer(KEY_GAP).await;
+                }
+                let typed = this.update(cx, |view, cx| {
+                    let Some(pane) = view.panes.get(&pane_id) else { return false };
+                    if !view.remote_is_current(&pane_id, &session_id) {
+                        return false;
+                    }
+                    pane.view.update(cx, |v, _| v.write_input(step));
+                    true
+                });
+                if !matches!(typed, Ok(true)) {
+                    log::info!("[remote] {pane_id}: stopped typing (pane closed or session changed)");
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ── Settings → Remote's actions ─────────────────────────────────────────
+
+    /// Open the browser on WorkOS's sign-in for this window's environment.
+    pub(crate) fn remote_sign_in(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        let pkce = auth::Pkce::new();
+        hub.logins.lock().unwrap_or_else(|e| e.into_inner()).begin(&self.env_id, &pkce, Instant::now());
+        self.remote.login_started = Some(Instant::now());
+        self.remote.login_error = None;
+        cx.open_url(&auth::authorize_url(&auth::client_id(), &pkce));
+        // Settings stops showing "waiting" when the login runs out.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(auth::LOGIN_TTL).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn remote_cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(hub) = cx.try_global::<Hub>() {
+            hub.logins.lock().unwrap_or_else(|e| e.into_inner()).cancel(&self.env_id);
+        }
+        self.remote.login_started = None;
+        cx.notify();
+    }
+
+    /// Forget this environment's sign-in (and stop streaming it).
+    pub(crate) fn remote_sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = cx.try_global::<Hub>().cloned() else { return };
+        hub.logins.lock().unwrap_or_else(|e| e.into_inner()).cancel(&self.env_id);
+        self.remote.user = None;
+        self.remote.login_started = None;
+        self.remote.login_error = None;
+        self.remote_stop();
+        let (env, dir) = (self.env_id.clone(), hub.dir.clone());
+        std::thread::spawn(move || {
+            if let Some(k) = keys(&dir)
+                && let Err(e) = auth::sign_out(&dir, &k, &env)
+            {
+                log::error!("remote: forgetting the sign-in: {e:#}");
+            }
+            bump();
+        });
+        cx.notify();
+    }
+}
+
+/// The device name, read once.
+fn device_name_cached() -> String {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(device_name).clone()
+}

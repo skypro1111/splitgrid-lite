@@ -1,0 +1,1557 @@
+//! One window's producer socket: a thread that keeps `<relay>/ws/producer` open with the window's WorkOS access
+//! token, and owns what is read from disk for it (the session transcripts), so neither the network nor the files
+//! touch the UI thread.
+//!
+//! The window tells it what changed ([`ToProducer`]); it keeps the latest hello, tree and sessions and each
+//! session's tail, sends the changes while connected, and everything again after a reconnect (the relay keeps
+//! no state across restarts). Reconnects back off up to 30 s; a ping every 20 s, and a socket silent for 60 s is
+//! dropped. A relay that refuses the token is not a sign-out (only WorkOS can say that): it is retried.
+//! Commands from the relay go to the window ([`super::Event::Cmd`]), whose answer comes back as a `cmdResult`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::net::{TcpStream, ToSocketAddrs as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::UnboundedSender;
+use serde_json::Value;
+use tungstenite::client::IntoClientRequest as _;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+use super::auth::{self, TokenError};
+use super::messages;
+use super::resume::{self, Resumable};
+use super::slash::{self, SlashCommand};
+use super::tail::{self, Tail};
+use super::tasks::{Kind, TaskState};
+use super::uploads::Uploads;
+use super::{ConnStatus, Event};
+use crate::secrets::SecretBox;
+
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A socket up this long counts as a good connection: the backoff starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// After the relay said another socket replaced this one (close 4000).
+const REPLACED_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// The relay's close codes (remote/PROTOCOL.md).
+const CLOSE_REPLACED: u16 = 4000;
+const PING_EVERY: Duration = Duration::from_secs(20);
+const SILENT_LIMIT: Duration = Duration::from_secs(60);
+/// How long a read waits before the thread looks at the window's messages again.
+const TICK: Duration = Duration::from_millis(250);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A session's slash commands are read again on a hook at most this often (and when its cwd changes).
+const COMMANDS_EVERY: Duration = Duration::from_secs(60);
+/// How often the sessions' transcripts are checked between hooks. Claude Code writes the prompt after its
+/// `UserPromptSubmit` hook and the reply as it goes, while the next hook may be minutes away, and `/rename` runs none.
+const POLL_EVERY: Duration = Duration::from_secs(1);
+
+/// What the window tells its producer.
+pub enum ToProducer {
+    Hello(Value),
+    Tree(Value),
+    /// A session object (upsert), by id.
+    Session(String, Value),
+    Gone(String),
+    Control(bool),
+    /// A hook came for a session: read what its transcript gained (the path already passed the gate).
+    /// `settle`: it was a Stop that reported no background work left, so nothing of the session still runs.
+    Transcript { session_id: String, agent: String, path: PathBuf, settle: bool },
+    CmdResult(Value),
+}
+
+pub struct Producer {
+    /// Tells this producer's events from an earlier one's (crate::remote drops those).
+    id: u64,
+    env: String,
+    url: String,
+    dir: PathBuf,
+    keys: Arc<SecretBox>,
+    rx: Receiver<ToProducer>,
+    events: UnboundedSender<Event>,
+    hello: Option<Value>,
+    tree: Option<Value>,
+    /// Parents' and their subagents' (`<parent>/<agentId>`, with `parentId`) sessions, as last sent.
+    sessions: BTreeMap<String, Value>,
+    tails: HashMap<String, Tail>,
+    /// Per session: the pane's name as the window last sent it, and whether it changed after the session's own
+    /// title (so the newer of the two names it).
+    pane_titles: HashMap<String, PaneTitle>,
+    /// Per Claude session: its subagents streamed as sessions of their own.
+    subagents: HashMap<String, Subagents>,
+    /// Per announced session (not subagents) of an agent that has them: its slash commands, as last sent.
+    commands: HashMap<String, Commands>,
+    /// What the transcripts of the sessions' folders gave for their `resumable` lists.
+    resume_cache: resume::Cache,
+    /// Transcripts and slash commands are read only under this folder's agent homes (the user's home; a temp
+    /// dir in tests).
+    home: PathBuf,
+    /// Cached canonicalized `[.claude, .gemini, .codex]` roots for `home` (avoids 3× `canonicalize` per hook).
+    agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Attachments being uploaded (`cmd` `upload`), in the data dir.
+    uploads: Uploads,
+}
+
+/// A session's pane name (the window's `title`) and whether it is newer than the agent's own title.
+struct PaneTitle {
+    title: Option<String>,
+    wins: bool,
+}
+
+/// A session's slash commands (super::slash) and, for Claude Code, the sessions it can resume (super::resume):
+/// when they were read, for which cwd, and from which transcript folder.
+struct Commands {
+    list: Vec<SlashCommand>,
+    resumable: Option<Vec<Resumable>>,
+    read_at: Instant,
+    cwd: Option<String>,
+    folder: Option<PathBuf>,
+}
+
+impl Commands {
+    fn frame(&self, id: &str) -> Value {
+        slash::frame(id, &self.list, self.resumable.as_deref())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.resumable.as_ref().is_none_or(Vec::is_empty)
+    }
+}
+
+/// A Claude session's subagents (remote/PROTOCOL.md, "Subagent sessions"). Each `subagent` task in the
+/// session's list whose transcript is found gets a tail and a session of its own; one whose task left the
+/// list (pruned, or the transcript started over) is dropped.
+#[derive(Default)]
+struct Subagents {
+    /// From the meta files read so far: the launching tool call's id → the agent's id.
+    agents: HashMap<String, String>,
+    /// Meta files already read (each is parsed once).
+    metas: HashSet<OsString>,
+    /// Task id → child session id, for the tasks whose transcript was found.
+    linked: BTreeMap<String, String>,
+    /// Child id → when Lite first saw it (its `startedAt` when the task has none).
+    first_seen: HashMap<String, u64>,
+    /// Finished child ids whose final transcript read after leaving `Running` already ran.
+    settled: HashSet<String>,
+}
+
+/// A meta file bigger than this is not a subagent's meta.
+const META_MAX: u64 = 64 * 1024;
+
+/// Read the meta files of `dir` not read before: `agent-<agentId>.meta.json` with the launching `toolUseId`.
+fn scan_metas(dir: &Path, subs: &mut Subagents) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        if subs.metas.contains(&name) {
+            continue;
+        }
+        let Some(agent) = name.to_str().and_then(|n| n.strip_prefix("agent-")).and_then(|n| n.strip_suffix(".meta.json")).filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let agent = agent.to_owned();
+        if e.metadata().is_ok_and(|m| !m.is_file() || m.len() > META_MAX) {
+            subs.metas.insert(name);
+            continue;
+        }
+        // Unreadable or half written: tried again on the next read.
+        let Ok(meta) = std::fs::read(e.path()).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
+        subs.metas.insert(name);
+        if let Some(tool) = meta.get("toolUseId").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            subs.agents.insert(tool.to_owned(), agent);
+        }
+    }
+}
+
+enum Exit {
+    /// The window let go of its producer.
+    Stop,
+    Lost(String),
+    /// The relay closed with 4000: a newer socket of this window (another Lite on this data, a stale
+    /// connection) took over. Not fought: retried only after a long wait.
+    Replaced,
+    SignedOut(String),
+}
+
+/// `ws(s)://host[/base]/ws/producer` from what the user typed (http(s) is taken as ws(s)); None if unusable.
+pub fn producer_url(relay: &str) -> Option<String> {
+    let relay = relay.trim().trim_end_matches('/');
+    let (scheme, rest) = relay.split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "ws" | "http" => "ws",
+        "wss" | "https" => "wss",
+        _ => return None,
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || rest.contains(['?', '#', ' ']) {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}/ws/producer"))
+}
+
+impl Producer {
+    pub fn new(id: u64, env: String, url: String, dir: PathBuf, keys: Arc<SecretBox>, rx: Receiver<ToProducer>, events: UnboundedSender<Event>) -> Self {
+        let home = std::env::home_dir().unwrap_or_default();
+        let (sessions, tails, subagents, commands) = (BTreeMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let resume_cache = resume::Cache::default();
+        let agent_roots = None;
+        let uploads = Uploads::new(dir.clone());
+        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, pane_titles: HashMap::new(), subagents, commands, resume_cache, home, agent_roots, uploads }
+    }
+
+    fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
+        let stale = self.agent_roots.as_ref().is_none_or(|(h, _)| h != &self.home);
+        if stale {
+            self.agent_roots = Some((self.home.clone(), tail::agent_roots(&self.home)));
+        }
+        let roots = &self.agent_roots.as_ref().expect("populated").1;
+        if let Some(ok) = tail::allowed_transcript_in(path, roots) {
+            return Some(ok);
+        }
+        // If one of the three agent homes was created after caching, refresh once and retry.
+        if roots.len() < 3 {
+            let refreshed = tail::agent_roots(&self.home);
+            let res = tail::allowed_transcript_in(path, &refreshed);
+            self.agent_roots = Some((self.home.clone(), refreshed));
+            return res;
+        }
+        None
+    }
+
+    fn status(&self, s: ConnStatus) {
+        let _ = self.events.unbounded_send(Event::Status { env: self.env.clone(), producer: self.id, status: s });
+    }
+
+    pub fn run(mut self) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            // `hello` must be the socket's first frame: no socket before the window has said it.
+            while self.hello.is_none() {
+                match self.rx.recv() {
+                    Ok(m) => {
+                        self.apply(m);
+                    }
+                    Err(_) => return,
+                }
+            }
+            let exit = match auth::access_token(&self.dir, &self.keys, &self.env) {
+                Err(TokenError::Terminal(why)) => Exit::SignedOut(why),
+                Err(TokenError::Transient(why)) => Exit::Lost(format!("sign-in: {why}")),
+                Ok(token) => {
+                    self.status(ConnStatus::Connecting);
+                    match connect(&self.url, &token) {
+                        Ok(ws) => {
+                            self.status(ConnStatus::Connected);
+                            let up = Instant::now();
+                            let exit = self.connected(ws, token);
+                            // The relay fails the uploads of a socket that went: their partial files go too.
+                            self.uploads.abort_all();
+                            // A relay that accepts and then closes at once must not be hammered.
+                            if up.elapsed() >= STABLE_AFTER {
+                                backoff = Duration::from_secs(1);
+                            }
+                            exit
+                        }
+                        Err(e) => Exit::Lost(e),
+                    }
+                }
+            };
+            match exit {
+                Exit::Stop => return,
+                Exit::SignedOut(why) => {
+                    log::info!("[remote] env={}: signed out ({why})", self.env);
+                    let _ = self.events.unbounded_send(Event::SignedOut { env: self.env.clone() });
+                    self.status(ConnStatus::Off);
+                    // Wait for the window to let go.
+                    while self.rx.recv().is_ok() {}
+                    return;
+                }
+                Exit::Replaced => {
+                    log::info!("[remote] env={}: replaced by a newer connection; waiting before trying again", self.env);
+                    self.status(ConnStatus::Retrying("replaced by another connection of this window".into()));
+                    if !self.idle(REPLACED_BACKOFF) {
+                        return;
+                    }
+                }
+                Exit::Lost(why) => {
+                    log::info!("[remote] env={}: {why}; retrying in {}s", self.env, backoff.as_secs());
+                    self.status(ConnStatus::Retrying(why));
+                    if !self.idle(backoff) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Wait `d` while disconnected, still following the window. False: the window let go.
+    fn idle(&mut self, d: Duration) -> bool {
+        let deadline = Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(m) => {
+                    self.apply(m);
+                }
+                Err(RecvTimeoutError::Timeout) => return true,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Take in one message; the frames to send now.
+    fn apply(&mut self, m: ToProducer) -> Vec<Value> {
+        match m {
+            ToProducer::Hello(h) => {
+                self.hello = Some(h.clone());
+                vec![h]
+            }
+            ToProducer::Tree(t) => {
+                self.tree = Some(t.clone());
+                vec![t]
+            }
+            ToProducer::Session(id, mut s) => {
+                let pane = s.get("title").and_then(Value::as_str).map(str::to_owned);
+                match self.pane_titles.get_mut(&id) {
+                    // Renamed in the window: the pane's name now, over an earlier `/rename`.
+                    Some(p) if p.title != pane => *p = PaneTitle { wins: pane.is_some(), title: pane },
+                    Some(_) => {}
+                    None => {
+                        self.pane_titles.insert(id.clone(), PaneTitle { title: pane, wins: false });
+                    }
+                }
+                self.with_title(&id, &mut s);
+                self.with_tasks(&id, &mut s);
+                let new = self.sessions.insert(id.clone(), s.clone()).is_none();
+                let mut out = vec![messages::session_frame(s)];
+                // Its slash commands right after it: read when it is new or its cwd changed.
+                out.extend(self.refresh_commands(&id, false));
+                // Its transcript was read before the session was announced: its items now, after it.
+                if new && let Some(tail) = self.tails.get(&id) {
+                    out.extend(messages::items_frames(&id, true, tail.backlog()));
+                }
+                // Its subagents after it (their copies of the pane, cwd, … may have changed).
+                out.extend(self.refresh_children(&id));
+                out
+            }
+            ToProducer::Gone(id) => {
+                // Its subagents go first.
+                let mut out = self.drop_children(&id);
+                self.sessions.remove(&id);
+                self.tails.remove(&id);
+                self.pane_titles.remove(&id);
+                self.commands.remove(&id);
+                out.push(messages::gone(&id));
+                out
+            }
+            ToProducer::Control(on) => {
+                if let Some(h) = &mut self.hello {
+                    h["control"] = on.into();
+                }
+                vec![messages::control(on)]
+            }
+            ToProducer::Transcript { session_id, agent, path, settle } => {
+                let id = session_id.clone();
+                let mut out = self.read_transcript(session_id, agent, path, settle);
+                out.extend(self.refresh_commands(&id, true));
+                out
+            }
+            ToProducer::CmdResult(v) => vec![v],
+        }
+    }
+
+    /// The `commands` frame for an announced session when its list (or, for Claude Code, its `resumable` list)
+    /// changed: read the first time, when its cwd or its transcript's folder changed, and (`hook`) on a hook once
+    /// [`COMMANDS_EVERY`] has passed. Subagents and agents without slash commands (Codex) get none; an empty first
+    /// list sends nothing.
+    fn refresh_commands(&mut self, id: &str, hook: bool) -> Option<Value> {
+        let s = self.sessions.get(id)?;
+        if s.get("parentId").is_some() {
+            return None;
+        }
+        let agent = s.get("agent").and_then(Value::as_str)?.to_owned();
+        let cwd = s.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let claude = agent == "claude";
+        // The transcript read for its hooks (already past the path gate).
+        let tail_folder = if claude { self.tails.get(id).and_then(|t| t.path().parent()).map(Path::to_path_buf) } else { None };
+        let due = match self.commands.get(id) {
+            None => true,
+            Some(c) => c.cwd != cwd || (tail_folder.is_some() && c.folder != tail_folder) || (hook && c.read_at.elapsed() >= COMMANDS_EVERY),
+        };
+        if !due {
+            return None;
+        }
+        let list = slash::for_session(&agent, &self.home, cwd.as_deref().map(Path::new))?;
+        let (folder, resumable) = if claude {
+            let folder = tail_folder.or_else(|| self.claude_folder(id, cwd.as_deref()));
+            let resumable = folder.as_deref().map(|d| resume::scan(d, id, &mut self.resume_cache)).unwrap_or_default();
+            (folder, Some(resumable))
+        } else if agent == "antigravity" {
+            let root = self.home.join(".gemini/antigravity-cli");
+            (None, Some(cwd.as_deref().map(|c| resume::antigravity(&root, Path::new(c), id)).unwrap_or_default()))
+        } else {
+            (None, None)
+        };
+        let new = Commands { list, resumable, read_at: Instant::now(), cwd, folder };
+        let frame = new.frame(id);
+        let changed = match self.commands.get(id) {
+            Some(old) => old.list != new.list || old.resumable != new.resumable,
+            None => !new.is_empty(),
+        };
+        self.commands.insert(id.to_owned(), new);
+        changed.then_some(frame)
+    }
+
+    /// A Claude session's transcript folder before a hook named its transcript: the folder holding
+    /// `<id>.jsonl`, else the project folder of its cwd (`~/.claude/projects/<cwd with each other char as '-'>`)
+    /// when there is one.
+    fn claude_folder(&self, id: &str, cwd: Option<&str>) -> Option<PathBuf> {
+        if let Some(path) = messages::find_transcript("claude", id, &self.home) {
+            return path.parent().map(Path::to_path_buf);
+        }
+        let slug: String = cwd.filter(|c| c.starts_with('/'))?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let dir = self.home.join(".claude/projects").join(slug);
+        dir.is_dir().then_some(dir)
+    }
+
+    /// The session's title: the newer of the one the user gave it (`/rename`) and its pane's name as the window
+    /// sent it (the `/rename` when neither changed since Lite saw them), else the first prompt.
+    fn with_title(&self, id: &str, s: &mut Value) {
+        let Some(tail) = self.tails.get(id) else { return };
+        // The model the transcript last named (Claude Code); the window's session object never has one.
+        if let Some(m) = tail.model() {
+            s["model"] = messages::model_label(m).into();
+        }
+        let p = self.pane_titles.get(id);
+        let pane = p.and_then(|p| p.title.as_deref());
+        let named = if p.is_some_and(|p| p.wins) { pane.or(tail.title()) } else { tail.title().or(pane) };
+        if let Some(t) = named.or(tail.first_prompt()) {
+            s["title"] = messages::title(t).into();
+        }
+    }
+
+    /// The session's tasks (the window's session object never has them); a subagent streamed as a session of
+    /// its own carries its id as `sessionId`.
+    fn with_tasks(&self, id: &str, s: &mut Value) {
+        let Some(o) = s.as_object_mut() else { return };
+        match self.tails.get(id).and_then(|t| t.tasks().json()) {
+            Some(mut tasks) => {
+                if let (Some(subs), Some(list)) = (self.subagents.get(id), tasks.as_array_mut()) {
+                    for t in list {
+                        if let Some(child) = t.get("id").and_then(Value::as_str).and_then(|i| subs.linked.get(i)) {
+                            t["sessionId"] = child.clone().into();
+                        }
+                    }
+                }
+                o.insert("tasks".into(), tasks)
+            }
+            None => o.remove("tasks"),
+        };
+    }
+
+    /// Forget a session's subagents (tails, sessions, what was read of their folder): `gone` for each announced.
+    fn drop_children(&mut self, id: &str) -> Vec<Value> {
+        let Some(subs) = self.subagents.remove(id) else { return Vec::new() };
+        subs.linked.values().filter_map(|child| self.forget_child(child)).collect()
+    }
+
+    fn forget_child(&mut self, child: &str) -> Option<Value> {
+        self.tails.remove(child);
+        self.sessions.remove(child).map(|_| messages::gone(child))
+    }
+
+    /// After a Claude session's transcript was read: drop the children whose task left its list, link its
+    /// subagent tasks to their transcripts (`<transcript minus .jsonl>/subagents/agent-<agentId>.jsonl`, through
+    /// the path gate) and read the children's. The `gone` frames, the new items of children already announced,
+    /// and whether the set of children changed.
+    fn read_children(&mut self, id: &str, parent_path: &Path) -> (Vec<Value>, Vec<Value>, bool) {
+        let Some(tail) = self.tails.get(id) else { return Default::default() };
+        let tasks: Vec<(String, TaskState)> = tail
+            .tasks()
+            .list()
+            .iter()
+            .filter(|t| t.kind == Kind::Subagent)
+            .map(|t| (t.id.clone(), t.state))
+            .collect();
+        let mut subs = self.subagents.remove(id).unwrap_or_default();
+        let (mut gone, mut changed) = (Vec::new(), false);
+        let left: Vec<String> = subs.linked.keys().filter(|t| !tasks.iter().any(|(id, _)| id == *t)).cloned().collect();
+        for task in left {
+            if let Some(child) = subs.linked.remove(&task) {
+                subs.first_seen.remove(&child);
+                subs.settled.remove(&child);
+                gone.extend(self.forget_child(&child));
+                changed = true;
+            }
+        }
+        let dir = parent_path.with_extension("").join("subagents");
+        if tasks.iter().any(|(t, _)| !subs.linked.contains_key(t) && !subs.agents.contains_key(t)) {
+            scan_metas(&dir, &mut subs);
+        }
+        for (task, _) in &tasks {
+            if subs.linked.contains_key(task) {
+                continue;
+            }
+            let Some(agent) = subs.agents.get(task) else { continue };
+            // Not written yet: tried again on the next read.
+            let Some(path) = self.allowed_transcript(&dir.join(format!("agent-{agent}.jsonl"))) else { continue };
+            let child = format!("{id}/{agent}");
+            subs.first_seen.entry(child.clone()).or_insert_with(now_ms);
+            self.tails.insert(child.clone(), Tail::new(&child, "claude", path));
+            subs.linked.insert(task.clone(), child);
+            changed = true;
+        }
+        let mut items = Vec::new();
+        for (task_id, child) in &subs.linked {
+            let running = tasks.iter().find(|(t, _)| t == task_id).is_some_and(|(_, st)| *st == TaskState::Running);
+            if running {
+                subs.settled.remove(child);
+            } else if !subs.settled.insert(child.clone()) {
+                // Finished subagent already had its final read: skip reopening its file on every parent hook.
+                continue;
+            }
+            let announced = self.sessions.contains_key(child);
+            let Some(tail) = self.tails.get_mut(child) else { continue };
+            match tail.read() {
+                // Like the parent's: items only after the session; until then they wait in the backlog.
+                Ok(Some((reset, new))) if announced => items.extend(messages::items_frames(child, reset, new)),
+                Ok(_) => {}
+                Err(e) => log::debug!("[remote] reading a subagent's transcript: {e}"),
+            }
+        }
+        self.subagents.insert(id.to_owned(), subs);
+        (gone, items, changed)
+    }
+
+    /// Each linked subagent's session, built from its parent's as last sent (nothing before the parent is
+    /// announced): sent when new or changed, a new one with its backlog.
+    fn refresh_children(&mut self, id: &str) -> Vec<Value> {
+        let (Some(parent), Some(subs)) = (self.sessions.get(id), self.subagents.get(id)) else { return Vec::new() };
+        let tasks = parent.get("tasks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut changed = Vec::new();
+        for (task_id, child) in &subs.linked {
+            let Some(task) = tasks.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(task_id)) else { continue };
+            let first_seen = subs.first_seen.get(child).copied().unwrap_or_else(now_ms);
+            let s = messages::child_session(parent, id, child, task, first_seen);
+            let old = self.sessions.get(child);
+            let same = old.is_some_and(|o| {
+                let mut o = o.clone();
+                if let Some(m) = o.as_object_mut() {
+                    m.remove("updatedAt");
+                }
+                o == s
+            });
+            if !same {
+                changed.push((child.clone(), s, old.is_none()));
+            }
+        }
+        let mut out = Vec::new();
+        for (child, mut s, new) in changed {
+            s["updatedAt"] = now_ms().into();
+            self.sessions.insert(child.clone(), s.clone());
+            out.push(messages::session_frame(s));
+            if new && let Some(tail) = self.tails.get(&child) {
+                out.extend(messages::items_frames(&child, true, tail.backlog()));
+            }
+        }
+        out
+    }
+
+    fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
+        // The path came from a hook (no token) and what is read leaves the machine.
+        let Some(path) = self.allowed_transcript(&path) else {
+            log::debug!("[remote] not reading a transcript outside the agents' folders");
+            return Vec::new();
+        };
+        self.read_allowed(id, agent, path, settle)
+    }
+
+    /// Reads the transcripts of the sessions that grew since the last read (their paths are past the gate: a tail
+    /// exists only for an allowed path): a working one's replies, an idle one's `/rename` (which runs no hook), and
+    /// Antigravity's title when its annotations file changed.
+    fn poll_sessions(&mut self) -> Vec<Value> {
+        let due: Vec<(String, String, PathBuf)> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.get("parentId").is_none())
+            .filter_map(|(id, _)| {
+                self.tails.get(id).filter(|t| t.grew() || t.note_stale()).map(|t| (id.clone(), t.agent().to_owned(), t.path().to_path_buf()))
+            })
+            .collect();
+        due.into_iter().flat_map(|(id, agent, path)| self.read_allowed(id, agent, path, false)).collect()
+    }
+
+    /// [`Self::read_transcript`] past the path gate.
+    fn read_allowed(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
+        let mut gone = Vec::new();
+        if self.tails.get(&id).is_none_or(|t| t.path() != path) {
+            // Another transcript: its subagents are in another folder.
+            gone = self.drop_children(&id);
+            self.tails.insert(id.clone(), Tail::new(&id, &agent, path.clone()));
+        }
+        let cwd = self.sessions.get(&id).and_then(|s| s.get("cwd")).and_then(Value::as_str).map(PathBuf::from);
+        let tail = self.tails.get_mut(&id).expect("present");
+        tail.set_media(self.home.clone(), cwd);
+        let had_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some(), tail.model().map(str::to_owned));
+        let announced = self.sessions.contains_key(&id);
+        let mut out = match tail.read() {
+            // Items only follow their session; until then they wait in the backlog.
+            Ok(Some((reset, items))) if announced => messages::items_frames(&id, reset, items),
+            Ok(Some(_)) => Vec::new(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                log::debug!("[remote] reading a transcript: {e}");
+                Vec::new()
+            }
+        };
+        let tail = self.tails.get_mut(&id).expect("present");
+        // Antigravity's `/rename` is kept beside the transcript.
+        tail.read_note();
+        // After the read: what the transcript says ended first, then whatever the Stop says is left.
+        if settle {
+            tail.tasks_mut().settle(now_ms());
+        }
+        let tasks_changed = tail.tasks_mut().take_changed();
+        let has_title = (tail.title().map(str::to_owned), tail.first_prompt().is_some(), tail.model().map(str::to_owned));
+        // Subagents are read whenever their parent is (their hooks carry its session id).
+        let (more_gone, child_items, children_changed) = if agent == "claude" { self.read_children(&id, &path) } else { Default::default() };
+        gone.extend(more_gone);
+        // A title or model just learnt, or the tasks or the subagents streamed changed: the session again, with them.
+        // Renamed by the agent: its title now, over the pane's name.
+        if had_title.0 != has_title.0
+            && has_title.0.is_some()
+            && let Some(p) = self.pane_titles.get_mut(&id)
+        {
+            p.wins = false;
+        }
+        if let Some(mut s) = self.sessions.get(&id).cloned() {
+            let new_title = had_title != has_title;
+            if new_title || tasks_changed || children_changed {
+                self.with_title(&id, &mut s);
+                self.with_tasks(&id, &mut s);
+                self.sessions.insert(id.clone(), s.clone());
+                out.insert(0, messages::session_frame(s));
+            }
+        }
+        out.extend(gone);
+        out.extend(self.refresh_children(&id));
+        out.extend(child_items);
+        out
+    }
+
+    /// Everything, after a (re)connect: hello, tree, sessions (subagents after the parents), their slash
+    /// commands, then each session's backlog.
+    fn snapshot(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
+        let (children, parents): (Vec<&Value>, Vec<&Value>) = self.sessions.values().partition(|s| s.get("parentId").is_some());
+        out.extend(parents.into_iter().chain(children).cloned().map(messages::session_frame));
+        let mut commands: Vec<(&String, &Commands)> = self.commands.iter().filter(|(id, c)| !c.is_empty() && self.sessions.contains_key(*id)).collect();
+        commands.sort_by_key(|(id, _)| *id);
+        out.extend(commands.into_iter().map(|(id, c)| c.frame(id)));
+        for (id, tail) in &self.tails {
+            if self.sessions.contains_key(id) {
+                out.extend(messages::items_frames(id, true, tail.backlog()));
+            }
+        }
+        out
+    }
+
+    fn connected(&mut self, mut ws: WebSocket<MaybeTlsStream<TcpStream>>, mut token: String) -> Exit {
+        // Let go while connecting (a newer producer may have this window's socket already): send nothing.
+        loop {
+            match self.rx.try_recv() {
+                Ok(m) => {
+                    self.apply(m);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return Exit::Stop;
+                }
+            }
+        }
+        for frame in self.snapshot() {
+            if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                return Exit::Lost(format!("send: {e}"));
+            }
+        }
+        let (mut last_ping, mut last_heard) = (Instant::now(), Instant::now());
+        let mut next_refresh_try = Instant::now();
+        let mut last_poll = Instant::now();
+        loop {
+            // The window's news.
+            loop {
+                match self.rx.try_recv() {
+                    Ok(m) => {
+                        for frame in self.apply(m) {
+                            if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                                return Exit::Lost(format!("send: {e}"));
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Exit::Stop;
+                    }
+                }
+            }
+            // The relay's (waits up to TICK).
+            match ws.read() {
+                Ok(Message::Text(t)) => {
+                    last_heard = Instant::now();
+                    self.incoming(t.as_str(), &mut ws);
+                }
+                Ok(Message::Close(Some(f))) if u16::from(f.code) == CLOSE_REPLACED => return Exit::Replaced,
+                Ok(Message::Close(f)) => return Exit::Lost(format!("closed by the relay{}", f.map(|f| format!(": {} {}", f.code, f.reason)).unwrap_or_default())),
+                Ok(_) => last_heard = Instant::now(),
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Exit::Lost(format!("read: {e}")),
+            }
+            if last_poll.elapsed() >= POLL_EVERY {
+                last_poll = Instant::now();
+                for frame in self.poll_sessions() {
+                    if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                        return Exit::Lost(format!("send: {e}"));
+                    }
+                }
+            }
+            let now = Instant::now();
+            self.uploads.expire(now);
+            if now.duration_since(last_heard) > SILENT_LIMIT {
+                return Exit::Lost("the relay went silent".into());
+            }
+            if now.duration_since(last_ping) > PING_EVERY {
+                last_ping = now;
+                if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+                    return Exit::Lost(format!("ping: {e}"));
+                }
+            }
+            // Keep the sign-in fresh: the refresh token rotates, and an access token is short-lived.
+            if now >= next_refresh_try && auth::needs_refresh(&token, unix_secs()) {
+                match auth::access_token(&self.dir, &self.keys, &self.env) {
+                    Ok(t) => token = t,
+                    Err(TokenError::Terminal(why)) => {
+                        let _ = ws.close(None);
+                        let _ = ws.flush();
+                        return Exit::SignedOut(why);
+                    }
+                    Err(TokenError::Transient(why)) => {
+                        log::info!("[remote] env={}: refresh failed ({why}), retrying", self.env);
+                        next_refresh_try = now + Duration::from_secs(30);
+                    }
+                }
+            }
+            match ws.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Exit::Lost(format!("flush: {e}")),
+            }
+        }
+    }
+
+    fn incoming(&mut self, text: &str, ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if v.get("t").and_then(Value::as_str) != Some("cmd") {
+            return;
+        }
+        // A chunk of a media file: read here, off the UI thread, past this window's gate.
+        if v.get("action").and_then(Value::as_str) == Some("file") {
+            let Some(id) = v.get("id").and_then(Value::as_str) else { return };
+            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.file_chunk(&v)).to_string()));
+            return;
+        }
+        // A chunk of an attachment: written here too.
+        if v.get("action").and_then(Value::as_str) == Some("upload") {
+            let Some(id) = v.get("id").and_then(Value::as_str).filter(|i| !i.is_empty()) else { return };
+            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.upload_chunk(&v, Instant::now())).to_string()));
+            return;
+        }
+        match messages::parse_cmd(&v) {
+            Ok(cmd) => {
+                let _ = self.events.unbounded_send(Event::Cmd { env: self.env.clone(), cmd });
+            }
+            Err((Some(id), why)) => {
+                let _ = ws.send(Message::text(messages::cmd_result(&id, Err(why)).to_string()));
+            }
+            Err((None, _)) => {}
+        }
+    }
+}
+
+impl Producer {
+    /// `cmd` `file`: a chunk of a file an item of a published main session listed, while the window lets the phone
+    /// open files (its hello says `files`); or, while it takes attachments (`uploads`), of one of the session's own.
+    fn file_chunk(&self, v: &Value) -> Result<Value, &'static str> {
+        let hello = |k: &str| self.hello.as_ref().and_then(|h| h.get(k)).and_then(Value::as_bool) == Some(true);
+        let (files, uploads) = (hello("files"), hello("uploads"));
+        if !files && !uploads {
+            return Err("files_disabled");
+        }
+        let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let published = self.sessions.get(sid).is_some_and(|s| s.get("parentId").is_none());
+        let tail = self.tails.get(sid).filter(|_| published).ok_or("unknown_session")?;
+        let path = v.get("path").and_then(Value::as_str).ok_or("bad_command")?;
+        let offset = v.get("offset").and_then(Value::as_u64).ok_or("bad_command")?;
+        if files {
+            return super::media::read_chunk(path, offset, tail.files());
+        }
+        let own = self.uploads.own_file(sid, path).ok_or("files_disabled")?;
+        super::media::read_chunk(path, offset, &HashSet::from([own]))
+    }
+
+    /// `cmd` `upload`: a chunk of an attachment for a published main session, while the window allows control
+    /// (remote/PROTOCOL.md, "Attachments"). Any error ends the upload and deletes its partial file.
+    fn upload_chunk(&mut self, v: &Value, now: Instant) -> Result<Value, &'static str> {
+        let result = self.upload_checked(v, now);
+        if result.is_err()
+            && let Some(upload_id) = v.get("uploadId").and_then(Value::as_str)
+        {
+            self.uploads.abort(upload_id);
+        }
+        result
+    }
+
+    fn upload_checked(&mut self, v: &Value, now: Instant) -> Result<Value, &'static str> {
+        let hello = |k: &str| self.hello.as_ref().and_then(|h| h.get(k)).and_then(Value::as_bool) == Some(true);
+        if !hello("control") {
+            return Err("control_off");
+        }
+        if !hello("uploads") {
+            return Err("uploads_disabled");
+        }
+        let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        if !self.sessions.get(sid).is_some_and(|s| s.get("parentId").is_none()) {
+            return Err("unknown_session");
+        }
+        let up = messages::parse_upload(v)?;
+        self.uploads.chunk(sid, up, now)
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn tcp_of(s: &MaybeTlsStream<TcpStream>) -> Option<&TcpStream> {
+    match s {
+        MaybeTlsStream::Plain(t) => Some(t),
+        MaybeTlsStream::Rustls(t) => Some(t.get_ref()),
+        _ => None,
+    }
+}
+
+/// Open the producer socket with the bearer token. Err: why, for the status line (never the token).
+pub fn connect(url: &str, token: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let mut req = url.into_client_request().map_err(|e| format!("bad relay address: {e}"))?;
+    let auth = format!("Bearer {token}").parse().map_err(|_| "unusable token".to_owned())?;
+    req.headers_mut().insert("Authorization", auth);
+    let uri = req.uri().clone();
+    let host = uri.host().ok_or("bad relay address")?.trim_matches(['[', ']']).to_owned();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
+    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("{host}:{port}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
+    let (ws, _) = tungstenite::client_tls_with_config(req, tcp, None, None).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => format!("the relay refused: HTTP {}", resp.status().as_u16()),
+        tungstenite::HandshakeError::Failure(e) => e.to_string(),
+        tungstenite::HandshakeError::Interrupted(_) => "handshake timed out".to_owned(),
+    })?;
+    if let Some(t) = tcp_of(ws.get_ref()) {
+        t.set_read_timeout(Some(TICK)).map_err(|e| e.to_string())?;
+    }
+    Ok(ws)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn relay_addresses() {
+        assert_eq!(producer_url("wss://relay.example.com/").as_deref(), Some("wss://relay.example.com/ws/producer"));
+        assert_eq!(producer_url("https://relay.example.com/sg").as_deref(), Some("wss://relay.example.com/sg/ws/producer"));
+        assert_eq!(producer_url("http://127.0.0.1:3000").as_deref(), Some("ws://127.0.0.1:3000/ws/producer"));
+        assert_eq!(producer_url(""), None);
+        assert_eq!(producer_url("relay.example.com"), None);
+        assert_eq!(producer_url("ftp://x"), None);
+        assert_eq!(producer_url("wss://"), None);
+    }
+
+    /// The title: `/rename`'s, else the pane's name from the window, else the first prompt; a later `/rename`
+    /// sends the session again.
+    #[test]
+    fn title_is_the_renamed_one_then_the_panes_then_the_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let line = |v: Value| v.to_string() + "\n";
+        std::fs::write(&path, line(json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the loop" } }))
+            + &line(json!({ "type": "ai-title", "aiTitle": "Generated" }))).unwrap();
+        let mut tail = Tail::new("s1", "claude", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let session = |p: &mut Producer, v: Value| p.apply(ToProducer::Session("s1".into(), v))[0]["session"]["title"].clone();
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "working" })), "Fix the loop", "no pane name: the first prompt");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "working", "title": "API pane" })), "API pane", "the pane's name");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, line(json!({ "type": "custom-title", "customTitle": "Reconnect" })).as_bytes()).unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        assert_eq!(frames[0]["session"]["title"], "Reconnect", "a /rename is sent at once");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "API pane" })), "Reconnect", "and wins over the pane");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "Renamed pane" })), "Renamed pane", "until the pane is renamed");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "working", "title": "Renamed pane" })), "Renamed pane", "which stays");
+
+        std::io::Write::write_all(&mut f, line(json!({ "type": "custom-title", "customTitle": "Again" })).as_bytes()).unwrap();
+        assert_eq!(p.poll_sessions()[0]["session"]["title"], "Again", "a later /rename wins again, read without a hook");
+        assert_eq!(session(&mut p, json!({ "id": "s1", "state": "done", "title": "Renamed pane" })), "Again");
+    }
+
+    /// Antigravity's `/rename` is in `annotations/<conversation>.pbtxt`, read when that file changes.
+    #[test]
+    fn antigravity_title_comes_from_its_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let root = dir.path().join("agy");
+        let logs = root.join("brain/c1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(root.join("annotations")).unwrap();
+        let path = logs.join("transcript.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut tail = Tail::new("c1", "antigravity", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("c1".into(), tail);
+        p.apply(ToProducer::Session("c1".into(), json!({ "id": "c1", "state": "ready", "title": "agy pane" })));
+        assert!(p.poll_sessions().is_empty(), "no annotations yet");
+
+        std::fs::write(root.join("annotations/c1.pbtxt"), "title:\"train_model\" last_user_view_time:{seconds:1}\n").unwrap();
+        assert_eq!(p.poll_sessions()[0]["session"]["title"], "train_model");
+        assert!(p.poll_sessions().is_empty(), "read once");
+    }
+
+    /// The session carries the model its transcript last named, and is sent again when `/model` changes it.
+    #[test]
+    fn the_session_carries_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let line = |v: Value| v.to_string() + "\n";
+        std::fs::write(&path, line(json!({ "type": "assistant", "uuid": "a1", "message": { "model": "claude-opus-5-5", "content": "Hi" } }))).unwrap();
+        let mut tail = Tail::new("s1", "claude", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
+        assert_eq!(frames[0]["session"]["model"], "Opus 5.5");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let out = "<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>";
+        std::io::Write::write_all(&mut f, line(json!({ "type": "user", "uuid": "u2", "message": { "content": out } })).as_bytes()).unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        assert_eq!((frames[0]["t"].as_str(), frames[0]["session"]["model"].as_str()), (Some("session"), Some("Sonnet 5.5")), "sent at once");
+    }
+
+    #[test]
+    fn files_named_in_a_session_are_served_while_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        p.home = dir.path().join("home");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(cwd.join("out")).unwrap();
+        std::fs::write(cwd.join("out/plot.png"), b"PNG!").unwrap();
+        std::fs::write(cwd.join("out/other.png"), b"nope").unwrap();
+        let path = dir.path().join("s1.jsonl");
+        let text = "Done: `out/plot.png`";
+        std::fs::write(&path, json!({ "type": "assistant", "uuid": "a1", "message": { "content": text } }).to_string() + "\n").unwrap();
+        let mut hello = messages::hello("d", "Mac", "env-a", "Work", false, &[]);
+        p.apply(ToProducer::Hello(hello.clone()));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done", "cwd": cwd.to_string_lossy() })));
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        let items = frames.iter().find(|f| f["t"] == "items").expect("items");
+        let listed = items["items"][0]["files"][0]["path"].as_str().expect("the file is listed").to_owned();
+        assert!(listed.ends_with("out/plot.png"));
+
+        let ask = |path: &str, sid: &str| json!({ "t": "cmd", "id": "f1", "sessionId": sid, "action": "file", "path": path, "offset": 0 });
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")), Err("files_disabled"));
+        hello["files"] = true.into();
+        p.apply(ToProducer::Hello(hello));
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s2")), Err("unknown_session"));
+        let other = listed.replace("plot.png", "other.png");
+        assert_eq!(p.file_chunk(&ask(&other, "s1")), Err("unknown_file"), "never named");
+    }
+
+    /// Attachments: chunks checked against the window's switch and its sessions, stored in the data dir, and the
+    /// path, once named in the prompt, listed like any media file an agent named.
+    #[test]
+    fn attachments_are_stored_and_then_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let data = dir.path().join("Library/Application Support/SplitGrid");
+        std::fs::create_dir_all(&data).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), data.clone(), keys, rx, etx);
+        p.home = dir.path().join("home");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut hello = messages::hello("d", "Mac", "env-a", "Work", false, &[]);
+        assert_eq!(hello["uploads"], true, "always announced");
+        p.apply(ToProducer::Hello(hello.clone()));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done", "cwd": cwd.to_string_lossy() })));
+        p.apply(ToProducer::Session("s1/a1".into(), json!({ "id": "s1/a1", "parentId": "s1", "state": "working" })));
+        let now = Instant::now();
+        let chunk = |sid: &str, id: &str, offset: u64, b64: &str| {
+            json!({ "t": "cmd", "id": "k1", "sessionId": sid, "action": "upload", "uploadId": id, "ext": "png", "size": 4, "offset": offset, "data": b64 })
+        };
+        let kept = || std::fs::read_dir(data.join("remote-uploads/s1")).map(|r| r.count()).unwrap_or(0);
+
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 0, "UE4="), now), Err("control_off"));
+        p.apply(ToProducer::Control(true));
+        assert_eq!(p.upload_chunk(&chunk("s2", "up-00001", 0, "UE4="), now), Err("unknown_session"));
+        assert_eq!(p.upload_chunk(&chunk("s1/a1", "up-00001", 0, "UE4="), now), Err("unknown_session"), "not a subagent's");
+        assert_eq!(p.upload_chunk(&chunk("s1", "bad id", 0, "UE4="), now), Err("bad_upload"));
+
+        // Control goes off mid-upload: the partial file goes with it.
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 0, "UE4="), now), Ok(json!({ "received": 2 })));
+        assert_eq!(kept(), 1);
+        p.apply(ToProducer::Control(false));
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00001", 2, "RyE="), now), Err("control_off"));
+        assert_eq!(kept(), 0);
+        p.apply(ToProducer::Control(true));
+
+        assert_eq!(p.upload_chunk(&chunk("s1", "up-00002", 0, "UE4="), now), Ok(json!({ "received": 2 })));
+        let done = p.upload_chunk(&chunk("s1", "up-00002", 2, "RyE="), now).unwrap();
+        let stored = done["path"].as_str().unwrap().to_owned();
+        assert_eq!((done["size"].as_u64(), std::fs::read(&stored).unwrap()), (Some(4), b"PNG!".to_vec()));
+
+        // The viewer's prompt names it; the item lists it, and the phone may open it like any listed file.
+        let text = format!("What is this?\n\n[Attached: {stored}]");
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, json!({ "type": "user", "uuid": "u1", "message": { "content": text } }).to_string() + "\n").unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
+        let items = frames.iter().find(|f| f["t"] == "items").expect("items");
+        assert_eq!(items["items"][0]["text"].as_str(), Some(text.as_str()), "the path is not redacted");
+        let listed = items["items"][0]["files"][0]["path"].as_str().expect("the upload is listed").to_owned();
+        assert_eq!(PathBuf::from(&listed), PathBuf::from(&stored).canonicalize().unwrap());
+
+        // Opening files is off: the phone still reads back its own attachment, and nothing else.
+        let ask = |path: &str, sid: &str| json!({ "t": "cmd", "id": "f1", "sessionId": sid, "action": "file", "path": path, "offset": 0 });
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s2")), Err("unknown_session"));
+        let elsewhere = PathBuf::from(&listed).parent().unwrap().parent().unwrap().join("s9");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("x.png"), b"PNG!").unwrap();
+        assert_eq!(p.file_chunk(&ask(&elsewhere.join("x.png").to_string_lossy(), "s1")), Err("files_disabled"), "another session's");
+        assert_eq!(p.file_chunk(&ask(&format!("{listed}/../{}", PathBuf::from(&listed).file_name().unwrap().to_string_lossy()), "s1")), Err("files_disabled"));
+        let link = PathBuf::from(&listed).with_file_name("link.png");
+        std::os::unix::fs::symlink(elsewhere.join("x.png"), &link).unwrap();
+        assert_eq!(p.file_chunk(&ask(&link.to_string_lossy(), "s1")), Err("unknown_file"), "a link is never followed");
+
+        hello["control"] = true.into();
+        hello["files"] = true.into();
+        p.apply(ToProducer::Hello(hello));
+        assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+    }
+
+    /// A session's transcript is read between hooks once it grows, working or not (`/rename` runs no hook).
+    #[test]
+    fn sessions_are_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let prompt = |id: &str, text: &str| json!({ "type": "user", "uuid": id, "message": { "content": text } }).to_string() + "\n";
+        std::fs::write(&path, prompt("u1", "first")).unwrap();
+        let mut tail = Tail::new("s1", "claude", path.clone());
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        assert!(p.poll_sessions().is_empty(), "nothing new");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, prompt("u2", "second").as_bytes()).unwrap();
+        let frames = p.poll_sessions();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0]["t"].as_str(), frames[0]["items"][0]["id"].as_str()), (Some("items"), Some("u2")));
+
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
+        std::io::Write::write_all(&mut f, prompt("u3", "third").as_bytes()).unwrap();
+        assert_eq!(p.poll_sessions().len(), 1, "a session that is not working too");
+        assert!(p.poll_sessions().is_empty(), "nothing new");
+    }
+
+    /// Items never go out before their session; a session announced after its transcript was read brings them.
+    #[test]
+    fn items_follow_their_session() {
+        // The path gate is tested in tail_tests; here the tail is fed directly.
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the reconnect loop" } }).to_string() + "\n").unwrap();
+        let mut tail = Tail::new("s1", "claude", path);
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let kinds: Vec<&str> = frames.iter().map(|f| f["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session", "items"]);
+        assert_eq!((frames[1]["reset"].as_bool(), frames[1]["items"].as_array().unwrap().len()), (Some(true), 1));
+        assert_eq!(frames[0]["session"]["title"], "Fix the reconnect loop", "the title from the transcript");
+        // Already announced: an update is the session alone.
+        assert_eq!(p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" }))).len(), 1);
+        let snapshot: Vec<String> = p.snapshot().iter().map(|f| f["t"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(snapshot, ["session", "items"]);
+    }
+
+    /// The session carries its tasks; a line that only ends a task (no items) still sends the session again.
+    #[test]
+    fn tasks_ride_on_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        let path = dir.path().join("s1.jsonl");
+        let launch = [
+            json!({ "type": "user", "uuid": "u1", "message": { "content": "Run the tests in the background" } }),
+            json!({ "type": "assistant", "uuid": "a1", "message": { "model": "m", "content": [{ "type": "tool_use", "id": "b1", "name": "Bash",
+                    "input": { "command": "cargo test", "run_in_background": true } }] } }),
+            json!({ "type": "user", "uuid": "r1", "toolUseResult": { "backgroundTaskId": "x1" },
+                    "message": { "content": [{ "type": "tool_result", "tool_use_id": "b1", "content": "running in background" }] } }),
+        ];
+        std::fs::write(&path, launch.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let frames = p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let session = frames.iter().find(|f| f["t"] == "session").expect("the session with its tasks");
+        assert_eq!(session["session"]["tasks"][0]["state"], "running");
+        assert_eq!(session["session"]["tasks"][0]["title"], "cargo test");
+
+        // A state change from the window keeps the tasks.
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" })));
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "running");
+
+        let note = "<task-notification>\n<task-id>x1</task-id>\n<tool-use-id>b1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>";
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{}", json!({ "type": "queue-operation", "operation": "enqueue", "content": note })).unwrap();
+        let frames = p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let kinds: Vec<&str> = frames.iter().map(|f| f["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session"], "no items, only the session");
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
+        assert_eq!(p.snapshot()[0]["session"]["tasks"][0]["state"], "done", "a reconnect sends the latest");
+        assert!(p.read_allowed("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing new, nothing sent");
+
+        // A Stop that reports no background work settles a task whose end never showed up.
+        writeln!(f, "{}", json!({ "type": "assistant", "uuid": "a2", "message": { "model": "m", "content": [{ "type": "tool_use", "id": "b2", "name": "Bash",
+                    "input": { "command": "sleep 999", "run_in_background": true } }] } })).unwrap();
+        p.read_allowed("s1".into(), "claude".into(), path.clone(), false);
+        let frames = p.read_allowed("s1".into(), "claude".into(), path, true);
+        assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
+    }
+
+    /// A producer whose home is `dir` (transcripts are read through the real path gate under `dir/.claude`), and
+    /// a Claude session `s1` at `dir/.claude/projects/p/s1.jsonl` with its `subagents/` folder.
+    fn subagent_home(dir: &Path) -> (Producer, PathBuf, PathBuf) {
+        let keys = Arc::new(SecretBox::open(dir).unwrap());
+        // The producer is driven directly; its window channel is never read.
+        let (_, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.into(), keys, rx, etx);
+        p.home = dir.into();
+        let project = dir.join(".claude/projects/p");
+        let subs = project.join("s1/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        (p, project.join("s1.jsonl"), subs)
+    }
+
+    fn write_lines(path: &Path, lines: &[Value]) {
+        std::fs::write(path, lines.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
+    }
+
+    fn append(path: &Path, v: Value) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(f, "{v}").unwrap();
+    }
+
+    fn agent_call(id: &str, desc: &str) -> Value {
+        json!({ "type": "assistant", "uuid": format!("a-{id}"), "message": { "model": "m", "content": [{ "type": "tool_use", "id": id, "name": "Agent",
+                "input": { "description": desc, "subagent_type": "general-purpose", "prompt": "…" } }] } })
+    }
+
+    fn agent_result(id: &str) -> Value {
+        json!({ "type": "user", "uuid": format!("r-{id}"), "toolUseResult": { "status": "completed" },
+                "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "found it" }] } })
+    }
+
+    fn sidechain(uuid: &str, kind: &str, text: &str) -> Value {
+        json!({ "type": kind, "uuid": uuid, "isSidechain": true, "agentId": "a1", "message": { "model": "m", "content": text } })
+    }
+
+    fn kinds(frames: &[Value]) -> Vec<String> {
+        frames.iter().map(|f| format!("{}:{}", f["t"].as_str().unwrap(), f["session"]["id"].as_str().or(f["sessionId"].as_str()).unwrap_or(""))).collect()
+    }
+
+    /// A subagent with a transcript is a session of its own, after its parent: its items, its state from its task,
+    /// the parent's pane and cwd; the parent's task names it. Parent and children go in that order.
+    #[test]
+    fn subagents_are_sessions_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } }), agent_call("t1", "Find the bug")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "agentType": "general-purpose", "description": "Find the bug", "toolUseId": "t1" }).to_string()).unwrap();
+        let child_path = subs.join("agent-a1.jsonl");
+        write_lines(&child_path, &[sidechain("c1", "user", "Find the bug in the parser"), sidechain("c2", "assistant", "Looking at it")]);
+
+        let parent = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "cwd": "/w", "state": "working", "pending": null });
+        p.apply(ToProducer::Session("s1".into(), parent.clone()));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1", "items:s1/a1"]);
+        assert_eq!(frames[0]["session"]["tasks"][0]["sessionId"], "s1/a1", "the parent's task names its session");
+        let child = &frames[2]["session"];
+        assert_eq!((child["parentId"].as_str(), child["taskId"].as_str()), (Some("s1"), Some("t1")));
+        assert_eq!((child["paneId"].as_str(), child["workspaceId"].as_str(), child["cwd"].as_str()), (Some("pane-1"), Some("w1"), Some("/w")));
+        assert_eq!((child["state"].as_str(), child["title"].as_str()), (Some("working"), Some("Find the bug (general-purpose)")));
+        assert!(child["pending"].is_null() && child.get("tasks").is_none() && child["startedAt"].as_u64().is_some() && child["updatedAt"].as_u64().is_some());
+        assert_eq!((frames[3]["reset"].as_bool(), frames[3]["items"].as_array().unwrap().len()), (Some(true), 2), "sidechain lines are items");
+
+        // A hook from the subagent: only its new items.
+        append(&child_path, sidechain("c3", "assistant", "Found it"));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["items:s1/a1"]);
+        assert_eq!((frames[0]["reset"].as_bool(), frames[0]["items"][0]["id"].as_str()), (None, Some("c3")));
+        assert!(p.read_transcript("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing new, nothing sent");
+
+        // Its task ends: the child's state follows.
+        append(&path, agent_result("t1"));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1"]);
+        assert_eq!((frames[0]["session"]["tasks"][0]["state"].as_str(), frames[2]["session"]["state"].as_str()), (Some("done"), Some("done")));
+
+        // The window moves the parent to another pane: the child's copy follows; an unchanged upsert leaves it.
+        let mut moved = parent.clone();
+        moved["paneId"] = "pane-2".into();
+        let frames = p.apply(ToProducer::Session("s1".into(), moved.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "session:s1/a1"]);
+        assert_eq!(frames[1]["session"]["paneId"], "pane-2");
+        moved["state"] = "done".into();
+        assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), moved))), ["session:s1"]);
+
+        // A reconnect: the parent, then its child, the parent's slash commands (none for the child), then the
+        // backlogs.
+        let snapshot = p.snapshot();
+        let order = kinds(&snapshot);
+        assert_eq!(&order[..3], ["session:s1", "session:s1/a1", "commands:s1"]);
+        let mut items: Vec<&str> = order[3..].iter().map(String::as_str).collect();
+        items.sort_unstable();
+        assert_eq!(items, ["items:s1", "items:s1/a1"]);
+        assert_eq!(snapshot.iter().find(|f| f["sessionId"] == "s1/a1").unwrap()["items"].as_array().unwrap().len(), 3);
+
+        // The parent goes: its child first.
+        assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1/a1", "gone:s1"]);
+        assert!(p.sessions.is_empty() && p.tails.is_empty() && p.subagents.is_empty());
+    }
+
+    /// A transcript read before its session is announced (Lite's startup): the session then brings its subagents.
+    #[test]
+    fn subagents_wait_for_their_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } }), agent_call("t1", "Find the bug")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "toolUseId": "t1" }).to_string()).unwrap();
+        write_lines(&subs.join("agent-a1.jsonl"), &[sidechain("c1", "user", "Find the bug")]);
+        assert!(p.read_transcript("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing before the session");
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "paneId": "pane-1", "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "session:s1/a1", "items:s1/a1"]);
+        assert_eq!(frames[0]["session"]["tasks"][0]["sessionId"], "s1/a1");
+
+        // A meta file that names no task of the list, and a task without a transcript: no session.
+        append(&path, agent_call("t2", "Write the docs"));
+        std::fs::write(subs.join("agent-a2.meta.json"), json!({ "toolUseId": "t2" }).to_string()).unwrap();
+        std::fs::write(subs.join("agent-zz.meta.json"), json!({ "toolUseId": "nope" }).to_string()).unwrap();
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1"]);
+        assert!(frames[0]["session"]["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "t2" && t.get("sessionId").is_none()));
+        // Its transcript shows up later: linked then.
+        write_lines(&subs.join("agent-a2.jsonl"), &[json!({ "type": "user", "uuid": "d1", "isSidechain": true, "message": { "content": "Write the docs" } })]);
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "session:s1/a2", "items:s1/a2"]);
+    }
+
+    /// A subagent whose task leaves the parent's list (only the last 20 finished are kept) is gone.
+    #[test]
+    fn subagents_go_with_their_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, subs) = subagent_home(dir.path());
+        write_lines(&path, &[agent_call("t1", "First"), agent_result("t1")]);
+        std::fs::write(subs.join("agent-a1.meta.json"), json!({ "toolUseId": "t1" }).to_string()).unwrap();
+        write_lines(&subs.join("agent-a1.jsonl"), &[sidechain("c1", "user", "First")]);
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "paneId": "pane-1", "state": "working" })));
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(frames.iter().find(|f| f["session"]["id"] == "s1/a1").unwrap()["session"]["state"], "done");
+
+        for i in 0..crate::remote::tasks::FINISHED_KEPT {
+            append(&path, agent_call(&format!("n{i}"), "Later"));
+            append(&path, agent_result(&format!("n{i}")));
+        }
+        let frames = p.read_transcript("s1".into(), "claude".into(), path.clone(), false);
+        assert_eq!(kinds(&frames), ["session:s1", "items:s1", "gone:s1/a1"]);
+        assert!(!p.sessions.contains_key("s1/a1") && !p.tails.contains_key("s1/a1"));
+        assert!(frames[0]["session"]["tasks"].as_array().unwrap().iter().all(|t| t["id"] != "t1"));
+    }
+
+    /// A session's slash commands follow its first `session` frame, again only when the list changes (a hook
+    /// re-reads them at most once a minute, a new cwd at once), come back on a reconnect after the sessions, and
+    /// go with it. Subagents, Codex, and an agent without any get none.
+    #[test]
+    fn slash_commands_follow_their_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, _) = subagent_home(dir.path());
+        let project = dir.path().join("work/app");
+        std::fs::create_dir_all(project.join(".claude/commands")).unwrap();
+        std::fs::write(project.join(".claude/commands/ship.md"), "---\ndescription: Ship it\n---\n").unwrap();
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix the parser" } })]);
+        let session = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "cwd": project, "state": "working", "pending": null });
+
+        // Read before its session (Lite's startup): nothing; then the session, its commands, its items.
+        assert!(p.apply(ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false }).is_empty());
+        let frames = p.apply(ToProducer::Session("s1".into(), session.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1", "items:s1"]);
+        let list = frames[1]["commands"].as_array().unwrap();
+        assert!(list.iter().any(|c| c["name"] == "ship" && c["source"] == "project" && c["description"] == "Ship it"));
+        assert!(list.iter().any(|c| c["name"] == "compact" && c["source"] == "builtin"));
+        let names: Vec<&str> = list.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert!(names.windows(2).all(|w| w[0] <= w[1]), "sorted");
+
+        // An unchanged upsert, and a hook within the minute: no commands.
+        assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), session.clone()))), ["session:s1"]);
+        std::fs::write(project.join(".claude/commands/land.md"), "x").unwrap();
+        append(&path, json!({ "type": "user", "uuid": "u2", "message": { "content": "And the lexer" } }));
+        let hook = || ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false };
+        assert_eq!(kinds(&p.apply(hook())), ["items:s1"]);
+        // A minute later: read again, sent as it changed; read again unchanged: nothing.
+        let backdate = |p: &mut Producer| p.commands.get_mut("s1").unwrap().read_at = Instant::now().checked_sub(COMMANDS_EVERY).unwrap();
+        backdate(&mut p);
+        let frames = p.apply(hook());
+        assert_eq!(kinds(&frames), ["commands:s1"]);
+        assert!(frames[0]["commands"].as_array().unwrap().iter().any(|c| c["name"] == "land"));
+        backdate(&mut p);
+        assert!(p.apply(hook()).is_empty());
+
+        // Another cwd: read at once.
+        let mut moved = session.clone();
+        moved["cwd"] = dir.path().join("elsewhere").to_string_lossy().into_owned().into();
+        let frames = p.apply(ToProducer::Session("s1".into(), moved));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1"]);
+        assert!(!frames[1]["commands"].as_array().unwrap().iter().any(|c| c["source"] == "project"));
+
+        // Codex has none; an Antigravity session without skills sends nothing either.
+        for (id, agent) in [("s2", "codex"), ("s3", "antigravity")] {
+            assert_eq!(kinds(&p.apply(ToProducer::Session(id.into(), json!({ "id": id, "agent": agent, "state": "working" })))), [format!("session:{id}")]);
+        }
+
+        // A reconnect: sessions, then commands, then backlogs.
+        let order = kinds(&p.snapshot());
+        assert_eq!(order.iter().filter(|k| k.starts_with("commands:")).collect::<Vec<_>>(), ["commands:s1"]);
+        let first_commands = order.iter().position(|k| k.starts_with("commands:")).unwrap();
+        assert!(order[..first_commands].iter().all(|k| k.starts_with("session:")));
+        assert!(order[first_commands + 1..].iter().all(|k| k.starts_with("items:")));
+
+        assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1"]);
+        assert!(!p.commands.contains_key("s1"));
+    }
+
+    /// A Claude session's `commands` frame carries the other sessions of its transcript's folder, newest first,
+    /// sent again when that list changes (at the same cadence as the commands); found by its cwd's project folder
+    /// before a hook named its transcript. Other agents get no `resumable`.
+    #[test]
+    fn resumable_sessions_ride_with_the_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut p, path, _) = subagent_home(dir.path());
+        let folder = path.parent().unwrap().to_path_buf();
+        let prompt = |t: &str| json!({ "type": "user", "uuid": "u1", "message": { "content": t } });
+        write_lines(&path, &[prompt("This one")]);
+        write_lines(&folder.join("old.jsonl"), &[prompt("An earlier one")]);
+        write_lines(&folder.join("blank.jsonl"), &[]);
+        let session = json!({ "id": "s1", "paneId": "pane-1", "workspaceId": "w1", "agent": "claude", "state": "working", "pending": null });
+
+        let hook = || ToProducer::Transcript { session_id: "s1".into(), agent: "claude".into(), path: path.clone(), settle: false };
+        p.apply(hook());
+        let frames = p.apply(ToProducer::Session("s1".into(), session.clone()));
+        assert_eq!(kinds(&frames), ["session:s1", "commands:s1", "items:s1"]);
+        let resumable = frames[1]["resumable"].as_array().unwrap();
+        assert_eq!(resumable.len(), 1);
+        assert_eq!((&resumable[0]["id"], &resumable[0]["title"]), (&json!("old"), &json!("An earlier one")));
+        assert!(resumable[0]["updatedAt"].as_u64().unwrap() > 0);
+        assert!(frames[1]["commands"].as_array().unwrap().iter().any(|c| c["name"] == "resume" && c["args"] == "[session]"));
+
+        // Another session in the folder: not before the minute is up, then sent, newest first; then nothing.
+        write_lines(&folder.join("newer.jsonl"), &[prompt("A newer one")]);
+        let f = std::fs::File::options().append(true).open(folder.join("newer.jsonl")).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        assert!(kinds(&p.apply(hook())).iter().all(|k| k != "commands:s1"));
+        let backdate = |p: &mut Producer| p.commands.get_mut("s1").unwrap().read_at = Instant::now().checked_sub(COMMANDS_EVERY).unwrap();
+        backdate(&mut p);
+        let frames = p.apply(hook());
+        assert_eq!(kinds(&frames), ["commands:s1"]);
+        let ids: Vec<&str> = frames[0]["resumable"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["newer", "old"]);
+        backdate(&mut p);
+        assert!(p.apply(hook()).is_empty());
+        // A reconnect sends it again.
+        let snapshot = p.snapshot();
+        let commands = snapshot.iter().find(|f| f["t"] == "commands").unwrap();
+        assert_eq!(commands["resumable"].as_array().unwrap().len(), 2);
+
+        // Announced before any hook: its cwd's project folder.
+        let cwd = "/work/my.app";
+        let by_cwd = dir.path().join(".claude/projects/-work-my-app");
+        std::fs::create_dir_all(&by_cwd).unwrap();
+        write_lines(&by_cwd.join("prev.jsonl"), &[prompt("Before")]);
+        let frames = p.apply(ToProducer::Session("s2".into(), json!({ "id": "s2", "agent": "claude", "cwd": cwd, "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s2", "commands:s2"]);
+        assert_eq!(frames[1]["resumable"][0]["id"], "prev");
+
+        // Antigravity: its conversations of the folder, from its prompt history.
+        let skill = dir.path().join(".gemini/config/skills/fmt/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: fmt\n---\n").unwrap();
+        let agy = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        std::fs::write(agy.join("conversations/c1.db"), b"").unwrap();
+        let line = json!({ "display": "Earlier work", "timestamp": 1, "workspace": cwd, "conversationId": "c1", "type": "prompt" });
+        std::fs::write(agy.join("history.jsonl"), line.to_string()).unwrap();
+        let frames = p.apply(ToProducer::Session("s3".into(), json!({ "id": "s3", "agent": "antigravity", "cwd": cwd, "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s3", "commands:s3"]);
+        assert_eq!(frames[1]["resumable"], json!([{ "id": "c1", "title": "Earlier work", "updatedAt": 1 }]));
+        // Codex: neither.
+        let frames = p.apply(ToProducer::Session("s4".into(), json!({ "id": "s4", "agent": "codex", "cwd": cwd, "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s4"]);
+    }
+
+    /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.
+    #[test]
+    fn wss_against_a_plain_socket_fails_without_a_panic() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let err = connect(&format!("wss://127.0.0.1:{port}/ws/producer"), "t").unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    /// Against a local plain relay: the bearer token, the snapshot in order, a command out and its result back.
+    #[test]
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+    fn a_session_over_a_local_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut auth = None;
+            let mut ws = tungstenite::accept_hdr(stream, |req: &tungstenite::handshake::server::Request, resp| {
+                auth = req.headers().get("authorization").map(|h| h.to_str().unwrap().to_owned());
+                Ok(resp)
+            })
+            .unwrap();
+            let mut got = Vec::new();
+            while got.len() < 3 {
+                if let Message::Text(t) = ws.read().unwrap() {
+                    got.push(serde_json::from_str::<Value>(t.as_str()).unwrap());
+                }
+            }
+            ws.send(Message::text(json!({ "t": "cmd", "id": "k1", "sessionId": "s1", "action": "interrupt" }).to_string())).unwrap();
+            ws.send(Message::text(json!({ "t": "cmd", "id": "k2", "sessionId": "s1", "action": "dance" }).to_string())).unwrap();
+            loop {
+                if let Message::Text(t) = ws.read().unwrap() {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["t"] == "cmdResult" {
+                        got.push(v);
+                        if got.len() == 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            seen_tx.send((auth, got)).unwrap();
+            // Open until the producer has been let go.
+            let _ = done_rx.recv();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, mut erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), format!("ws://127.0.0.1:{port}/ws/producer"), dir.path().into(), keys, rx, etx);
+        p.apply(ToProducer::Hello(messages::hello("d", "Mac", "env-a", "Work", true, &[])));
+        p.apply(ToProducer::Tree(json!({ "t": "tree", "workspaces": [] })));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let ws = connect(&p.url, "tok-123").unwrap();
+        use base64::Engine as _;
+        let token = format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":99999999999}"#));
+        let runner = std::thread::spawn(move || matches!(p.connected(ws, token), Exit::Stop));
+
+        // The window answers the command it is handed.
+        let cmd = futures::executor::block_on(futures::StreamExt::next(&mut erx)).unwrap();
+        let Event::Cmd { env, cmd } = cmd else { panic!("expected a command") };
+        assert_eq!((env.as_str(), cmd.id.as_str(), &cmd.action), ("env-a", "k1", &messages::Action::Interrupt));
+        tx.send(ToProducer::CmdResult(messages::cmd_result("k1", Ok(())))).unwrap();
+
+        let (auth, got) = seen_rx.recv().unwrap();
+        assert_eq!(auth.as_deref(), Some("Bearer tok-123"));
+        let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["hello", "tree", "session", "cmdResult", "cmdResult"]);
+        let results: Vec<(&str, bool)> = got[3..].iter().map(|v| (v["id"].as_str().unwrap(), v["ok"].as_bool().unwrap())).collect();
+        assert!(results.contains(&("k2", false)) && results.contains(&("k1", true)), "{results:?}");
+        drop(tx);
+        assert!(runner.join().unwrap(), "letting go of the producer stops it");
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+}

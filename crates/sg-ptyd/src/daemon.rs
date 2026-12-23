@@ -218,6 +218,19 @@ impl Conn {
         }
     }
 
+    /// Append a protocol frame directly into `self.out` without an intermediate `Vec<u8>`.
+    /// Same bytes as [`proto::frame`]: kind, payload length (u32 LE), payload.
+    fn queue_frame(&mut self, k: u8, payload: &[u8]) {
+        self.out.reserve(5 + payload.len());
+        self.out.push_back(k);
+        self.out.extend((payload.len() as u32).to_le_bytes());
+        self.out.extend(payload);
+        self.queued += (5 + payload.len()) as u64;
+        if self.out.len() > CLIENT_OUT_CAP {
+            self.dead = true;
+        }
+    }
+
     fn queue_with_fd(&mut self, bytes: &[u8]) {
         self.fd_at = Some(self.queued);
         self.queue(bytes);
@@ -225,7 +238,8 @@ impl Conn {
 
     fn flush(&mut self, master: RawFd) {
         while !self.out.is_empty() && !self.dead {
-            let buf = self.out.make_contiguous();
+            // Write directly from the front contiguous slice (O(1), no `make_contiguous()` rotation).
+            let buf = self.out.as_slices().0;
             let res = match self.fd_at {
                 Some(at) if at == self.written => sys::send_with_fd(self.s.as_raw_fd(), buf, master).inspect(|_| self.fd_at = None),
                 Some(at) if at > self.written => (&self.s).write(&buf[..((at - self.written) as usize).min(buf.len())]),
@@ -242,8 +256,13 @@ impl Conn {
                 Err(_) => self.dead = true,
             }
         }
-        if self.out.is_empty() && self.closing {
-            self.dead = true;
+        if self.out.is_empty() {
+            if self.out.capacity() > 256 * 1024 {
+                self.out.shrink_to(64 * 1024);
+            }
+            if self.closing {
+                self.dead = true;
+            }
         }
     }
 }
@@ -257,7 +276,8 @@ pub struct Daemon {
     child_pid: i32,
     ring: Ring,
     conns: Vec<Conn>,
-    to_pty: Vec<u8>,
+    to_pty: VecDeque<u8>,
+    io_buf: Vec<u8>,
     size: Size,
     meta: Meta,
     created_ms: u64,
@@ -317,7 +337,8 @@ impl Daemon {
             child_pid,
             ring: Ring::new(spec.ring_bytes.unwrap_or(crate::DEFAULT_RING_BYTES)),
             conns: Vec::new(),
-            to_pty: Vec::new(),
+            to_pty: VecDeque::new(),
+            io_buf: vec![0u8; 64 * 1024],
             size,
             meta: spec.meta,
             created_ms: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
@@ -330,15 +351,20 @@ impl Daemon {
     }
 
     pub fn run(mut self) -> ! {
+        // Watch the shell PID via kqueue(EVFILT_PROC / NOTE_EXIT) so an idle
+        // daemon sleeps with 0 wakeups/sec instead of polling every 250ms.
+        let mut child_watch = sys::watch_child_exit(self.child_pid);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
         loop {
-            let mut pfds = vec![
-                libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd {
-                    fd: if self.pty_eof { -1 } else { self.master },
-                    events: libc::POLLIN | if self.to_pty.is_empty() { 0 } else { libc::POLLOUT },
-                    revents: 0,
-                },
-            ];
+            pfds.clear();
+            pfds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            pfds.push(libc::pollfd {
+                fd: if self.pty_eof { -1 } else { self.master },
+                events: libc::POLLIN | if self.to_pty.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            });
+            let watch_fd = child_watch.as_ref().map_or(-1, |f| f.as_raw_fd());
+            pfds.push(libc::pollfd { fd: watch_fd, events: if watch_fd >= 0 { libc::POLLIN } else { 0 }, revents: 0 });
             let reading = self.to_pty.len() < PTY_IN_CAP;
             for c in &self.conns {
                 let mut ev = 0;
@@ -350,7 +376,13 @@ impl Daemon {
                 }
                 pfds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
-            let timeout = if self.kill_deadline.is_some() || self.pty_eof { 50 } else { 250 };
+            let timeout = if self.kill_deadline.is_some() || self.pty_eof {
+                50
+            } else if child_watch.is_some() {
+                -1
+            } else {
+                250
+            };
             // select(2) rather than poll(2): macOS has long documented poll as
             // unsupported on devices, and the PTY master is one.
             sys::select_poll(&mut pfds, timeout);
@@ -364,9 +396,13 @@ impl Daemon {
             if pfds[1].revents & libc::POLLOUT != 0 || !self.to_pty.is_empty() {
                 self.write_pty();
             }
-            let n = self.conns.len().min(pfds.len() - 2);
+            if pfds[2].revents != 0 {
+                // Child exited: drop the one-shot kqueue fd so we don't busy-loop if reaping takes a moment.
+                child_watch = None;
+            }
+            let n = self.conns.len().min(pfds.len() - 3);
             for i in 0..n {
-                let re = pfds[i + 2].revents;
+                let re = pfds[i + 3].revents;
                 if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     self.read_conn(i);
                 }
@@ -402,6 +438,7 @@ impl Daemon {
                         continue; // dropped: closes the connection
                     }
                     let _ = s.set_nonblocking(true);
+                    sys::tune_unix_socket(s.as_raw_fd());
                     self.conns.push(Conn::new(s));
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -411,15 +448,14 @@ impl Daemon {
     }
 
     fn read_pty(&mut self) {
-        let mut buf = vec![0u8; 64 * 1024];
         // Bounded per wakeup so clients get served in between.
         for _ in 0..16 {
-            match self.pty.file().read(&mut buf) {
+            let n = match self.pty.file().read(&mut self.io_buf) {
                 Ok(0) => {
                     self.pty_eof = true;
                     break;
                 }
-                Ok(n) => self.on_output(&buf[..n]),
+                Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 // EIO: the slave side is gone (the shell exited).
@@ -427,22 +463,20 @@ impl Daemon {
                     self.pty_eof = true;
                     break;
                 }
-            }
-        }
-    }
-
-    fn on_output(&mut self, bytes: &[u8]) {
-        self.ring.push(bytes);
-        for c in self.conns.iter_mut().filter(|c| c.attached && !c.closing) {
-            for chunk in bytes.chunks(proto::CHUNK) {
-                c.queue(&proto::frame(kind::OUTPUT, chunk));
+            };
+            self.ring.push(&self.io_buf[..n]);
+            for c in self.conns.iter_mut().filter(|c| c.attached && !c.closing) {
+                for chunk in self.io_buf[..n].chunks(proto::CHUNK) {
+                    c.queue_frame(kind::OUTPUT, chunk);
+                }
             }
         }
     }
 
     fn write_pty(&mut self) {
         while !self.to_pty.is_empty() {
-            match self.pty.file().write(&self.to_pty) {
+            let slice = self.to_pty.as_slices().0;
+            match self.pty.file().write(slice) {
                 Ok(0) => break,
                 Ok(n) => {
                     self.to_pty.drain(..n);
@@ -455,22 +489,23 @@ impl Daemon {
                 }
             }
         }
+        if self.to_pty.is_empty() && self.to_pty.capacity() > 64 * 1024 {
+            self.to_pty.shrink_to(16 * 1024);
+        }
     }
 
     fn read_conn(&mut self, i: usize) {
-        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let c = &mut self.conns[i];
-            if c.dead || c.closing {
+            if self.conns[i].dead || self.conns[i].closing {
                 return;
             }
-            match (&c.s).read(&mut buf) {
+            match (&self.conns[i].s).read(&mut self.io_buf) {
                 Ok(0) => {
-                    c.dead = true;
+                    self.conns[i].dead = true;
                     return;
                 }
                 Ok(n) => {
-                    c.dec.push(&buf[..n]);
+                    self.conns[i].dec.push(&self.io_buf[..n]);
                     loop {
                         let next = self.conns[i].dec.next_frame();
                         match next {
@@ -538,7 +573,7 @@ impl Daemon {
         }
         match k {
             kind::ATTACH => self.attach(i),
-            kind::INPUT => self.to_pty.extend_from_slice(p),
+            kind::INPUT => self.to_pty.extend(p),
             kind::RESIZE => {
                 if let Ok(size) = Size::decode(p)
                     && size.cols > 0
@@ -598,9 +633,9 @@ impl Daemon {
         let c = &mut self.conns[i];
         c.queue_with_fd(&proto::attached(self.size, self.child_pid));
         for chunk in replay.chunks(proto::CHUNK) {
-            c.queue(&proto::frame(kind::OUTPUT, chunk));
+            c.queue_frame(kind::OUTPUT, chunk);
         }
-        c.queue(&proto::frame(kind::REPLAY_DONE, &[]));
+        c.queue_frame(kind::REPLAY_DONE, &[]);
         c.attached = true;
         // A full-screen program repaints on SIGWINCH; TIOCSWINSZ with an
         // unchanged size sends none, so ask for it directly.
