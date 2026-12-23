@@ -16,11 +16,11 @@ public func deepLinkSelection(_ url: URL) -> Selection? {
 }
 
 extension RelayTarget {
-    /// `/api/push` (or `/api/push/test`, `/api/push/device`) on the relay, like `fileURL`.
-    public func pushURL(test: Bool = false, device: Bool = false) -> URL? {
+    /// `/api/push` (or `/api/push/test`, `/api/push/device`, `/api/push/mute`) on the relay, like `fileURL`.
+    public func pushURL(test: Bool = false, device: Bool = false, mute: Bool = false) -> URL? {
         guard var c = URLComponents(url: socketURL, resolvingAgainstBaseURL: false) else { return nil }
         c.scheme = c.scheme == "wss" ? "https" : "http"
-        c.path = test ? "/api/push/test" : device ? "/api/push/device" : "/api/push"
+        c.path = test ? "/api/push/test" : device ? "/api/push/device" : mute ? "/api/push/mute" : "/api/push"
         c.query = nil
         return c.url
     }
@@ -46,6 +46,46 @@ public struct NativePushInfo: Decodable, Equatable, Sendable {
     }
 }
 
+/// What the person muted: no push and no notification for these sessions, or for any session of these workspaces;
+/// they still show and count as waiting as usual. Kept by the relay (`/api/push/mute`), so every phone agrees.
+public struct MuteSet: Codable, Equatable, Sendable {
+    public private(set) var workspaces: Set<String> = []
+    public private(set) var sessions: Set<String> = []
+
+    public init() {}
+
+    private static func key(_ producerId: String, _ id: String) -> String { "\(producerId)\n\(id)" }
+
+    public func workspaceMuted(_ producerId: String, _ workspaceId: String) -> Bool { workspaces.contains(Self.key(producerId, workspaceId)) }
+    public func sessionMuted(_ producerId: String, _ sessionId: String) -> Bool { sessions.contains(Self.key(producerId, sessionId)) }
+
+    /// Muted itself or through its workspace.
+    public func muted(_ producerId: String, _ s: Session) -> Bool {
+        sessionMuted(producerId, s.id) || workspaceMuted(producerId, s.workspaceId) || s.parentId.map { sessionMuted(producerId, $0) } == true
+    }
+
+    public mutating func setWorkspace(_ producerId: String, _ workspaceId: String, muted: Bool) {
+        if muted { workspaces.insert(Self.key(producerId, workspaceId)) } else { workspaces.remove(Self.key(producerId, workspaceId)) }
+    }
+
+    public mutating func setSession(_ producerId: String, _ sessionId: String, muted: Bool) {
+        if muted { sessions.insert(Self.key(producerId, sessionId)) } else { sessions.remove(Self.key(producerId, sessionId)) }
+    }
+
+    /// The relay's `mutes`: `{workspaces: [{producerId, workspaceId}], sessions: [{producerId, sessionId}]}`.
+    struct Wire: Decodable {
+        struct W: Decodable { var producerId: String; var workspaceId: String }
+        struct S: Decodable { var producerId: String; var sessionId: String }
+        var workspaces: [W]?
+        var sessions: [S]?
+    }
+
+    init(wire: Wire) {
+        for w in wire.workspaces ?? [] { workspaces.insert(Self.key(w.producerId, w.workspaceId)) }
+        for s in wire.sessions ?? [] { sessions.insert(Self.key(s.producerId, s.sessionId)) }
+    }
+}
+
 /// How the relay would push an alert now.
 public enum PushRoute: String, Decodable, Sendable {
     case native, bark
@@ -59,8 +99,10 @@ public struct PushAnswer: Decodable, Sendable {
     public var route: PushRoute?
     public var error: String?
     public var ok: Bool?
+    /// Nil from a relay from before mutes.
+    public var mutes: MuteSet?
 
-    private enum CodingKeys: String, CodingKey { case bark, native, route, error, ok }
+    private enum CodingKeys: String, CodingKey { case bark, native, route, error, ok, mutes }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         bark = try c.decodeIfPresent(BarkInfo.self, forKey: .bark)
@@ -69,6 +111,7 @@ public struct PushAnswer: Decodable, Sendable {
         route = (try? c.decodeIfPresent(String.self, forKey: .route)).flatMap { $0.flatMap(PushRoute.init(rawValue:)) }
         error = try c.decodeIfPresent(String.self, forKey: .error)
         ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        mutes = (try? c.decodeIfPresent(MuteSet.Wire.self, forKey: .mutes)).flatMap { $0 }.map(MuteSet.init(wire:))
     }
 
     /// Whether the relay pushes this user's alerts some way (the app then leaves background notifications to it).

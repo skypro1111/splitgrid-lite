@@ -85,6 +85,7 @@ struct WindowRow: View {
 struct RecentRow: View {
     let r: RecentSession
     let now: Double
+    var muted = false
 
     var body: some View {
         let s = r.session
@@ -92,7 +93,10 @@ struct RecentRow: View {
             StateDot(state: s.state).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
             AgentIcon(agent: s.agent).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
             VStack(alignment: .leading, spacing: 2) {
-                Text(s.title?.isEmpty == false ? s.title! : "\(agentLabel(s.agent)) session").lineLimit(2)
+                HStack(spacing: 5) {
+                    Text(s.title?.isEmpty == false ? s.title! : "\(agentLabel(s.agent)) session").lineLimit(2)
+                    if muted { MutedMark() }
+                }
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 4)

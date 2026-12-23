@@ -157,8 +157,8 @@ final class AppModel {
     // ── Pushes ──────────────────────────────────────────────────────────────
 
     /// One `/api/push` call; nil on success, else what went wrong in words.
-    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, body: [String: String]? = nil) async -> String? {
-        guard let url = target?.pushURL(test: test, device: device) else { return "Not connected to a relay." }
+    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, mute: Bool = false, body: [String: String]? = nil) async -> String? {
+        guard let url = target?.pushURL(test: test, device: device, mute: mute) else { return "Not connected to a relay." }
         for attempt in 0..<2 {
             guard var req = await signed(url, forceRefresh: attempt > 0) else { return "Sign in again." }
             req.httpMethod = method
@@ -188,6 +188,7 @@ final class AppModel {
                 nativePush = answer.native
                 pushRoute = answer.route
                 settings.relayPushes = answer.relayPushes
+                if let m = answer.mutes { settings.mutes = m }
             }
             return nil
         }
@@ -195,6 +196,39 @@ final class AppModel {
     }
 
     func loadBark() async -> String? { await pushCall("GET") }
+
+    // ── Mutes ───────────────────────────────────────────────────────────────
+
+    /// The session (or its workspace) is muted: no push and no notification, though it still shows and counts.
+    func isMuted(_ producerId: String, _ s: Session) -> Bool { settings.mutes.muted(producerId, s) }
+    func isMuted(workspace producerId: String, _ workspaceId: String) -> Bool { settings.mutes.workspaceMuted(producerId, workspaceId) }
+    func isMuted(session producerId: String, _ sessionId: String) -> Bool { settings.mutes.sessionMuted(producerId, sessionId) }
+
+    /// Mutes or unmutes a workspace at once here, then at the relay; put back if the relay refuses.
+    func setMuted(workspace producerId: String, _ workspaceId: String, _ muted: Bool) {
+        let before = settings.mutes
+        settings.mutes.setWorkspace(producerId, workspaceId, muted: muted)
+        saveMute(kind: "workspace", producerId, workspaceId, muted, before)
+    }
+
+    func setMuted(session producerId: String, _ sessionId: String, _ muted: Bool) {
+        let before = settings.mutes
+        settings.mutes.setSession(producerId, sessionId, muted: muted)
+        saveMute(kind: "session", producerId, sessionId, muted, before)
+    }
+
+    private func saveMute(kind: String, _ producerId: String, _ id: String, _ muted: Bool, _ before: MuteSet) {
+        Task {
+            let body = ["kind": kind, "producerId": producerId, "id": id, "muted": muted ? "true" : "false"]
+            if let error = await pushCall("PUT", mute: true, body: body) {
+                settings.mutes = before
+                muteError = error
+            }
+        }
+    }
+
+    /// Why the last mute didn't take (shown once).
+    var muteError: String?
     func saveBark(key: String, encryptionKey: String) async -> String? {
         await pushCall("PUT", body: ["key": key, "encryptionKey": encryptionKey])
     }
@@ -440,7 +474,7 @@ final class AppModel {
                 let sel = Selection(producerId: pid, sessionId: s.id)
                 // In the background the relay's push says it instead, if it pushes (natively or through Bark); and
                 // nothing while the user is looking at that pane on the Mac.
-                if !(appActive && selection == sel) && s.watched != true && settings.notify && (appActive || !settings.relayPushes) {
+                if !(appActive && selection == sel) && s.watched != true && !isMuted(pid, s) && settings.notify && (appActive || !settings.relayPushes) {
                     let p = view.producers[pid]
                     let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
                     notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)

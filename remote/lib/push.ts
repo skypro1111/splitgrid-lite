@@ -92,13 +92,32 @@ const isDevice = (d: unknown): d is Device => {
   return typeof x?.token === 'string' && TOKEN_RE.test(x.token) && (x.env === 'production' || x.env === 'sandbox') && typeof x.at === 'number';
 };
 
+/** What a user muted in the app: no push for these, though they still show (and count) there as usual. */
+export interface Mutes {
+  workspaces: { producerId: string; workspaceId: string }[];
+  sessions: { producerId: string; sessionId: string }[];
+}
+
+/** Most mutes of each kind per user: the oldest goes for a new one. */
+export const MAX_MUTES = 1000;
+const MUTE_ID_MAX = 512;
+const muteKey = (producerId: string, id: string) => `${producerId}\n${id}`;
+const isMuteId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MUTE_ID_MAX && !v.includes('\n');
+
+/** A user's mutes as kept: `producerId\nid` keys, oldest first. */
+interface MuteSets {
+  workspaces: Set<string>;
+  sessions: Set<string>;
+}
+
 /**
- * Bark settings and native-push devices by user id, in one JSON file (none: kept in memory only). The file is
- * `{users: {<id>: Bark}, devices: {<id>: Device[]}}`; files from before native pushes have no `devices`.
+ * Bark settings, native-push devices and mutes by user id, in one JSON file (none: kept in memory only). The file
+ * is `{users: {<id>: Bark}, devices: {<id>: Device[]}, mutes: {<id>: Mutes}}`; older files lack the later keys.
  */
 export class PushStore {
   private readonly users = new Map<string, BarkConfig>();
   private readonly phones = new Map<string, Device[]>();
+  private readonly muted = new Map<string, MuteSets>();
 
   constructor(
     private readonly file: string | null,
@@ -106,7 +125,7 @@ export class PushStore {
   ) {
     if (!file) return;
     try {
-      const data = JSON.parse(readFileSync(file, 'utf8')) as { users?: Record<string, unknown>; devices?: Record<string, unknown> };
+      const data = JSON.parse(readFileSync(file, 'utf8')) as { users?: Record<string, unknown>; devices?: Record<string, unknown>; mutes?: Record<string, unknown> };
       for (const [id, c] of Object.entries(data.users ?? {})) {
         const r = parseBarkConfig(c);
         if (r.ok) this.users.set(id, r.config);
@@ -114,6 +133,13 @@ export class PushStore {
       for (const [id, list] of Object.entries(data.devices ?? {})) {
         const ok = Array.isArray(list) ? list.filter(isDevice).slice(-MAX_DEVICES) : [];
         if (ok.length) this.phones.set(id, ok);
+      }
+      for (const [id, m] of Object.entries(data.mutes ?? {})) {
+        const x = m as Partial<Mutes> | null;
+        const sets: MuteSets = { workspaces: new Set(), sessions: new Set() };
+        for (const w of Array.isArray(x?.workspaces) ? x.workspaces : []) if (isMuteId(w?.producerId) && isMuteId(w?.workspaceId)) sets.workspaces.add(muteKey(w.producerId, w.workspaceId));
+        for (const v of Array.isArray(x?.sessions) ? x.sessions : []) if (isMuteId(v?.producerId) && isMuteId(v?.sessionId)) sets.sessions.add(muteKey(v.producerId, v.sessionId));
+        if (sets.workspaces.size || sets.sessions.size) this.muted.set(id, sets);
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.log(`push settings unreadable: ${(e as Error).message}`);
@@ -160,6 +186,38 @@ export class PushStore {
     this.save();
   }
 
+  mutes(userId: string): Mutes {
+    const m = this.muted.get(userId);
+    const split = (k: string) => k.split('\n') as [string, string];
+    return {
+      workspaces: [...(m?.workspaces ?? [])].map(split).map(([producerId, workspaceId]) => ({ producerId, workspaceId })),
+      sessions: [...(m?.sessions ?? [])].map(split).map(([producerId, sessionId]) => ({ producerId, sessionId })),
+    };
+  }
+
+  /** Mutes or unmutes one workspace or session; false for ids that can't be one. */
+  setMuted(userId: string, kind: 'workspace' | 'session', producerId: unknown, id: unknown, muted: boolean): boolean {
+    if (!isMuteId(producerId) || !isMuteId(id)) return false;
+    const m = this.muted.get(userId) ?? { workspaces: new Set<string>(), sessions: new Set<string>() };
+    const set = kind === 'workspace' ? m.workspaces : m.sessions;
+    const key = muteKey(producerId, id);
+    set.delete(key);
+    if (muted) {
+      set.add(key);
+      while (set.size > MAX_MUTES) set.delete(set.values().next().value!);
+    }
+    if (m.workspaces.size || m.sessions.size) this.muted.set(userId, m);
+    else this.muted.delete(userId);
+    this.save();
+    return true;
+  }
+
+  /** The session, or its workspace, is muted. */
+  isMuted(userId: string, producerId: string, workspaceId: string, sessionId: string): boolean {
+    const m = this.muted.get(userId);
+    return !!m && (m.sessions.has(muteKey(producerId, sessionId)) || m.workspaces.has(muteKey(producerId, workspaceId)));
+  }
+
   private forget(token: string) {
     for (const [id, list] of this.phones) {
       if (list.some((d) => d.token === token)) this.setDevices(id, list.filter((d) => d.token !== token));
@@ -175,7 +233,9 @@ export class PushStore {
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ users: Object.fromEntries(this.users), devices: Object.fromEntries(this.phones) }), { mode: 0o600 });
+    const mutes = Object.fromEntries([...this.muted.keys()].map((id) => [id, this.mutes(id)]));
+    const data = { users: Object.fromEntries(this.users), devices: Object.fromEntries(this.phones), ...(this.muted.size ? { mutes } : {}) };
+    writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
 }

@@ -199,6 +199,12 @@ struct ChatBody: View {
                 }
                 .accessibilityElement(children: .combine)
             }
+            if !isSub {
+                ToolbarItem(placement: .topBarTrailing) {
+                    let muted = model.isMuted(session: producer.producerId, session.id)
+                    MuteButton(muted: muted, what: "session") { model.setMuted(session: producer.producerId, session.id, !muted) }
+                }
+            }
             if !isSub && canControl {
                 ToolbarItem(placement: .topBarTrailing) {
                     ClosePaneButton { model.closePane(sel, paneId: session.paneId) }.id(session.id)

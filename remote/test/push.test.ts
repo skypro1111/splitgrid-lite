@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { alertText, BODY_MAX, sessionAlert, sessionLink } from '../lib/alerts';
 import type { Session } from '../lib/protocol';
-import { barkInfo, barkRequest, parseBarkConfig, parseBarkKey, PushStore, Pusher } from '../lib/push';
+import { barkInfo, barkRequest, MAX_MUTES, parseBarkConfig, parseBarkKey, PushStore, Pusher } from '../lib/push';
 
 const sess = (over: Partial<Session> = {}): Session => ({
   id: 's1',
@@ -106,6 +106,38 @@ describe('Bark settings', () => {
     expect(b.get('user_a')).toEqual({ key: KEY });
     expect(b.get('user_b')).toBeUndefined();
     expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).users)).toEqual(['user_a']);
+  });
+});
+
+describe('mutes', () => {
+  it('mutes a workspace or a session per user, kept across restarts', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'push-')), 'push.json');
+    const a = new PushStore(file);
+    expect(a.setMuted('user_a', 'workspace', 'dev:env', 'w1', true)).toBe(true);
+    expect(a.setMuted('user_a', 'session', 'dev:env', 's9', true)).toBe(true);
+    expect(a.isMuted('user_a', 'dev:env', 'w1', 's1')).toBe(true);
+    expect(a.isMuted('user_a', 'dev:env', 'w2', 's9')).toBe(true);
+    expect(a.isMuted('user_a', 'dev:env', 'w2', 's1')).toBe(false);
+    expect(a.isMuted('user_a', 'other:env', 'w1', 's9'), 'another window').toBe(false);
+    expect(a.isMuted('user_b', 'dev:env', 'w1', 's9'), 'another user').toBe(false);
+    const b = new PushStore(file);
+    expect(b.mutes('user_a')).toEqual({ workspaces: [{ producerId: 'dev:env', workspaceId: 'w1' }], sessions: [{ producerId: 'dev:env', sessionId: 's9' }] });
+    b.setMuted('user_a', 'workspace', 'dev:env', 'w1', false);
+    b.setMuted('user_a', 'session', 'dev:env', 's9', false);
+    expect(new PushStore(file).mutes('user_a')).toEqual({ workspaces: [], sessions: [] });
+    expect(JSON.parse(readFileSync(file, 'utf8')).mutes).toBeUndefined();
+  });
+
+  it('refuses ids that cannot be one and keeps at most MAX_MUTES of a kind', () => {
+    const s = new PushStore(null);
+    expect(s.setMuted('u', 'session', '', 's', true)).toBe(false);
+    expect(s.setMuted('u', 'session', 'p', 'a\nb', true)).toBe(false);
+    expect(s.setMuted('u', 'session', 'p', 'x'.repeat(513), true)).toBe(false);
+    expect(s.setMuted('u', 'session', 'p', 42, true)).toBe(false);
+    for (let i = 0; i <= MAX_MUTES; i++) s.setMuted('u', 'session', 'p', `s${i}`, true);
+    expect(s.mutes('u').sessions).toHaveLength(MAX_MUTES);
+    expect(s.isMuted('u', 'p', 'w', 's0'), 'the oldest went').toBe(false);
+    expect(s.isMuted('u', 'p', 'w', `s${MAX_MUTES}`)).toBe(true);
   });
 });
 

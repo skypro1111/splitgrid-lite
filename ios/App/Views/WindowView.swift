@@ -68,7 +68,9 @@ struct WindowView: View {
             Section("Workspaces") {
                 ForEach(shown) { w in
                     VStack(alignment: .leading, spacing: 6) {
-                        NavigationLink(value: Route.workspace(producerId: producerId, workspaceId: w.id)) { WorkspaceRow(w: w) }
+                        let muted = model.isMuted(workspace: producerId, w.id)
+                        NavigationLink(value: Route.workspace(producerId: producerId, workspaceId: w.id)) { WorkspaceRow(w: w, muted: muted) }
+                            .muteActions(muted: muted) { model.setMuted(workspace: producerId, w.id, !muted) }
                         WsCmdLine(tracked: tracked[w.id]) { tracked[w.id] = nil }
                         if let sp = model.spawnStatus(producerId: producerId, workspaceId: w.id) {
                             SpawnLine(launcher: sp.launcher, status: sp.status) { model.dismissSpawn(spawnKey(producerId, w.id)) }
@@ -143,6 +145,7 @@ struct WindowView: View {
 
 struct WorkspaceRow: View {
     let w: WorkspaceNode
+    var muted = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -153,6 +156,7 @@ struct WorkspaceRow: View {
                 HStack(spacing: 6) {
                     Text(w.name.isEmpty ? "Workspace" : w.name).font(.body.weight(.medium))
                     if w.active { Tag(text: "active", color: .accentColor) }
+                    if muted { MutedMark() }
                 }
                 if let cwd = w.cwd {
                     Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)

@@ -17,6 +17,8 @@ final class AppSettings {
     var relayPushes: Bool { didSet { defaults.set(relayPushes, forKey: "relayPushes") } }
     /// Light, dark or as the system is; dark until the person picks another.
     var appearance: Appearance { didSet { defaults.set(appearance.rawValue, forKey: "appearance") } }
+    /// The relay's mutes as last seen, for the app's own notifications while it can't ask.
+    var mutes: MuteSet { didSet { defaults.set(try? JSONEncoder().encode(mutes), forKey: "mutes") } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -25,6 +27,7 @@ final class AppSettings {
         notify = defaults.object(forKey: "notify") == nil ? true : defaults.bool(forKey: "notify")
         relayPushes = defaults.object(forKey: "relayPushes") == nil ? defaults.bool(forKey: "barkOn") : defaults.bool(forKey: "relayPushes")
         appearance = defaults.string(forKey: "appearance").flatMap(Appearance.init(rawValue:)) ?? .dark
+        mutes = defaults.data(forKey: "mutes").flatMap { try? JSONDecoder().decode(MuteSet.self, from: $0) } ?? MuteSet()
     }
 }
 

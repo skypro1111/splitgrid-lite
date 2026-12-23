@@ -51,6 +51,10 @@ struct WorkspaceView: View {
         .sgScreen()
         .navigationTitle(label)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                let muted = model.isMuted(workspace: producerId, w.id)
+                MuteButton(muted: muted, what: "workspace") { model.setMuted(workspace: producerId, w.id, !muted) }
+            }
             if !launchers.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -146,6 +150,7 @@ struct PaneSection: View {
 }
 
 struct SessionBlock: View {
+    @Environment(AppModel.self) private var model
     let producerId: String
     let s: Session
     let subs: [Session]?
@@ -154,8 +159,9 @@ struct SessionBlock: View {
 
     var body: some View {
         NavigationLink(value: Route.session(Selection(producerId: producerId, sessionId: s.id))) {
-            SessionRow(s: s, sub: false, now: now)
+            SessionRow(s: s, sub: false, now: now, muted: model.isMuted(producerId, s))
         }
+        .muteActions(muted: model.isMuted(session: producerId, s.id)) { model.setMuted(session: producerId, s.id, !model.isMuted(session: producerId, s.id)) }
         if let subs, !subs.isEmpty {
             let split = splitSubs(subs, parent: s)
             ForEach(split.running) { x in subRow(x) }
@@ -183,6 +189,7 @@ struct SessionRow: View {
     let s: Session
     let sub: Bool
     let now: Double
+    var muted = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -194,6 +201,7 @@ struct SessionRow: View {
                     Text(s.title?.isEmpty == false ? s.title! : (sub ? "Subagent" : "\(agentLabel(s.agent)) session"))
                         .font(sub ? .subheadline : .body)
                         .lineLimit(2)
+                    if muted && !sub { MutedMark() }
                 }
                 Text(subtitle)
                     .lineLimit(2)

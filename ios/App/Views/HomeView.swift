@@ -10,7 +10,10 @@ struct HomeView: View {
         List {
             ForEach(recent) { r in
                 NavigationLink(value: Route.session(Selection(producerId: r.producerId, sessionId: r.session.id))) {
-                    RecentRow(r: r, now: model.now.timeIntervalSince1970 * 1000)
+                    RecentRow(r: r, now: model.now.timeIntervalSince1970 * 1000, muted: model.isMuted(r.producerId, r.session))
+                }
+                .muteActions(muted: model.isMuted(session: r.producerId, r.session.id)) {
+                    model.setMuted(session: r.producerId, r.session.id, !model.isMuted(session: r.producerId, r.session.id))
                 }
             }
         }

@@ -63,3 +63,25 @@ import Testing
         #expect(bad.error == "Paste the key")
     }
 }
+
+@Suite struct MuteSetTests {
+    @Test func readsTheRelaysMutesAndMatchesSessionsAndWorkspaces() throws {
+        let json = #"{"route":"native","mutes":{"workspaces":[{"producerId":"d:e","workspaceId":"w1"}],"sessions":[{"producerId":"d:e","sessionId":"s9"}]}}"#
+        let m = try #require(try JSONDecoder().decode(PushAnswer.self, from: Data(json.utf8)).mutes)
+        #expect(m.muted("d:e", Session(id: "s1", paneId: "p", workspaceId: "w1")), "through its workspace")
+        #expect(m.muted("d:e", Session(id: "s9", paneId: "p", workspaceId: "w2")))
+        #expect(m.muted("d:e", Session(id: "s9/a1", paneId: "p", workspaceId: "w2", parentId: "s9")), "a subagent of a muted session")
+        #expect(!m.muted("d:e", Session(id: "s1", paneId: "p", workspaceId: "w2")))
+        #expect(!m.muted("x:y", Session(id: "s9", paneId: "p", workspaceId: "w1")), "another window")
+        #expect(try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"route":null}"#.utf8)).mutes == nil, "an older relay")
+    }
+
+    @Test func togglesAndRoundTrips() throws {
+        var m = MuteSet()
+        m.setWorkspace("d:e", "w1", muted: true)
+        m.setSession("d:e", "s1", muted: true)
+        m.setSession("d:e", "s1", muted: false)
+        #expect(m.workspaceMuted("d:e", "w1") && !m.sessionMuted("d:e", "s1"))
+        #expect(try JSONDecoder().decode(MuteSet.self, from: JSONEncoder().encode(m)) == m)
+    }
+}

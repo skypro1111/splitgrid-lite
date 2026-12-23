@@ -421,6 +421,8 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
   one of the shown workspace and the Mac had keyboard or mouse input in the last 30 s (the same rule keeps the Mac's
   own banner back; an alert from any other pane, or after 30 s away, is shown). The app shows no notification of its
   own for a `watched` session either. A change of `watched` alone keeps the session's `updatedAt`.
+  Nor for a session the person muted in the app, or one of a muted workspace (`PUT /api/push/mute`, below): it
+  still shows and counts as waiting there, and the app shows no notification of its own for it.
 - **What.** Title: the agent and what happened (`Claude Code · Permission needed`); subtitle: `window › workspace`;
   body: the session's title, then the command asked for, the question with its options, or (waiting, finished)
   the agent's last message as plain text, up to 1200 characters. Sent 2 s after the `session` frame, so that
@@ -435,7 +437,9 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
   only Bark's own server); `DELETE` removes it. `PUT /api/push/device {token, env}` registers the phone (`token`:
   the APNs device token in hex; `env`: `production` or `sandbox`, as the app's signing says), and `DELETE
   /api/push/device {token}` removes it (the app signs out). A token belongs to the user who registered it last; up
-  to 10 phones per user. `POST /api/push/test {via?}` sends a test push the way alerts would go (or `via`
+  to 10 phones per user. `PUT /api/push/mute {kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one (at most 1000 of
+  each kind per user, the oldest dropped); every answer carries `mutes: {workspaces: [{producerId, workspaceId}],
+  sessions: [{producerId, sessionId}]}`. `POST /api/push/test {via?}` sends a test push the way alerts would go (or `via`
   `native` / `bark`): 502 with the refusal if none took it, 409 if nothing is set up. Kept per user in
   `$DATA_DIR/push.json` (mode 600); without `DATA_DIR`, in memory only.
 - **APNs.** HTTP/2 to `api.push.apple.com` or `api.sandbox.push.apple.com` with an ES256 provider token from the

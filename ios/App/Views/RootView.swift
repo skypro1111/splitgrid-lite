@@ -73,6 +73,11 @@ struct MainTabs: View {
                 SettingsView(inSheet: false)
             }
         }
+        .alert("Couldn't change the mute", isPresented: Binding(get: { model.muteError != nil }, set: { if !$0 { model.muteError = nil } })) {
+            Button("OK") { model.muteError = nil }
+        } message: {
+            Text(model.muteError ?? "")
+        }
         .onChange(of: model.homePath) { _, _ in model.pathChanged() }
         .onChange(of: model.devicesPath) { _, _ in model.pathChanged() }
         .onChange(of: model.tab) { _, _ in model.pathChanged() }

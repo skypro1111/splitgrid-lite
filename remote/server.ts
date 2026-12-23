@@ -51,7 +51,8 @@ const relay = new Relay({
   onAlert: (userId, a) =>
     void setTimeout(() => {
       const ctx = a.context();
-      if (ctx) void pusher.notify(userId, alertText(a.alert, ctx, a.producerId));
+      // Muted in the app (the session or its workspace): it still shows there, only the push is left out.
+      if (ctx && !pusher.store.isMuted(userId, a.producerId, ctx.session.workspaceId, ctx.session.id)) void pusher.notify(userId, alertText(a.alert, ctx, a.producerId));
     }, ALERT_DELAY_MS),
 });
 const notifyIcon = readFileSync(join(import.meta.dirname, 'assets', 'notify-icon.png'));
@@ -185,6 +186,7 @@ async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
  * GET tells what is set (never Bark's keys), PUT `{key, encryptionKey?}` sets Bark, DELETE removes it.
  * PUT `/api/push/device` `{token, env}` registers the phone for native pushes, DELETE `{token}` removes it.
  * POST `/api/push/test` `{via?}` sends a test push now, the way alerts would go (or `via` native or bark).
+ * PUT `/api/push/mute` `{kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one.
  */
 async function servePush(req: IncomingMessage, res: ServerResponse, path: string) {
   const send = (status: number, body: unknown) => {
@@ -199,6 +201,7 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
     bark: barkInfo(store.get(userId)),
     native: { available: !!pusher.apns, devices: store.devices(userId).length },
     route: pusher.route(userId),
+    mutes: store.mutes(userId),
   });
   const body = async (): Promise<Record<string, unknown> | null> => {
     try {
@@ -233,6 +236,15 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
       r = await pusher.send(c, t);
     } else return answer(409, 'Pushes are not set up');
     return r.ok ? send(200, { ok: true, via, ...state() }) : answer(502, r.error);
+  }
+  if (path === '/api/push/mute') {
+    if (req.method !== 'PUT') return answer(405, 'PUT only');
+    const b = await body();
+    if (!b) return;
+    if (b.kind !== 'workspace' && b.kind !== 'session') return answer(400, 'kind: workspace or session');
+    const muted = b.muted === true || b.muted === 'true';
+    if (!store.setMuted(userId, b.kind, b.producerId, b.id, muted)) return answer(400, 'producerId and id: the ids to mute');
+    return send(200, state());
   }
   if (path === '/api/push/device') {
     if (req.method !== 'PUT' && req.method !== 'DELETE') return answer(405, 'PUT or DELETE');
@@ -269,7 +281,7 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
 
 const server = createServer((req, res) => {
   const path = (req.url ?? '').split('?')[0];
-  if (path === '/api/push' || path === '/api/push/test' || path === '/api/push/device') {
+  if (path === '/api/push' || path === '/api/push/test' || path === '/api/push/device' || path === '/api/push/mute') {
     servePush(req, res, path).catch((e) => {
       console.error('[remote] push settings failed', e);
       if (!res.headersSent) res.writeHead(500);

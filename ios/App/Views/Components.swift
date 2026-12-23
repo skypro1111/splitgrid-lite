@@ -156,3 +156,36 @@ struct StatusLine: View {
         }
     }
 }
+
+/// A muted session or workspace (no push, no notification; it still shows and counts).
+struct MutedMark: View {
+    var body: some View {
+        Image(systemName: "bell.slash.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Muted")
+    }
+}
+
+extension View {
+    /// Mute / Unmute on a row: a swipe from the leading edge and the long-press menu.
+    func muteActions(muted: Bool, _ toggle: @escaping () -> Void) -> some View {
+        swipeActions(edge: .leading) {
+            Button(muted ? "Unmute" : "Mute", systemImage: muted ? "bell" : "bell.slash", action: toggle).tint(.indigo)
+        }
+        .contextMenu {
+            Button(muted ? "Unmute notifications" : "Mute notifications", systemImage: muted ? "bell" : "bell.slash", action: toggle)
+        }
+    }
+}
+
+/// The toolbar's bell: mutes or unmutes notifications for this screen's workspace or session.
+struct MuteButton: View {
+    let muted: Bool
+    let what: String
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            Label(muted ? "Unmute \(what)" : "Mute \(what)", systemImage: muted ? "bell.slash" : "bell")
+        }
+        .accessibilityHint(muted ? "Notifications come again." : "No notifications from it; it still shows here.")
+    }
+}
