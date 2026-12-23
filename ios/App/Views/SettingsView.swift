@@ -8,6 +8,8 @@ struct SettingsView: View {
     var inSheet = true
     @State private var relayURL = ""
     @State private var devMode = false
+    /// The agent commands as typed, by agent; saved by Save.
+    @State private var commands: [String: String] = [:]
     @State private var confirmSignOut = false
 
     private var urlError: String? {
@@ -19,7 +21,9 @@ struct SettingsView: View {
         }
     }
 
-    private var changed: Bool { relayURL != model.settings.relayURL || devMode != model.settings.devMode }
+    private var relayChanged: Bool { relayURL != model.settings.relayURL || devMode != model.settings.devMode }
+    private var commandsChanged: Bool { cleanAgentCommands(commands) != model.settings.agentCommands }
+    private var canSave: Bool { (relayChanged || commandsChanged) && (!relayChanged || urlError == nil) }
 
     var body: some View {
         @Bindable var settings = model.settings
@@ -57,7 +61,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                 }
-                AgentCommandsSection()
+                AgentCommandsSection(commands: $commands)
                 NotifySection()
                 if model.pushRoute != .native { BarkSection() }
                 Section("About") {
@@ -75,12 +79,15 @@ struct SettingsView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        commands = cleanAgentCommands(commands)
+                        if commandsChanged { model.settings.agentCommands = commands }
                         Task {
-                            await model.applySettings(relayURL: relayURL.trimmingCharacters(in: .whitespacesAndNewlines), devMode: devMode)
+                            // It reconnects: only for a change of the relay.
+                            if relayChanged { await model.applySettings(relayURL: relayURL.trimmingCharacters(in: .whitespacesAndNewlines), devMode: devMode) }
                             if inSheet { dismiss() }
                         }
                     }
-                    .disabled(!changed || urlError != nil)
+                    .disabled(!canSave)
                 }
             }
             .confirmationDialog("Sign out of SplitGrid Remote?", isPresented: $confirmSignOut, titleVisibility: .visible) {
@@ -94,6 +101,7 @@ struct SettingsView: View {
             .onAppear {
                 relayURL = model.settings.relayURL
                 devMode = model.settings.devMode
+                commands = model.settings.agentCommands
             }
         }
     }
@@ -206,30 +214,32 @@ private struct BarkSection: View {
     }
 }
 
-/// Which command "New agent" starts each agent with, from those the windows offer (their wrappers included).
-struct AgentCommandsSection: View {
+/// The command "New agent" starts each agent with, typed; saved by the screen's Save.
+private struct AgentCommandsSection: View {
     @Environment(AppModel.self) private var model
+    @Binding var commands: [String: String]
 
     var body: some View {
-        let choices = agentCommandChoices(model.view.producers.values.sorted { $0.producerId < $1.producerId }.flatMap { $0.launchers ?? [] })
-        if !choices.isEmpty {
-            @Bindable var settings = model.settings
-            Section {
-                ForEach(choices, id: \.agent) { c in
-                    // Unset: the agent's own command, or its first wrapper where the windows lack it (as "New agent").
-                    let fallback = c.cmds.first ?? defaultCommand(c.agent)
-                    Picker(agentLabel(c.agent), selection: Binding(
-                        get: { settings.agentCommands[c.agent] ?? fallback },
-                        set: { v in settings.agentCommands[c.agent] = v == fallback ? nil : v })) {
-                        ForEach(c.cmds, id: \.self) { Text($0).tag($0) }
-                        if let v = settings.agentCommands[c.agent], !c.cmds.contains(v) { Text(v).tag(v) }
-                    }
+        let launchers = model.view.producers.values.flatMap { $0.launchers ?? [] }
+        Section {
+            ForEach(commandAgents(launchers), id: \.self) { agent in
+                LabeledContent(agentLabel(agent)) {
+                    TextField(defaultCommand(agent), text: Binding(get: { commands[agent] ?? "" }, set: { commands[agent] = $0 }))
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .font(.body.monospaced())
                 }
-            } header: {
-                Text("Agent commands")
-            } footer: {
-                Text("What \"New agent\" types to start each agent: its own command, or one of your wrappers (aliases and functions from your shell startup files). A window without the chosen one uses the agent's own.")
+                if !launchers.isEmpty, let cmd = cleanAgentCommands(commands)[agent], !offersCommand(launchers, agent: agent, cmd: cmd) {
+                    Text("No open window offers \(cmd) for \(agentLabel(agent)), so its default is used. Add it on the Mac: Settings → Remote → Launch commands.")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
             }
+        } header: {
+            Text("Agent commands")
+        } footer: {
+            Text("What \"New agent\" types to start each agent: its own command, or one of your wrappers (aliases and functions from your shell startup files). Empty: the agent's own.")
         }
     }
 }

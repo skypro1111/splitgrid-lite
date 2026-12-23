@@ -169,8 +169,9 @@ public func agentLabel(_ a: String) -> String {
 public func defaultCommand(_ agent: String) -> String { agent == "antigravity" ? "agy" : agent }
 
 /// The window's launchers as the app offers them: one per agent (Claude Code, Antigravity, Codex, then others in
-/// the window's order), started with `chosen[agent]` when the window has that command, else the agent's own
-/// command ([`defaultCommand`]), else its first wrapper; then the launchers of no known agent, as they are.
+/// the window's order), started with `chosen[agent]` when the window has that command (for this agent or for none
+/// it knows), else the agent's own command ([`defaultCommand`]), else its first wrapper; then the other launchers of
+/// no known agent, as they are.
 public func agentLaunchers(_ launchers: [Launcher], chosen: [String: String]) -> [Launcher] {
     var groups: [String: [Launcher]] = [:]
     var order: [String] = []
@@ -181,24 +182,31 @@ public func agentLaunchers(_ launchers: [Launcher], chosen: [String: String]) ->
     }
     let known = ["claude", "antigravity", "codex"]
     order = known.filter { groups[$0] != nil } + order.filter { !known.contains($0) }
+    var rest = launchers.filter { $0.agent == nil }
     let picked: [Launcher] = order.compactMap { a in
         let g = groups[a] ?? []
-        return g.first { $0.cmd == chosen[a] } ?? g.first { $0.cmd == defaultCommand(a) } ?? g.first
+        if let own = g.first(where: { $0.cmd == chosen[a] }) { return own }
+        if let i = rest.firstIndex(where: { $0.cmd == chosen[a] }) { return Launcher(cmd: rest.remove(at: i).cmd, agent: a) }
+        return g.first { $0.cmd == defaultCommand(a) } ?? g.first
     }
-    return picked + launchers.filter { $0.agent == nil }
+    return picked + rest
 }
 
-/// Every command of each agent across `launchers` (several windows'), the agent's own command first, for Settings.
-public func agentCommandChoices(_ launchers: [Launcher]) -> [(agent: String, cmds: [String])] {
-    var by: [String: [String]] = [:]
-    for l in launchers {
-        guard let a = l.agent, !(by[a]?.contains(l.cmd) ?? false) else { continue }
-        by[a, default: []].append(l.cmd)
+/// The commands typed in Settings as they are saved: trimmed; an empty one, or the agent's own command, is not set.
+public func cleanAgentCommands(_ typed: [String: String]) -> [String: String] {
+    typed.reduce(into: [:]) { out, e in
+        let cmd = e.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cmd.isEmpty, cmd != defaultCommand(e.key) { out[e.key] = cmd }
     }
+}
+
+/// Whether any of `launchers` can start `agent` with `cmd`: a window types only the commands it offers.
+public func offersCommand(_ launchers: [Launcher], agent: String, cmd: String) -> Bool {
+    launchers.contains { $0.cmd == cmd && ($0.agent == nil || $0.agent == agent) }
+}
+
+/// The agents Settings has a command field for: the known ones, then any other in `launchers` by name.
+public func commandAgents(_ launchers: [Launcher]) -> [String] {
     let known = ["claude", "antigravity", "codex"]
-    let agents = known.filter { by[$0] != nil } + by.keys.filter { !known.contains($0) }.sorted()
-    return agents.map { a in
-        let cmds = by[a] ?? []
-        return (a, cmds.filter { $0 == defaultCommand(a) } + cmds.filter { $0 != defaultCommand(a) }.sorted())
-    }
+    return known + Set(launchers.compactMap(\.agent)).subtracting(known).sorted()
 }

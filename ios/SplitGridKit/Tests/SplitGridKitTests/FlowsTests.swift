@@ -242,10 +242,21 @@ import Testing
         #expect(agentLaunchers(only, chosen: ["claude": "ccc"]).map(\.cmd) == ["claude", "ggg"])
     }
 
-    @Test func settingsListEachAgentsCommands() {
-        let c = agentCommandChoices(ls + [Launcher(cmd: "ccc", agent: "claude")])
-        #expect(c.map(\.agent) == ["claude", "antigravity", "codex"])
-        #expect(c[0].cmds == ["claude", "ccc", "ссс"])
-        #expect(c[1].cmds == ["agy", "ggg", "ппп"])
+    @Test func aChosenCommandOfNoKnownAgentStartsTheAgent() {
+        let r = agentLaunchers(ls, chosen: ["claude": "mytool"])
+        #expect(r.map(\.cmd) == ["mytool", "agy", "codex"])
+        #expect(r[0].agent == "claude")
+        // Another agent's wrapper doesn't.
+        #expect(agentLaunchers(ls, chosen: ["claude": "ggg"]).map(\.cmd) == ["claude", "agy", "codex", "mytool"])
+    }
+
+    @Test func typedCommands() {
+        #expect(cleanAgentCommands(["claude": " ccc ", "antigravity": "agy", "codex": "  "]) == ["claude": "ccc"])
+        #expect(offersCommand(ls, agent: "claude", cmd: "ccc"))
+        #expect(offersCommand(ls, agent: "claude", cmd: "mytool"))
+        #expect(!offersCommand(ls, agent: "claude", cmd: "ggg"))
+        #expect(!offersCommand(ls, agent: "claude", cmd: "nope"))
+        #expect(commandAgents([]) == ["claude", "antigravity", "codex"])
+        #expect(commandAgents(ls + [Launcher(cmd: "oc", agent: "opencode")]) == ["claude", "antigravity", "codex", "opencode"])
     }
 }
