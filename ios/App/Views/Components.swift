@@ -189,3 +189,57 @@ struct MuteButton: View {
         .accessibilityHint(muted ? "Notifications come again." : "No notifications from it; it still shows here.")
     }
 }
+
+/// While on screen, a tap anywhere in its window outside a text field ends editing (hides the keyboard). The tap
+/// still reaches what it landed on, and a tap into another field just moves the focus there.
+struct KeyboardDismissOnTap: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> Host {
+        let v = Host()
+        v.coordinator = context.coordinator
+        v.isUserInteractionEnabled = false
+        return v
+    }
+    func updateUIView(_ uiView: Host, context: Context) {}
+    static func dismantleUIView(_ uiView: Host, coordinator: Coordinator) { coordinator.detach() }
+
+    final class Host: UIView {
+        weak var coordinator: Coordinator?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { coordinator?.attach(to: window) } else { coordinator?.detach() }
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var tap: UITapGestureRecognizer?
+
+        func attach(to window: UIWindow) {
+            guard tap?.view !== window else { return }
+            detach()
+            let t = UITapGestureRecognizer(target: self, action: #selector(tapped))
+            t.cancelsTouchesInView = false
+            t.delegate = self
+            window.addGestureRecognizer(t)
+            tap = t
+        }
+
+        func detach() {
+            if let t = tap { t.view?.removeGestureRecognizer(t) }
+            tap = nil
+        }
+
+        @objc private func tapped(_ t: UITapGestureRecognizer) { t.view?.endEditing(true) }
+
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var v = touch.view
+            while let cur = v {
+                if cur is UITextField || cur is UITextView { return false }
+                v = cur.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    }
+}

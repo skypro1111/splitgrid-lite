@@ -69,6 +69,8 @@ struct SettingsView: View {
                     LabeledContent("Protocol", value: "v1")
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
+            .background(KeyboardDismissOnTap())
             .tabBarOnScroll(when: !inSheet)
             .sgScreen()
             .navigationTitle("Settings")
