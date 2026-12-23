@@ -10,7 +10,8 @@ settings:
     SWIFT_VERSION: "6.0"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.0"
+    # The App Store version; scripts/archive-appstore.sh sets the build number (each upload needs a higher one).
+    MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
 packages:
   SplitGridKit:
@@ -39,11 +40,16 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: SplitGrid
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
-        # Dark only, in SplitGrid's colors (Assets: Background, Surface, AccentColor), as Lite and splitgrid.dev.
+        # SplitGrid's colors (Assets: Background, Surface, AccentColor), as Lite and splitgrid.dev; dark unless
+        # Settings picks light or the system's.
         UILaunchScreen:
           UIColorName: Background
         UIApplicationSupportsIndirectInputEvents: true
+        # Only HTTPS/TLS (exempt from US export rules): App Store Connect then asks nothing about encryption.
+        ITSAppUsesNonExemptEncryption: false
         # splitgrid://session?producer=…&session=…, the link a Bark push opens (it only navigates).
         CFBundleURLTypes:
           - CFBundleURLName: dev.splitgrid.remote
