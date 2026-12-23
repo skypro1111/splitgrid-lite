@@ -18,6 +18,8 @@ final class AppSettings {
     /// Light, dark or as the system is; dark until the person picks another.
     var appearance: Appearance { didSet { defaults.set(appearance.rawValue, forKey: "appearance") } }
     /// The relay's mutes as last seen, for the app's own notifications while it can't ask.
+    /// The command each agent is started with from "New agent" (by protocol agent name); none set: its own.
+    var agentCommands: [String: String] { didSet { defaults.set(agentCommands, forKey: "agentCommands") } }
     var mutes: MuteSet { didSet { defaults.set(try? JSONEncoder().encode(mutes), forKey: "mutes") } }
 
     init(defaults: UserDefaults = .standard) {
@@ -27,6 +29,7 @@ final class AppSettings {
         notify = defaults.object(forKey: "notify") == nil ? true : defaults.bool(forKey: "notify")
         relayPushes = defaults.object(forKey: "relayPushes") == nil ? defaults.bool(forKey: "barkOn") : defaults.bool(forKey: "relayPushes")
         appearance = defaults.string(forKey: "appearance").flatMap(Appearance.init(rawValue:)) ?? .dark
+        agentCommands = defaults.dictionary(forKey: "agentCommands") as? [String: String] ?? [:]
         mutes = defaults.data(forKey: "mutes").flatMap { try? JSONDecoder().decode(MuteSet.self, from: $0) } ?? MuteSet()
     }
 }

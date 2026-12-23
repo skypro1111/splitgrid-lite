@@ -57,6 +57,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                 }
+                AgentCommandsSection()
                 NotifySection()
                 if model.pushRoute != .native { BarkSection() }
                 Section("About") {
@@ -201,6 +202,34 @@ private struct BarkSection: View {
             let (text, error) = await call()
             busy = false
             message = (text, error)
+        }
+    }
+}
+
+/// Which command "New agent" starts each agent with, from those the windows offer (their wrappers included).
+struct AgentCommandsSection: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let choices = agentCommandChoices(model.view.producers.values.sorted { $0.producerId < $1.producerId }.flatMap { $0.launchers ?? [] })
+        if !choices.isEmpty {
+            @Bindable var settings = model.settings
+            Section {
+                ForEach(choices, id: \.agent) { c in
+                    // Unset: the agent's own command, or its first wrapper where the windows lack it (as "New agent").
+                    let fallback = c.cmds.first ?? defaultCommand(c.agent)
+                    Picker(agentLabel(c.agent), selection: Binding(
+                        get: { settings.agentCommands[c.agent] ?? fallback },
+                        set: { v in settings.agentCommands[c.agent] = v == fallback ? nil : v })) {
+                        ForEach(c.cmds, id: \.self) { Text($0).tag($0) }
+                        if let v = settings.agentCommands[c.agent], !c.cmds.contains(v) { Text(v).tag(v) }
+                    }
+                }
+            } header: {
+                Text("Agent commands")
+            } footer: {
+                Text("What \"New agent\" types to start each agent: its own command, or one of your wrappers (aliases and functions from your shell startup files). A window without the chosen one uses the agent's own.")
+            }
         }
     }
 }

@@ -226,3 +226,26 @@ import Testing
         #expect(!w.hasEarlier(in: rows(0..<5)))
     }
 }
+
+@Suite struct AgentLauncherTests {
+    let ls = [
+        Launcher(cmd: "ccc", agent: "claude"), Launcher(cmd: "ggg", agent: "antigravity"), Launcher(cmd: "ппп", agent: "antigravity"),
+        Launcher(cmd: "ссс", agent: "claude"), Launcher(cmd: "claude", agent: "claude"), Launcher(cmd: "agy", agent: "antigravity"),
+        Launcher(cmd: "codex", agent: "codex"), Launcher(cmd: "mytool"),
+    ]
+
+    @Test func oneEntryPerAgentWithTheChosenCommand() {
+        #expect(agentLaunchers(ls, chosen: [:]).map(\.cmd) == ["claude", "agy", "codex", "mytool"])
+        #expect(agentLaunchers(ls, chosen: ["claude": "ccc", "antigravity": "ппп"]).map(\.cmd) == ["ccc", "ппп", "codex", "mytool"])
+        // A choice this window lacks, and an agent without its own command: the default, else the first wrapper.
+        let only = [Launcher(cmd: "ggg", agent: "antigravity"), Launcher(cmd: "claude", agent: "claude")]
+        #expect(agentLaunchers(only, chosen: ["claude": "ccc"]).map(\.cmd) == ["claude", "ggg"])
+    }
+
+    @Test func settingsListEachAgentsCommands() {
+        let c = agentCommandChoices(ls + [Launcher(cmd: "ccc", agent: "claude")])
+        #expect(c.map(\.agent) == ["claude", "antigravity", "codex"])
+        #expect(c[0].cmds == ["claude", "ccc", "ссс"])
+        #expect(c[1].cmds == ["agy", "ggg", "ппп"])
+    }
+}

@@ -23,7 +23,7 @@ struct WorkspaceView: View {
     private func content(_ env: EnvNode, _ w: WorkspaceNode) -> some View {
         let p = env.producer
         let manage = w.real && p.online && p.control
-        let launchers = (p.online && p.control && w.real) ? (p.launchers ?? []) : []
+        let launchers = (p.online && p.control && w.real) ? agentLaunchers(p.launchers ?? [], chosen: model.settings.agentCommands) : []
         let label = w.name.isEmpty ? "Workspace" : w.name
         return List {
             if w.cwd != nil || w.active || tracked != nil || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil {
@@ -63,8 +63,9 @@ struct WorkspaceView: View {
                                 Button {
                                     model.spawn(producerId: producerId, workspaceId: w.id, launcher: l.cmd)
                                 } label: {
-                                    let name = l.agent.map { "\(l.cmd) · \(agentLabel($0))" } ?? l.cmd
+                                    let name = l.agent.map(agentLabel) ?? l.cmd
                                     if let a = l.agent, agentMarks.contains(a) { Label(name, image: "agent-\(a)") } else { Label(name, systemImage: "terminal") }
+                                    if l.agent != nil { Text(l.cmd) }
                                 }
                             }
                         }

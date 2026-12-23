@@ -162,3 +162,43 @@ public func agentLabel(_ a: String) -> String {
     if let n = agentNames[a] { return n }
     return a.isEmpty ? "Agent" : a.prefix(1).uppercased() + a.dropFirst()
 }
+
+// ── New agent: one entry per agent ──
+
+/// The command an agent is started with unless Settings name another.
+public func defaultCommand(_ agent: String) -> String { agent == "antigravity" ? "agy" : agent }
+
+/// The window's launchers as the app offers them: one per agent (Claude Code, Antigravity, Codex, then others in
+/// the window's order), started with `chosen[agent]` when the window has that command, else the agent's own
+/// command ([`defaultCommand`]), else its first wrapper; then the launchers of no known agent, as they are.
+public func agentLaunchers(_ launchers: [Launcher], chosen: [String: String]) -> [Launcher] {
+    var groups: [String: [Launcher]] = [:]
+    var order: [String] = []
+    for l in launchers {
+        guard let a = l.agent else { continue }
+        if groups[a] == nil { order.append(a) }
+        groups[a, default: []].append(l)
+    }
+    let known = ["claude", "antigravity", "codex"]
+    order = known.filter { groups[$0] != nil } + order.filter { !known.contains($0) }
+    let picked: [Launcher] = order.compactMap { a in
+        let g = groups[a] ?? []
+        return g.first { $0.cmd == chosen[a] } ?? g.first { $0.cmd == defaultCommand(a) } ?? g.first
+    }
+    return picked + launchers.filter { $0.agent == nil }
+}
+
+/// Every command of each agent across `launchers` (several windows'), the agent's own command first, for Settings.
+public func agentCommandChoices(_ launchers: [Launcher]) -> [(agent: String, cmds: [String])] {
+    var by: [String: [String]] = [:]
+    for l in launchers {
+        guard let a = l.agent, !(by[a]?.contains(l.cmd) ?? false) else { continue }
+        by[a, default: []].append(l.cmd)
+    }
+    let known = ["claude", "antigravity", "codex"]
+    let agents = known.filter { by[$0] != nil } + by.keys.filter { !known.contains($0) }.sorted()
+    return agents.map { a in
+        let cmds = by[a] ?? []
+        return (a, cmds.filter { $0 == defaultCommand(a) } + cmds.filter { $0 != defaultCommand(a) }.sorted())
+    }
+}
