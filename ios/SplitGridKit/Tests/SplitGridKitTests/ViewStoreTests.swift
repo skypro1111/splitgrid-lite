@@ -28,15 +28,21 @@ import Testing
         #expect(s.loaded.contains(k))
     }
 
-    @Test func helloAfterOfflineResetsOfflineGreysRemovedDrops() {
+    @Test func helloAfterOfflineSyncsAfreshOfflineGreysRemovedDrops() {
         var s = run([.snapshot([producer()]), .offline(producerId: "d:e")])
         #expect(s.producers["d:e"]?.online == false)
         #expect(s.producers["d:e"]?.sessions.count == 2)
         var h = hello
         h.control = false
         s = run([.fwd(producerId: "d:e", msg: .hello(h))], s)
+        // Its last state stays on screen until the sync it now answers ends (PROTOCOL.md).
         let p = s.producers["d:e"]!
-        #expect(p.online && !p.control && p.sessions.isEmpty && p.workspaces.isEmpty)
+        #expect(p.online && !p.control && p.sessions.count == 2 && p.workspaces.count == 1)
+        #expect(s.syncing["d:e"] == SyncProgress())
+        s = run([.fwd(producerId: "d:e", msg: .tree([])), .fwd(producerId: "d:e", msg: .session(sess("s2"))), .fwd(producerId: "d:e", msg: .synced)], s)
+        #expect(s.producers["d:e"]?.sessions.map(\.id) == ["s2"])
+        #expect(s.producers["d:e"]?.workspaces.isEmpty == true)
+        #expect(s.syncing["d:e"] == nil)
         s = run([.removed(producerId: "d:e")], s)
         #expect(s.producers["d:e"] == nil)
     }
@@ -207,9 +213,11 @@ import Testing
         #expect(s.producers["d:e"]?.commands?.count == 3)
         s = run([.fwd(producerId: "d:e", msg: .gone(sessionId: "s1"))], s)
         #expect(Set(s.producers["d:e"]?.commands?.keys ?? [:].keys) == ["s2"])
-        // A hello after offline starts the window afresh.
+        // A hello after offline starts the window afresh: its commands stay until its sync ends without them.
         s = run([.offline(producerId: "d:e"), .fwd(producerId: "d:e", msg: .hello(hello))], s)
-        #expect(s.producers["d:e"]?.commands == nil)
+        #expect(s.producers["d:e"]?.commands?.count == 1)
+        s = run([.fwd(producerId: "d:e", msg: .tree([])), .fwd(producerId: "d:e", msg: .session(sess("s2"))), .fwd(producerId: "d:e", msg: .synced)], s)
+        #expect(s.producers["d:e"]?.commands?.isEmpty == true)
     }
 
     @Test func keepsTheResumableListWithTheCommands() {
@@ -228,7 +236,9 @@ import Testing
         #expect((s.producers["d:e"]?.resumable ?? [:]).isEmpty)
         s = run([.fwd(producerId: "d:e", msg: .commands(sessionId: "s2", commands: cmds, resumable: resumable))], s)
         s = run([.offline(producerId: "d:e"), .fwd(producerId: "d:e", msg: .hello(hello))], s)
-        #expect(s.producers["d:e"]?.resumable == nil)
+        #expect(s.producers["d:e"]?.resumable?["s2"] == resumable)
+        s = run([.fwd(producerId: "d:e", msg: .tree([])), .fwd(producerId: "d:e", msg: .session(sess("s2"))), .fwd(producerId: "d:e", msg: .synced)], s)
+        #expect(s.producers["d:e"]?.resumable?.isEmpty == true)
     }
 }
 

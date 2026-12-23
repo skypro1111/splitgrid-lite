@@ -40,7 +40,25 @@ public struct ViewState: Sendable, Equatable {
     public var resets = 0
     /// Counts the socket's opens: a command sent before the last one never gets its result.
     public var opens = 0
+    /// Windows whose state is being synced (PROTOCOL.md): from a `snapshot` that listed the window without its state,
+    /// or a fresh `hello`, until its `fwd synced`. `synced` drops the cached sessions (and commands) the window did not
+    /// send since. A window not here is not syncing.
+    public var syncing: [String: SyncProgress] = [:]
 
+    public init() {}
+}
+
+/// What a syncing window sent since its snapshot or fresh hello.
+public struct SyncProgress: Sendable, Equatable {
+    /// A full answer starts with the tree: a `synced` before one ends an answer that began before we joined (another
+    /// viewer's sync), which says nothing about what the window still has.
+    public var tree = false
+    public var sessions: Set<String> = []
+    /// Sessions with a commands frame (a full answer sends every non-empty one).
+    public var commands: Set<String> = []
+    /// A `synced` came without a tree before it. Lite sends no tree before it has one, so the next `synced` prunes
+    /// even without one: the answer it ends began after that first `synced`, so after we joined.
+    public var ended = false
     public init() {}
 }
 
@@ -48,6 +66,8 @@ public enum ViewAction: Sendable, Equatable {
     case msg(ToViewer)
     case status(ConnStatus)
     case cmdSent(id: String, action: CmdAction, at: Double)
+    /// The phone's cache, at launch before connecting: every window offline with its last state, items not loaded.
+    case restore(ViewCache)
 }
 
 /// Command results older than this are forgotten (keeps a long-running app's state small).
@@ -68,12 +88,44 @@ public func viewReducer(_ s: ViewState, _ a: ViewAction) -> ViewState {
         s.cmds = s.cmds.filter { $0.value.state == .pending || at - $0.value.at < cmdKeepMs }
         s.cmds[id] = CmdState(state: .pending, action: action, at: at)
         return s
+    case .restore(let cache):
+        for c in cache.producers where s.producers[c.state.producerId] == nil {
+            var p = c.state
+            p.online = false
+            s.producers[p.producerId] = p
+        }
+        for e in cache.items where s.items[itemKey(e.producerId, e.sessionId)] == nil && s.producers[e.producerId] != nil {
+            s.items[itemKey(e.producerId, e.sessionId)] = e.items
+        }
+        return s
     case .msg(let m):
         switch m {
         case .snapshot(let list):
+            // The relay lists only online windows, without their state (PROTOCOL.md): a window we know keeps its
+            // cached tree and sessions on screen until its `fwd synced`. One listed with state (an older relay)
+            // replaces ours as before. Windows not listed stay, offline, with their last state.
             var producers: [String: ProducerState] = [:]
-            for p in list { producers[p.producerId] = p }
+            var syncing: [String: SyncProgress] = [:]
+            for p in list {
+                var np = p
+                if p.workspaces.isEmpty && p.sessions.isEmpty {
+                    if let prev = s.producers[p.producerId] {
+                        np.workspaces = prev.workspaces
+                        np.sessions = prev.sessions
+                        np.commands = p.commands ?? prev.commands
+                        np.resumable = p.resumable ?? prev.resumable
+                    }
+                    syncing[p.producerId] = SyncProgress()
+                }
+                producers[p.producerId] = np
+            }
+            for (pid, prev) in s.producers where producers[pid] == nil {
+                var p = prev
+                p.online = false
+                producers[pid] = p
+            }
             s.producers = producers
+            s.syncing = syncing
             // Cached items stay on screen until the fresh backlog replaces them.
             s.loaded = []
             s.resets += 1
@@ -86,9 +138,12 @@ public func viewReducer(_ s: ViewState, _ a: ViewAction) -> ViewState {
             return s
         case .offline(let pid):
             s.producers[pid]?.online = false
+            s.syncing[pid] = nil
             return s
         case .removed(let pid):
+            // Only an older relay sends it.
             s.producers[pid] = nil
+            s.syncing[pid] = nil
             let pre = "\(pid)\n"
             s.items = s.items.filter { !$0.key.hasPrefix(pre) }
             s.loaded = s.loaded.filter { !$0.hasPrefix(pre) }
@@ -112,26 +167,44 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
     case .hello(let h):
         let prev = s.producers[pid]
         let fresh = prev == nil || prev?.online == false
-        // A hello from a (re)connected window starts it afresh, as in the relay; its tree and sessions follow.
+        // A hello from a (re)connected window starts it afresh: its full state follows (the relay asks it to sync),
+        // ending with `synced`. Until then its last state stays on screen, as after a snapshot, so an open chat of it
+        // doesn't go "gone" for a moment; `synced` then drops the sessions it no longer has. A repeated hello of an
+        // online window (names, launchers, flags changed) keeps everything.
         var p = ProducerState(
             producerId: pid, deviceId: h.deviceId, deviceName: h.deviceName, envId: h.envId, envName: h.envName, online: true,
-            control: h.control, workspaces: fresh ? [] : prev!.workspaces, sessions: fresh ? [] : prev!.sessions)
+            control: h.control, workspaces: prev?.workspaces ?? [], sessions: prev?.sessions ?? [])
         p.launchers = h.launchers
         p.files = h.files
         p.uploads = h.uploads
-        if !fresh {
-            p.commands = prev!.commands
-            p.resumable = prev!.resumable
-        }
+        p.commands = prev?.commands
+        p.resumable = prev?.resumable
         s.producers[pid] = p
         if fresh {
             let pre = "\(pid)\n"
             s.loaded = s.loaded.filter { !$0.hasPrefix(pre) }
             s.resets += 1
+            s.syncing[pid] = SyncProgress()
         }
         return s
+    case .synced:
+        guard var seen = s.syncing[pid] else { return s }
+        guard seen.tree || seen.ended else {
+            seen.ended = true
+            s.syncing[pid] = seen
+            return s
+        }
+        s.syncing[pid] = nil
+        guard var p = s.producers[pid] else { return s }
+        let kept = Set(p.sessions.map(\.id)).intersection(seen.sessions)
+        p.commands = p.commands?.filter { kept.contains($0.key) && seen.commands.contains($0.key) }
+        p.resumable = p.resumable?.filter { kept.contains($0.key) && seen.commands.contains($0.key) }
+        s.producers[pid] = p
+        let ids = Set(p.sessions.map(\.id)).subtracting(seen.sessions)
+        return ids.isEmpty ? s : dropSessions(s, pid, ids)
     case .tree(let ws):
         s.producers[pid]?.workspaces = ws
+        s.syncing[pid]?.tree = true
         return s
     case .control(let on):
         s.producers[pid]?.control = on
@@ -144,21 +217,13 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
             p.sessions.insert(sess, at: 0)
         }
         s.producers[pid] = p
+        s.syncing[pid]?.sessions.insert(sess.id)
         return s
     case .gone(let sid):
         // The relay also sends a `gone` for each of a parent's subagent sessions; drop them here too, just in case.
         var ids: Set<String> = [sid]
         for x in s.producers[pid]?.sessions ?? [] where x.parentId == sid { ids.insert(x.id) }
-        if var p = s.producers[pid] {
-            p.sessions.removeAll { ids.contains($0.id) }
-            p.commands = dropIds(p.commands, ids)
-            p.resumable = dropIds(p.resumable, ids)
-            s.producers[pid] = p
-        }
-        let keys = Set(ids.map { itemKey(pid, $0) })
-        s.items = s.items.filter { !keys.contains($0.key) }
-        s.loaded.subtract(keys)
-        return s
+        return dropSessions(s, pid, ids)
     case .commands(let sid, let commands, let resumable):
         guard var p = s.producers[pid] else { return s }
         if let resumable {
@@ -172,6 +237,7 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
         c[sid] = commands
         p.commands = c
         s.producers[pid] = p
+        s.syncing[pid]?.commands.insert(sid)
         return s
     case .items(let sid, let reset, let items):
         let k = itemKey(pid, sid)
@@ -185,6 +251,35 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
         s.items[k] = mergeItems(s.items[k] ?? [], items, cap: backlogCap)
         return s
     }
+}
+
+/// Drops sessions of a window with their subagent sessions, commands, resumable lists and items.
+private func dropSessions(_ s: ViewState, _ pid: String, _ ids: Set<String>) -> ViewState {
+    var s = s
+    var ids = ids
+    for x in s.producers[pid]?.sessions ?? [] where x.parentId.map(ids.contains) == true { ids.insert(x.id) }
+    if var p = s.producers[pid] {
+        p.sessions.removeAll { ids.contains($0.id) }
+        p.commands = dropIds(p.commands, ids)
+        p.resumable = dropIds(p.resumable, ids)
+        s.producers[pid] = p
+    }
+    s.syncing[pid]?.sessions.subtract(ids)
+    let keys = Set(ids.map { itemKey(pid, $0) })
+    s.items = s.items.filter { !keys.contains($0.key) }
+    s.loaded.subtract(keys)
+    return s
+}
+
+/// The notification a relay message means, judged on the state before it is applied (`sessionAlert`): none for a
+/// session a window re-sends while it syncs (its cached copy may be hours old, so "finished" would be stale news),
+/// nor for one restored from the cache and not yet synced.
+public func viewAlert(before s: ViewState, _ m: ToViewer) -> (selection: Selection, session: Session, alert: SessionAlert)? {
+    guard case .fwd(let pid, .session(let next)) = m else { return nil }
+    guard s.syncing[pid] == nil || s.syncing[pid]!.sessions.contains(next.id) else { return nil }
+    let previous = s.producers[pid]?.sessions.first { $0.id == next.id }
+    guard let alert = sessionAlert(previous: previous, next: next) else { return nil }
+    return (Selection(producerId: pid, sessionId: next.id), next, alert)
 }
 
 private func dropIds<T>(_ rec: [String: T]?, _ ids: Set<String>) -> [String: T]? {

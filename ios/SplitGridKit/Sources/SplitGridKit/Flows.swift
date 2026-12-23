@@ -188,11 +188,12 @@ public struct BacklogRequests: Sendable, Equatable {
     var sent: [String: Int] = [:]
     public init() {}
 
-    /// Whether to send `open` for `selection` now; records it when so.
+    /// Whether to send `open` for `selection` now; records it when so. Never for an offline window (its cached items
+    /// stay on screen); a window coming back online counts a reset, so the session is asked for then.
     public mutating func shouldOpen(_ selection: Selection?, in state: ViewState) -> Bool {
         guard let s = selection, state.status == .open else { return false }
         let k = s.key
-        guard !state.loaded.contains(k), state.producers[s.producerId]?.sessions.contains(where: { $0.id == s.sessionId }) == true else {
+        guard !state.loaded.contains(k), let p = state.producers[s.producerId], p.online, p.sessions.contains(where: { $0.id == s.sessionId }) else {
             return false
         }
         if sent[k] == state.resets { return false }

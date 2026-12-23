@@ -113,6 +113,19 @@ final class AppModel {
     @ObservationIgnored private var appActive = true
     @ObservationIgnored var debugScript: DebugScript?
 
+    /// The phone's cache (ViewCacheStore.swift): the windows' last state and recently opened sessions' items.
+    @ObservationIgnored private let cacheStore = ViewCacheStore()
+    /// The relay and account the state on screen belongs to (`uploadOriginKey`); nil: nothing to cache.
+    @ObservationIgnored private var cacheOrigin: String?
+    /// When each window was last seen online, and when sessions were opened (by `itemKey`), ms since 1970.
+    @ObservationIgnored private var lastOnline: [String: Double] = [:]
+    @ObservationIgnored private var opened: [String: Double] = [:]
+    @ObservationIgnored private var openedKey: String?
+    @ObservationIgnored private var cacheSave: Task<Void, Never>?
+    @ObservationIgnored private var cacheDebounce = SaveDebounce()
+    /// Bumped by each clear: a save from before it is dropped.
+    @ObservationIgnored private var cacheEpoch = 0
+
     init(settings: AppSettings = AppSettings(), store: TokenStore = KeychainTokenStore()) {
         self.settings = settings
         auth = AuthClient(store: store)
@@ -324,6 +337,11 @@ final class AppModel {
 
     /// (Re)builds the relay client for the current settings and sign-in.
     func reconfigure() async {
+        await saveCacheNow()
+        cacheOrigin = nil
+        lastOnline = [:]
+        opened = [:]
+        openedKey = nil
         relay?.stop()
         relay = nil
         target = nil
@@ -359,11 +377,23 @@ final class AppModel {
             authPhase = .signedIn(await auth.user)
         }
         self.target = target
+        let origin: String
         if case .signedIn(let user) = authPhase {
-            setUploadOrigin(uploadOriginKey(target, userId: user?.id ?? ""))
+            origin = uploadOriginKey(target, userId: user?.id ?? "")
         } else {
-            setUploadOrigin(uploadOriginKey(target, userId: nil))
+            origin = uploadOriginKey(target, userId: nil)
         }
+        setUploadOrigin(origin)
+        // The last state, every window offline, before the relay says which are online.
+        let gen = connectionGen
+        if let cache = await cacheStore.load(origin: origin, now: nowMs) {
+            guard gen == connectionGen else { return }
+            lastOnline = cache.lastOnline
+            opened = cache.opened
+            view = viewReducer(view, .restore(cache))
+        }
+        guard gen == connectionGen else { return }
+        cacheOrigin = origin
         let auth = self.auth
         let client = RelayClient(
             credentials: { force in
@@ -390,6 +420,14 @@ final class AppModel {
         appActive = active
         notifier.appActive = active
         sendFocus()
+        if !active {
+            // iOS may end the app while it is in the background: save what is pending now.
+            let bg = UIApplication.shared.beginBackgroundTask(withName: "Save cache")
+            Task {
+                await saveCacheNow()
+                if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) }
+            }
+        }
         if active {
             now = Date()
             relay?.resume()
@@ -426,6 +464,7 @@ final class AppModel {
     func signOut() async {
         // This phone's pushes are this account's: take the token back while still signed in.
         await releaseDevice()
+        await clearCache()
         setUploadOrigin(nil)
         await auth.signOut()
         resetPaths()
@@ -454,6 +493,8 @@ final class AppModel {
                 RemotePush.shared.unregister()
                 registeredToken = nil
                 setUploadOrigin(nil)
+                // The account's sign-in ended: its cache goes, as on sign-out.
+                Task { await clearCache() }
                 loginError = "Your sign-in ended. Sign in again."
             }
             apply(.status(st))
@@ -465,13 +506,12 @@ final class AppModel {
                 }
             }
         case .message(let m):
-            var previous: Session?
-            if case .fwd(let pid, .session(let s)) = m {
-                previous = view.producers[pid]?.sessions.first { $0.id == s.id }
-            }
+            // Judged on the state before the message: never for a session a window re-sends while it syncs (PROTOCOL.md),
+            // so neither the cache restored at launch nor a sync's re-broadcast notifies.
+            let alerting = viewAlert(before: view, m)
             apply(.msg(m))
-            if case .fwd(let pid, .session(let s)) = m, let alert = sessionAlert(previous: previous, next: s) {
-                let sel = Selection(producerId: pid, sessionId: s.id)
+            if let a = alerting {
+                let (sel, s, alert, pid) = (a.selection, a.session, a.alert, a.selection.producerId)
                 // In the background the relay's push says it instead, if it pushes (natively or through Bark); and
                 // nothing while the user is looking at that pane on the Mac.
                 if !(appActive && selection == sel) && s.watched != true && !isMuted(pid, s) && settings.notify && (appActive || !settings.relayPushes) {
@@ -487,11 +527,64 @@ final class AppModel {
     private func apply(_ action: ViewAction) {
         view = viewReducer(view, action)
         afterChange()
+        scheduleCacheSave()
+    }
+
+    // ── Cache ───────────────────────────────────────────────────────────────
+
+    private var nowMs: Double { Date().timeIntervalSince1970 * 1000 }
+
+    private var nowSec: Double { Date().timeIntervalSince1970 }
+
+    /// Saves 5 s after the last change, but at least once a minute while changes keep coming (`SaveDebounce`): one
+    /// task sleeps until the deadline, which later changes move.
+    private func scheduleCacheSave() {
+        guard cacheOrigin != nil else { return }
+        cacheDebounce.changed(at: nowSec)
+        guard cacheSave == nil else { return }
+        cacheSave = Task { [weak self] in
+            while true {
+                guard !Task.isCancelled, let self, let due = self.cacheDebounce.deadline else { return }
+                let wait = due - self.nowSec
+                if wait <= 0 { break }
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.cacheSave = nil
+            await self.saveCacheNow()
+        }
+    }
+
+    /// Takes the state on the main actor; the store encodes and writes it off it.
+    private func saveCacheNow() async {
+        cacheSave?.cancel()
+        cacheSave = nil
+        cacheDebounce.saved()
+        guard let origin = cacheOrigin else { return }
+        let cache = ViewCache.make(view: view, origin: origin, lastOnline: lastOnline, opened: opened, now: nowMs)
+        lastOnline.merge(cache.lastOnline, uniquingKeysWith: max)
+        await cacheStore.save(cache, epoch: cacheEpoch)
+    }
+
+    private func clearCache() async {
+        cacheSave?.cancel()
+        cacheSave = nil
+        cacheDebounce.saved()
+        cacheOrigin = nil
+        cacheEpoch += 1
+        await cacheStore.clear(epoch: cacheEpoch)
     }
 
     /// The web's effects: follow the pane, open what a spawn started, ask for the selected session's backlog.
     private func afterChange() {
         openPendingLink()
+        if let sel = selection, sel.key != openedKey {
+            openedKey = sel.key
+            ViewCache.noteOpened(&opened, sel.key, now: nowMs)
+            scheduleCacheSave()
+        } else if selection == nil {
+            openedKey = nil
+        }
         if let moved = follower.settle(selection: selection, producers: view.producers) { setTop(moved, push: false) }
         let r = spawns.tick(now: Date().timeIntervalSince1970 * 1000, producers: view.producers, cmds: view.cmds)
         for sel in r.open {

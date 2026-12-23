@@ -74,7 +74,10 @@ struct ChatBody: View {
                 // Equatable, so an update only redraws the rows that changed.
                 VStack(alignment: .leading, spacing: 14) {
                     ChatHeader(producer: producer, session: session, parent: parent, onOpen: open)
-                    if !loaded && items == nil {
+                    if !loaded && items == nil && !producer.online {
+                        // Nothing cached and no window to ask (PROTOCOL.md: no `open` for an offline window).
+                        Text("No saved messages. They show once this window is online.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    } else if !loaded && items == nil {
                         ChatSkeleton()
                     } else if loaded && rows.isEmpty {
                         Text("No messages yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
@@ -147,7 +150,8 @@ struct ChatBody: View {
             }
             .onAppear { window.settle(rows) }
             .onChange(of: rows.first?.id) { _, _ in window.settle(rows) }
-            .onChange(of: loaded) { _, _ in window.settle(rows) }
+            // The backlog replacing cached items: its last page (unless the person paged up).
+            .onChange(of: loaded) { _, now in if now { window.settleLoaded(rows) } else { window.settle(rows) } }
             .onChange(of: echo) { _, new in
                 // Sending is the person's own move: follow it to the end even after scrolling up.
                 if new != nil { userScrolled = false }
