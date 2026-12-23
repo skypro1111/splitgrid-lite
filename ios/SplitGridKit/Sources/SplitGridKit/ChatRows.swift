@@ -67,3 +67,36 @@ public struct SentPrompt: Sendable, Equatable {
         return !items.contains { $0.kind == "user" && $0.seq > afterSeq }
     }
 }
+
+/// Which of a chat's rows are laid out: the last [`page`] at first, `page` more each time the person scrolls to the
+/// top. It holds on to the first row shown, so rows that arrive at the end only add to it (nothing above the person
+/// moves); a transcript that started over (that row gone) shows its last page again.
+public struct RowWindow: Sendable, Equatable {
+    public static let page = 30
+    public private(set) var firstId: String?
+
+    public init() {}
+
+    /// The index of the first row laid out.
+    public func start(in rows: [ChatRow]) -> Int {
+        if let f = firstId, let i = rows.firstIndex(where: { $0.id == f }) { return i }
+        return max(0, rows.count - Self.page)
+    }
+
+    public func hasEarlier(in rows: [ChatRow]) -> Bool { start(in: rows) > 0 }
+
+    /// Holds the window where it is now (after the rows loaded or changed).
+    public mutating func settle(_ rows: [ChatRow]) {
+        guard !rows.isEmpty else { return }
+        firstId = rows[start(in: rows)].id
+    }
+
+    /// A page more above; the row that was first, to keep in place.
+    @discardableResult
+    public mutating func showEarlier(_ rows: [ChatRow]) -> String? {
+        let s = start(in: rows)
+        guard s > 0 else { return nil }
+        firstId = rows[max(0, s - Self.page)].id
+        return rows[s].id
+    }
+}

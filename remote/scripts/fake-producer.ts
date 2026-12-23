@@ -706,6 +706,7 @@ const ws3 = 'ws-dialogs';
 const S_ASK = 'demo-claude-ask1';
 const S_PERM = 'demo-claude-perm1';
 const S_STALE = 'demo-claude-stale1';
+const S_LONG = 'sess-long';
 
 function seed() {
   main.workspaces = [
@@ -730,6 +731,7 @@ function seed() {
         { id: 'pane-q', title: 'claude · question', sessionIds: [S_ASK] },
         { id: 'pane-p', title: 'claude · permission', sessionIds: [S_PERM] },
         { id: 'pane-s', title: 'claude · stale', sessionIds: [S_STALE] },
+        { id: 'pane-l', title: 'claude · long', sessionIds: [S_LONG] },
       ],
     },
   ];
@@ -752,6 +754,13 @@ function seed() {
   main.add(S_OLD, { kind: 'user', text: 'Rename `loadCfg` to `loadConfig` everywhere.' });
   main.add(S_OLD, { kind: 'assistant', text: 'Renamed in 4 files. Tests pass.' });
   main.add(S_OLD, { kind: 'notice', text: 'Session ended' });
+
+  // A long chat (the app lays out its last page, then a page more as the top is reached).
+  main.upsert({ id: S_LONG, paneId: 'pane-l', workspaceId: ws3, agent: 'claude', cwd: '/tmp/demo-dialogs', title: 'A long chat', state: 'done', startedAt: now - 5 * 3600e3, updatedAt: now - 3600e3, pending: null });
+  for (let i = 1; i <= 120; i++) {
+    main.add(S_LONG, { kind: 'user', text: `Question ${i}: what is ${i} squared?` });
+    main.add(S_LONG, { kind: 'assistant', text: `**${i}²** is \`${i * i}\`.${i % 10 === 0 ? '\n\n- a list\n- with two lines' : ''}` });
+  }
 
   main.upsert({ id: S_CODEX, paneId: 'pane-b', workspaceId: ws1, agent: 'codex', cwd: '/tmp/demo-api', title: 'Add a health endpoint', state: 'done', detail: 'Done', startedAt: now - 40 * 60e3, updatedAt: now - 30 * 60e3, pending: null });
   main.add(S_CODEX, { kind: 'user', text: 'Add a `/healthz` endpoint that returns `{ ok: true }`.' });

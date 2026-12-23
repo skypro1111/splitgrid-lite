@@ -42,11 +42,14 @@ struct MainTabs: View {
 
     var body: some View {
         @Bindable var model = model
-        // A tap on Home or Devices shows that tab's first screen (Recent, the device list), also when the tab is
-        // already shown or was left inside a workspace or a session.
+        // Switching to Home or Devices shows that tab's first screen (Recent, the device list), even when it was left
+        // inside a workspace or a session; a tap on the tab already shown pops its stack too (the system's own).
+        // Only a real switch: the tab bar also calls this with the tab the app just set (a notification opening a
+        // session on Home), and that stack must stay.
         let tab = Binding<AppTab>(
             get: { model.tab },
             set: { t in
+                guard t != model.tab else { return }
                 switch t {
                 case .home: model.homePath = []
                 case .devices: model.devicesPath = []

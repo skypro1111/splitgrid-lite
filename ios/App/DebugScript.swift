@@ -13,7 +13,7 @@ import UIKit
 /// `resume` (the first earlier session), `interrupt`, `permission:<n>`, `answer:<pick>[,<pick>…]` (one pick per question), `other:<text>`,
 /// `file:<name words>` (open a file a message names), `attach:<path>` (a photo as from the gallery when it is an
 /// image, else a file as from Files), `paste:<text>` (puts the text on the clipboard and pastes it),
-/// `pasteLong:<text>` (the text repeated to 5000 characters), `pasteImage:<path>` (an image), `send` (the composer's Send), `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `wait:<s>`.
+/// `pasteLong:<text>` (the text repeated to 5000 characters), `pasteImage:<path>` (an image), `send` (the composer's Send), `spawn:<launcher>`, `present:<folder|rename|new|settings>` (settings: its tab), `wsActivate`, `wsCreate:<name>`, `close`, `scrollTop`, `wait:<s>`.
 @MainActor
 final class DebugScript {
     private var steps: [String]
@@ -137,6 +137,9 @@ final class DebugScript {
             if case .workspace(let pid, let wid)? = m.path.last { _ = m.track(.wsActivate(workspaceId: wid), producerId: pid) }
         case "wsCreate":
             if let e = env { _ = m.track(.wsCreate(name: arg.isEmpty ? nil : arg, cwd: nil), producerId: e.producer.producerId) }
+        case "scrollTop":
+            // The open chat to its first laid-out row, as if the person scrolled up there.
+            NotificationCenter.default.post(name: .sgScrollTop, object: nil)
         case "close":
             if let sel = m.selection, let s = m.session(sel) { m.closePane(sel, paneId: s.paneId) }
         default:
@@ -157,4 +160,8 @@ final class DebugScript {
 
 extension Array where Element == String {
     fileprivate var splitPair: (String, String) { (first ?? "", count > 1 ? self[1] : "") }
+}
+
+extension Notification.Name {
+    static let sgScrollTop = Notification.Name("SGScrollTop")
 }

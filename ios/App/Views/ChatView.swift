@@ -35,9 +35,9 @@ struct ChatBody: View {
     @State private var userScrolled = false
     /// The command sent from the answer form, tied to the pending it answered.
     @State private var panelCmd: (sig: String, id: String?)?
-    /// The messages are laid out once the screen has slid in: a long chat (up to 300 items, each its Markdown)
-    /// would otherwise hold the tap until all of it is built. A skeleton stands in meanwhile.
-    @State private var showRows = false
+    /// The rows laid out: the last page, and a page more each time the top is reached (a long chat, up to 300
+    /// items each with its Markdown, would otherwise hold the tap until all of it is built).
+    @State private var window = RowWindow()
 
     private var canControl: Bool { producer.online && producer.control }
     private var why: String? {
@@ -74,18 +74,22 @@ struct ChatBody: View {
                 // Equatable, so an update only redraws the rows that changed.
                 VStack(alignment: .leading, spacing: 14) {
                     ChatHeader(producer: producer, session: session, parent: parent, onOpen: open)
-                    if !showRows || (!loaded && items == nil) {
+                    if !loaded && items == nil {
                         ChatSkeleton()
                     } else if loaded && rows.isEmpty {
                         Text("No messages yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     }
-                    if showRows {
-                        ForEach(rows) { row in
+                    if window.hasEarlier(in: rows) {
+                        ProgressView().frame(maxWidth: .infinity).accessibilityLabel("Loading earlier messages")
+                    }
+                    ForEach(rows[window.start(in: rows)...]) { row in
+                        Group {
                             switch row {
                             case .message(let it): MessageRow(item: it, sel: sel).equatable()
                             case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
                             }
                         }
+                        .id(row.id)
                     }
                     if let echo {
                         MessageRow(item: Item(id: "echo", seq: .infinity, kind: "user", text: echo.text))
@@ -128,12 +132,22 @@ struct ChatBody: View {
             // One pin per change of the end (a new row, or a longer last row), after layout, and only when the user is
             // at the end or hasn't scrolled yet.
             .onChange(of: rows.last) { _, _ in pin(proxy) }
-            .onChange(of: showRows) { _, _ in pin(proxy) }
-            .task {
-                // The push animation takes about a third of a second.
-                try? await Task.sleep(for: .milliseconds(320))
-                showRows = true
+            // Near the top: a page more above, the row that was first kept where it was on screen.
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.contentOffset.y < 300
+            } action: { _, near in
+                guard near, window.hasEarlier(in: rows), let keep = window.showEarlier(rows) else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(30))
+                    proxy.scrollTo(keep, anchor: .top)
+                }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .sgScrollTop)) { _ in
+                if let first = rows[window.start(in: rows)...].first { proxy.scrollTo(first.id, anchor: .top) }
+            }
+            .onAppear { window.settle(rows) }
+            .onChange(of: rows.first?.id) { _, _ in window.settle(rows) }
+            .onChange(of: loaded) { _, _ in window.settle(rows) }
             .onChange(of: echo) { _, new in
                 // Sending is the person's own move: follow it to the end even after scrolling up.
                 if new != nil { userScrolled = false }

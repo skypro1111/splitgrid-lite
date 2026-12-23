@@ -192,3 +192,37 @@ import Testing
         #expect(pendingSignature(nil) == "")
     }
 }
+
+@Suite struct RowWindowTests {
+    func rows(_ ids: Range<Int>) -> [ChatRow] { ids.map { .message(Item(id: "r\($0)", seq: Double($0), kind: "assistant", text: "t")) } }
+
+    @Test func showsTheLastPageThenAPageMoreAtATime() {
+        var w = RowWindow()
+        let all = rows(0..<100)
+        #expect(w.start(in: all) == 70)
+        w.settle(all)
+        #expect(w.firstId == "r70")
+        #expect(w.showEarlier(all) == "r70", "the row to keep in place")
+        #expect(w.start(in: all) == 40)
+        w.showEarlier(all)
+        w.showEarlier(all)
+        #expect(w.start(in: all) == 0)
+        #expect(!w.hasEarlier(in: all))
+        #expect(w.showEarlier(all) == nil)
+    }
+
+    @Test func rowsArrivingAtTheEndKeepTheTop() {
+        var w = RowWindow()
+        w.settle(rows(0..<40))
+        #expect(w.start(in: rows(0..<45)) == 10, "the same first row")
+        #expect(w.start(in: rows(200..<210)) == 0, "started over: its last page")
+    }
+
+    @Test func aShortChatShowsEverything() {
+        var w = RowWindow()
+        w.settle([])
+        #expect(w.firstId == nil)
+        #expect(w.start(in: rows(0..<5)) == 0)
+        #expect(!w.hasEarlier(in: rows(0..<5)))
+    }
+}
