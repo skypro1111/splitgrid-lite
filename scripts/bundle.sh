@@ -98,9 +98,15 @@ IDENTITY="${IDENTITY:--}"
 # Inside out: the helper bundle's extra executable, the helper bundle (it is
 # copied into the data dir and runs from there, so it must be signed on its
 # own), then Lite's bundle around it.
-codesign --force --sign "$IDENTITY" --identifier dev.splitgrid.lite.ptyd "$HELPER/Contents/MacOS/splitgrid-ptyd"
-codesign --force --sign "$IDENTITY" "$HELPER"
-codesign --force --sign "$IDENTITY" "$APP"
+# A Developer ID build (scripts/release.sh) is for notarization: hardened runtime and a secure timestamp.
+OPTS=""
+security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$IDENTITY" | grep -q '"Developer ID Application: ' && OPTS="--options runtime --timestamp"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" --identifier dev.splitgrid.lite.ptyd "$HELPER/Contents/MacOS/splitgrid-ptyd"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" "$HELPER"
+# shellcheck disable=SC2086
+codesign --force $OPTS --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 if [ "$IDENTITY" = "-" ]; then
   echo "signed ad-hoc (no codesigning certificate found): privacy grants reset on every rebuild"

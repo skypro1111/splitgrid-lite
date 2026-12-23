@@ -39,6 +39,10 @@ Set `SG_SIGN_IDENTITY` to a SHA-1 from `security find-identity -v -p codesigning
 another, or to `-` for an ad-hoc signature. An ad-hoc build loses macOS privacy grants
 on every rebuild.
 
+`scripts/release.sh` builds the GitHub release: signed with the "Developer ID Application"
+certificate and the hardened runtime, notarized (`notarytool`, keychain profile
+`splitgrid-notary`) and stapled, zipped to `target/release/SplitGrid-Lite-<version>.zip`.
+
 The browser extension lives in `extension/`. Build it with `npm install && npm run build`,
 then load `extension/dist` unpacked in Chrome.
 
