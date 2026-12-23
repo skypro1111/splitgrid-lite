@@ -121,7 +121,7 @@ type Item = {
 type ItemFile = { path: string /* canonical, on the Mac */; name: string; size: number; kind: "image" | "audio" | "video" | "document" | string };
 
 type Commands = { t: "commands"; sessionId: string; commands: SlashCommand[];   // the session's slash commands
-                  resumable?: Resumable[] };                  // Claude Code: earlier sessions `/resume <id>` can open
+                  resumable?: Resumable[] };                  // earlier sessions `/resume <id>` can open
 type Resumable = { id: string; title: string; updatedAt: number /* unix ms */; prompts?: number };
 type SlashCommand = { name: string;                            // without the slash: "compact", "review", "plugin:skill"
                       description?: string;                    // one line, ≤200 chars
@@ -239,7 +239,10 @@ shown under the draft's id. Such a pane closes by
 itself once its agent exits (the agent was seen in the foreground and the shell is back), so `/exit` from the web
 leaves no empty terminal behind. Launchers are the
 window's Settings → Remote "Launch commands" list; by default the wrappers its panes' saved sessions were
-started with (`agentResume.launcher`, e.g. `ccc`) plus `claude`, `agy` and `codex`.
+started with (`agentResume.launcher`, e.g. `ccc`), then the shell functions and aliases of the user's startup
+files (`~/.zshrc`, `~/.bashrc`, …) that end up running an agent (`ggg` → `agy`, `ппп` → `ggg`; the files are read,
+never run), plus `claude`, `agy` and `codex`. A `cmd` is one word of letters in any script, digits and `._-`
+(at most 64); the relay leaves out an entry that isn't, not the whole list.
 
 `close` (no session) closes pane `paneId` in Lite, as its close button does: the terminal and what runs in it
 end. Only a pane of the window's `tree` (one with agent sessions) can be closed (else `unknown_pane`, also from
@@ -273,10 +276,13 @@ from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and sub
 name Claude Code switches at once and also saves it as the default for new sessions, while a bare `/model` opens a
 picker dialog, so viewers don't send it bare (nor a bare `/resume`).
 
-`resumable` (Claude Code only): the other main-session transcripts of the session's project folder
-(`~/.claude/projects/<slug>/*.jsonl`, the folder of its transcript; not subagents, not the session itself, not
-empty ones), newest first by modification time, at most 50. `title` is the session's custom title (`/rename`),
-else its summary, else its first prompt line, redacted and cut to 200 chars. Refreshed with the commands list.
+`resumable` (Claude Code and Antigravity): for Claude Code the other main-session transcripts of the session's
+project folder (`~/.claude/projects/<slug>/*.jsonl`, the folder of its transcript; not subagents, not the session
+itself, not empty ones), newest first by modification time, at most 50; `title` is the session's custom title
+(`/rename`), else its summary, else its first prompt line. For Antigravity the other conversations its prompt
+history (`~/.gemini/antigravity-cli/history.jsonl`) has in the session's folder and agy still keeps, newest first by
+their last prompt; `title` is the conversation's annotation title, else its first prompt line. Titles are redacted
+and cut to 200 chars; `/resume <id>` opens one in either agent. Refreshed with the commands list.
 The relay keeps it beside the commands (a `commands` frame without it clears it) and drops a malformed list
 (over 50 entries, an id over 512 or a title over 1024 chars) without dropping the commands.
 The built-ins include `resume` (args `[session]`); the web offers this list when it is picked and sends

@@ -23,6 +23,7 @@ pub mod slash;
 pub mod tail;
 pub mod tasks;
 pub mod uploads;
+pub mod wrappers;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -432,6 +433,8 @@ impl AppView {
             .flat_map(|w| &w.containers)
             .filter_map(|c| crate::agent::resume::Resume::load(&c.content.extra))
             .filter_map(|r| Some((r.agent, r.launcher?)))
+            // The user's own wrappers (their shell startup files), after those saved sessions name.
+            .chain(std::env::home_dir().map(|h| wrappers::found(&h)).unwrap_or_default().into_iter().map(|(cmd, agent)| (agent, cmd)))
             .collect()
     }
 

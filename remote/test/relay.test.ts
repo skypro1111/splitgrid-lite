@@ -759,6 +759,13 @@ describe('launchers and spawn', () => {
     ...over,
   });
 
+  it('takes launchers in any script and leaves out only the bad ones', () => {
+    const { v } = ready(true, [{ cmd: 'ппп', agent: 'antigravity' }, { cmd: 'rm -rf /' }, { cmd: 'ccc', agent: 'claude' }, 'x']);
+    const [snap] = v.conn.take();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers[0].launchers).toEqual([{ cmd: 'ппп', agent: 'antigravity' }, { cmd: 'ccc', agent: 'claude' }]);
+  });
+
   it('keeps launchers from hello in the snapshot and forwards them', () => {
     const { v, p } = ready();
     const [snap] = v.conn.take();
@@ -770,13 +777,13 @@ describe('launchers and spawn', () => {
     expect(fwd).toMatchObject({ t: 'fwd', msg: { t: 'hello', launchers: [{ cmd: 'claude' }] } });
   });
 
-  it('a hello with a malformed launcher list has none and stays connected', () => {
+  it('a hello with a malformed launcher list (or only bad entries) has none and stays connected', () => {
     for (const ls of [null, [{ cmd: 'rm -rf /' }], [{ cmd: '' }], Array.from({ length: 51 }, (_, i) => ({ cmd: `c${i}` })), 'ccc']) {
       const { v, p } = ready(true, ls);
       expect(p.conn.closed).toBeNull();
       const [snap] = v.conn.take();
       if (snap.t !== 'snapshot') throw new Error('snapshot first');
-      expect(snap.producers[0].launchers).toBeUndefined();
+      expect(snap.producers[0].launchers ?? []).toEqual([]);
       expect(snap.producers[0].sessions).toHaveLength(1);
       v.send(spawn('c1'));
       expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c1', ok: false, error: 'unknown_launcher' });

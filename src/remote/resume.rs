@@ -10,6 +10,10 @@
 //! Title: the custom title (`/rename`), else the generated one (`aiTitle`), else a `summary` record's, else the
 //! first prompt's first line; redacted, one line, at most [`TITLE_MAX`] chars. Files without a user prompt in
 //! their head are left out.
+//!
+//! Antigravity ([`antigravity`]) keeps one prompt history for all its conversations (`history.jsonl`, each line
+//! with its `workspace` and `conversationId`): its conversations of the session's folder are those, titled by
+//! their annotation (`annotations/<id>.pbtxt`, `/rename` or the generated title) else their first prompt.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -169,6 +173,57 @@ pub fn title(raw: &str) -> String {
     }
     let cut: String = line.chars().take(TITLE_MAX - 1).collect();
     format!("{}…", cut.trim_end())
+}
+
+/// The end of Antigravity's `history.jsonl` read.
+const HISTORY_MAX: u64 = 4 * 1024 * 1024;
+
+/// The other Antigravity conversations started in `cwd` (`root`: `~/.gemini/antigravity-cli`), newest first by
+/// their last prompt, at most [`MAX`]; those agy has since deleted (no `conversations/<id>.db`) are left out.
+pub fn antigravity(root: &Path, cwd: &Path, own_id: &str) -> Vec<Resumable> {
+    let Ok(text) = read_end(&root.join("history.jsonl"), HISTORY_MAX) else { return Vec::new() };
+    let cwd = cwd.to_string_lossy();
+    let cwd = cwd.trim_end_matches('/');
+    // id → (last prompt ms, first prompt)
+    let mut seen: HashMap<String, (u64, String)> = HashMap::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let (Some(id), Some(ws)) = (v["conversationId"].as_str(), v["workspace"].as_str()) else { continue };
+        if ws.trim_end_matches('/') != cwd || id == own_id || !valid_id(id) {
+            continue;
+        }
+        let at = v["timestamp"].as_u64().unwrap_or(0);
+        let prompt = if v["type"].as_str().is_some_and(|t| t != "prompt") { "" } else { v["display"].as_str().unwrap_or("") };
+        let e = seen.entry(id.to_owned()).or_insert_with(|| (at, String::new()));
+        e.0 = e.0.max(at);
+        if e.1.is_empty() && !prompt.starts_with('/') {
+            e.1 = prompt.to_owned();
+        }
+    }
+    let mut list: Vec<(String, u64, String)> = seen.into_iter().map(|(id, (at, p))| (id, at, p)).collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.into_iter()
+        .filter(|(id, ..)| root.join("conversations").join(format!("{id}.db")).is_file())
+        .filter_map(|(id, updated_at, prompt)| {
+            let note = std::fs::read_to_string(root.join("annotations").join(format!("{id}.pbtxt"))).ok();
+            let named = note.as_deref().and_then(super::tail::note_title).map(|t| title(&t)).filter(|t| !t.is_empty());
+            let title = named.or_else(|| Some(title(prompt.lines().next().unwrap_or(""))).filter(|t| !t.is_empty()))?;
+            Some(Resumable { id, title, updated_at })
+        })
+        .take(MAX)
+        .collect()
+}
+
+/// At most the last `max` bytes of a file, from its first whole line.
+fn read_end(path: &Path, max: u64) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.take(max).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    Ok(if start > 0 { text.split_once('\n').map(|(_, r)| r.to_owned()).unwrap_or_default() } else { text.into_owned() })
 }
 
 /// The `commands` frame's `resumable`.

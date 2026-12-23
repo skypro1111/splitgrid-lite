@@ -125,9 +125,10 @@ export const ItemSchema = z.object({
   files: z.array(ItemFileSchema).max(MAX_ITEM_FILES).optional().catch(undefined),
 });
 
-// What `spawn` may start in a window: a command name only (arguments are never taken from the web).
+// What `spawn` may start in a window: a command name only (arguments are never taken from the web): letters of any
+// script (a user's `ппп`), digits and `._-`.
 export const LauncherSchema = z.object({
-  cmd: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+  cmd: z.string().regex(/^[\p{L}\p{M}\p{N}._-]{1,64}$/u),
   agent: z.string().max(64).optional(), // "claude" | "antigravity" | "codex" | ...
 });
 export const MAX_LAUNCHERS = 50;
@@ -142,7 +143,16 @@ export const HelloSchema = z.object({
   envName: name,
   control: z.boolean(),
   // A malformed list is dropped (the window can't spawn), not the hello: a bad hello would close the socket.
-  launchers: z.array(LauncherSchema).max(MAX_LAUNCHERS).optional().catch(undefined),
+  // An entry this relay can't take is left out, not the whole list.
+  launchers: z
+    .array(z.unknown())
+    .max(MAX_LAUNCHERS)
+    .transform((a) => a.flatMap((x) => {
+      const r = LauncherSchema.safeParse(x);
+      return r.success ? [r.data] : [];
+    }))
+    .optional()
+    .catch(undefined),
   // The window lets viewers open the files items list (`/api/file`). Anything but `true` reads as off.
   files: z.literal(true).optional().catch(undefined),
   // The window takes attachments (`/api/upload`, cmd `upload`). Anything but `true` reads as off (an older Lite).

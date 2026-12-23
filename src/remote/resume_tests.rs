@@ -165,3 +165,34 @@ fn files_are_cached_by_mtime_and_length() {
     assert_eq!(ids(&scan(d, "own", &mut cache)), ["a"]);
     assert_eq!(cache.cached(), 1);
 }
+
+#[test]
+fn antigravity_lists_its_conversations_of_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    fs::create_dir_all(root.join("annotations")).unwrap();
+    for id in ["aa", "bb", "cc", "own"] {
+        fs::write(root.join("conversations").join(format!("{id}.db")), b"").unwrap();
+    }
+    fs::write(root.join("annotations/bb.pbtxt"), "title:\"Renamed one\"\n").unwrap();
+    let line = |id: &str, ws: &str, at: u64, text: &str, kind: &str| {
+        json!({ "display": text, "timestamp": at, "workspace": ws, "conversationId": id, "type": kind }).to_string()
+    };
+    let history = [
+        line("aa", "/srv/app", 1000, "/model", "slash_command"),
+        line("aa", "/srv/app", 1100, "fix the login\nand more", "prompt"),
+        line("bb", "/srv/app/", 3000, "write docs", "prompt"),
+        line("cc", "/srv/other", 4000, "elsewhere", "prompt"),
+        line("gone", "/srv/app", 5000, "deleted since", "prompt"),
+        line("own", "/srv/app", 6000, "this session", "prompt"),
+        "not json".to_owned(),
+        line("aa", "/srv/app", 2000, "again", "prompt"),
+    ]
+    .join("\n");
+    fs::write(root.join("history.jsonl"), history).unwrap();
+    let list = antigravity(root, Path::new("/srv/app"), "own");
+    let got: Vec<(&str, &str, u64)> = list.iter().map(|r| (r.id.as_str(), r.title.as_str(), r.updated_at)).collect();
+    assert_eq!(got, [("bb", "Renamed one", 3000), ("aa", "fix the login", 2000)]);
+    assert!(antigravity(&root.join("none"), Path::new("/srv/app"), "own").is_empty());
+}

@@ -397,6 +397,9 @@ impl Producer {
             let folder = tail_folder.or_else(|| self.claude_folder(id, cwd.as_deref()));
             let resumable = folder.as_deref().map(|d| resume::scan(d, id, &mut self.resume_cache)).unwrap_or_default();
             (folder, Some(resumable))
+        } else if agent == "antigravity" {
+            let root = self.home.join(".gemini/antigravity-cli");
+            (None, Some(cwd.as_deref().map(|c| resume::antigravity(&root, Path::new(c), id)).unwrap_or_default()))
         } else {
             (None, None)
         };
@@ -1448,13 +1451,21 @@ mod tests {
         assert_eq!(kinds(&frames), ["session:s2", "commands:s2"]);
         assert_eq!(frames[1]["resumable"][0]["id"], "prev");
 
-        // Antigravity: commands, no `resumable`.
+        // Antigravity: its conversations of the folder, from its prompt history.
         let skill = dir.path().join(".gemini/config/skills/fmt/SKILL.md");
         std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
         std::fs::write(&skill, "---\nname: fmt\n---\n").unwrap();
-        let frames = p.apply(ToProducer::Session("s3".into(), json!({ "id": "s3", "agent": "antigravity", "state": "working" })));
+        let agy = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(agy.join("conversations")).unwrap();
+        std::fs::write(agy.join("conversations/c1.db"), b"").unwrap();
+        let line = json!({ "display": "Earlier work", "timestamp": 1, "workspace": cwd, "conversationId": "c1", "type": "prompt" });
+        std::fs::write(agy.join("history.jsonl"), line.to_string()).unwrap();
+        let frames = p.apply(ToProducer::Session("s3".into(), json!({ "id": "s3", "agent": "antigravity", "cwd": cwd, "state": "working" })));
         assert_eq!(kinds(&frames), ["session:s3", "commands:s3"]);
-        assert!(frames[1].get("resumable").is_none());
+        assert_eq!(frames[1]["resumable"], json!([{ "id": "c1", "title": "Earlier work", "updatedAt": 1 }]));
+        // Codex: neither.
+        let frames = p.apply(ToProducer::Session("s4".into(), json!({ "id": "s4", "agent": "codex", "cwd": cwd, "state": "working" })));
+        assert_eq!(kinds(&frames), ["session:s4"]);
     }
 
     /// TLS is set up (rustls has a crypto provider) and fails cleanly against something that doesn't speak it.

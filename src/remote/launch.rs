@@ -1,6 +1,7 @@
 //! What the web may start in a new pane (remote/PROTOCOL.md, `hello.launchers` and `spawn`): the window's Settings →
 //! Remote "Launch commands", by default the wrappers its panes' saved sessions were started with
-//! (`agentResume.launcher`, e.g. `ccc`) plus the agents themselves. Each is one shell word, typed as the new
+//! (`agentResume.launcher`, e.g. `ccc`) and those the user's shell startup files define (super::wrappers), plus the
+//! agents themselves. Each is one shell word, typed as the new
 //! shell's first command; nothing from the web is ever added to it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +20,9 @@ pub struct Launcher {
     pub agent: Option<String>,
 }
 
-/// One shell word: `^[A-Za-z0-9._-]{1,64}$`.
+/// One shell word of letters (any script: `ппп`), digits and `._-`, at most 64 characters.
 pub fn valid(cmd: &str) -> bool {
-    (1..=64).contains(&cmd.len()) && cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    (1..=64).contains(&cmd.chars().count()) && cmd.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// The Settings field as typed: comma separated, trimmed, empty entries dropped (invalid ones are kept, so the
@@ -129,10 +130,10 @@ mod tests {
 
     #[test]
     fn launchers_are_one_shell_word() {
-        for ok in ["ccc", "claude", "a.b_c-d", &"x".repeat(64)] {
+        for ok in ["ccc", "claude", "a.b_c-d", "ппп", "ссс", &"x".repeat(64), &"п".repeat(64)] {
             assert!(valid(ok), "{ok}");
         }
-        for bad in ["", "a b", "a;b", "$(x)", "~/cc", "a/b", "ä", &"x".repeat(65)] {
+        for bad in ["", "a b", "a;b", "$(x)", "~/cc", "a/b", "п п", &"x".repeat(65)] {
             assert!(!valid(bad), "{bad}");
         }
         assert_eq!(parse_field(" ccc, claude ,,agy x , "), s(&["ccc", "claude", "agy x"]));
