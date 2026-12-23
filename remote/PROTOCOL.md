@@ -1,4 +1,4 @@
-# SplitGrid Remote: protocol v1
+# SplitGrid Remote: protocol v2
 
 Streams the **agent sessions** (Claude Code, Antigravity, Codex CLIs running in Lite terminal panes) of a Lite
 window to a web page, as structured JSON, and carries a few commands back. Other panes (plain terminals, browser,
@@ -9,9 +9,9 @@ Lite window (producer)          Relay (remote/, one Node process)            Bro
 ──────────────────────          ─────────────────────────────────            ────────────────
 WorkOS PKCE login, per window   /ws/producer  Bearer WorkOS access token      Next.js UI, AuthKit login
   (loopback redirect)           room = token `sub`                            (sealed `wos-session` cookie)
-WS out to relay           ──►   keeps per-room state + backlog          ──►   /ws/viewer (same cookie, or
-                                                                              Bearer token from a native app)
-                          ◄──   forwards commands                       ◄──   chat input, interrupt
+WS out to relay           ──►   forwards; keeps no session data         ──►   /ws/viewer (same cookie, or
+  serves state on `sync`,       (per online window: hello + control)          Bearer token from a native app)
+  history on `open`       ◄──   forwards commands                       ◄──   chat input, interrupt
 ```
 
 - One origin serves the web UI and both WebSockets: a custom Node server (`remote/server.ts`) runs the Next.js
@@ -19,7 +19,15 @@ WS out to relay           ──►   keeps per-room state + backlog          �
 - **Room** = WorkOS user id (`sub`). `ALLOWED_USER_IDS` (comma separated) limits who may connect at all; it is
   required unless `NODE_ENV=development`.
 - **Producer** = one Lite *window* (= one environment). Each window logs in on its own and has its own socket.
-- State lives in memory; a relay restart loses it and producers re-send everything on reconnect.
+- **The relay keeps no session data.** Nothing a window streams (tree, sessions, items, slash commands) is stored:
+  it is forwarded to the viewers connected at that moment and dropped. Per *online* window the relay keeps only its
+  `hello` and `control`, which routing needs; a window is forgotten the moment its socket closes. Viewers get a
+  window's state from the window itself (`sync`), a session's history when they open it (`open` → `backlog`), and
+  keep their own copy for when the Mac is offline (the iPhone app keeps a bounded cache). Lite decides which
+  session changes are worth a push (`alert`).
+- v2 replaced v1 (where the relay held every window's state, 500 items per session and offline windows for 24 h).
+  A v1 producer (`hello.v: 1`, Lite 0.1.0) is closed with 4426 "update SplitGrid Lite". The viewer side is
+  unchanged on the wire: v1 viewers work against a v2 relay.
 
 All frames are JSON text, one message per frame, with a `t` field. Unknown `t` values are ignored (forward
 compatible). Every message from Lite carries no secrets: no tokens, no email from agent payloads.
@@ -43,8 +51,8 @@ A viewer authenticates one of two ways:
 With `DEV_FAKE_AUTH=1` (development only) the checks are bypassed: a producer's `Bearer dev:<user>` joins room
 `<user>`, a cookie viewer from the relay's own origin joins `dev-user`, and a bearer viewer joins `dev-user` with
 any well-formed token (or `<user>` for `dev:<user>`), so the iOS simulator can use a local dev relay. On an open socket the relay
-closes with 4400 (protocol error, e.g. a message before `hello`) or 4000 (replaced: the same `producerId`
-connected again on a newer socket). The relay pings every 30 s and drops sockets that stop answering.
+closes with 4400 (protocol error, e.g. a message before `hello`), 4426 (a producer older than v2: update Lite) or
+4000 (replaced: the same `producerId` connected again on a newer socket). The relay pings every 30 s and drops sockets that stop answering.
 
 ## Ids
 
@@ -62,7 +70,7 @@ Names (`envName`, workspace `name`, pane `title`) are display only; group by ids
 ## Producer → relay
 
 ```ts
-type Hello = { t: "hello"; v: 1; producerId: string; deviceId: string; deviceName: string;
+type Hello = { t: "hello"; v: 2; producerId: string; deviceId: string; deviceName: string;
                envId: string; envName: string; control: boolean /* window allows commands */;
                launchers?: Launcher[] /* what `spawn` may start; absent: none */;
                files?: true /* viewers may open the files items list (see Files) */;
@@ -129,6 +137,13 @@ type SlashCommand = { name: string;                            // without the sl
                       args?: string };                         // argument hint, e.g. "[instructions]"
 type Gone = { t: "gone"; sessionId: string };                  // session no longer shown (pane closed, etc.)
 type Control = { t: "control"; control: boolean };             // the window's "allow control" switch changed
+type Synced = { t: "synced" };                                 // the end of the state that answers a `sync`
+type Backlog = { t: "backlog"; id: string /* the relay's `open` id */; sessionId: string;
+                 items: Item[];                                // the session's last ≤300 items
+                 more?: true };                                // more frames of this answer follow
+type Alert = { t: "alert"; sessionId: string; workspaceId: string;
+               kind: "permission" | "question" | "waiting" | "finished";
+               title: string /* ≤200 */; subtitle: string /* ≤300 */; body: string /* ≤1200 */ };  // see Push
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
                    data?: DirListing | { workspaceId: string } | FileChunk   // listDir's listing; wsCreate's new workspace; a file chunk
                         | { received: number } | { path: string; size: number } };  // upload: a chunk taken; the last one
@@ -142,12 +157,21 @@ Either rename reaches the phone within a second: Lite checks the transcripts bet
 none.
 
 Rules for Lite:
-- `hello` is the first frame, and `producerId` must equal `` `${deviceId}:${envId}` ``; otherwise the relay
-  closes with 4400. A `hello` on a new socket starts that producer afresh: the relay (and the UI) drop the
-  sessions, tree and items held for it, so sessions that ended while it was offline disappear. A repeated
-  `hello` on the same socket only updates names and `control`.
-- After `hello`: `tree`, one `session` per live session, then `items` with `reset: true` and the last 300 items
-  of each (split across frames as above). Afterwards only deltas: new items in `seq` order, `session` on any state change, `tree` on layout change.
+- `hello` is the first frame, `v` is 2, and `producerId` must equal `` `${deviceId}:${envId}` ``; otherwise the relay
+  closes with 4426 (an older `v`) or 4400. A `hello` on a new socket starts that producer afresh: viewers drop the
+  sessions and items they had for it on its `fwd hello`, so sessions that ended while it was offline disappear. A
+  repeated `hello` on the same socket only updates names, launchers, flags and `control`.
+- After `hello` Lite sends nothing else on its own. The relay tells it how many viewers the user has connected
+  (`viewers`) and asks for the whole state when one connects (`sync`). Lite answers each `sync` in full, in one go:
+  `tree`, one `session` per live session (parents before their subagents), each non-empty `commands` list, then
+  `synced`. No items: a viewer asks for a session's history with `open`, answered by `backlog`.
+- Deltas (`tree`, `session`, `gone`, `commands`, new `items` in `seq` order) go out only while the last `viewers`
+  count was above 0; Lite keeps its own state up to date either way, and the next `sync` sends it. Whatever the
+  count, Lite sends a repeated `hello` (names, launchers or flags changed), `control`, `cmdResult`, `backlog` and
+  `alert`.
+- `backlog` answers `open`: the session's last 300 items (subagent sessions too), split as `items` are (each
+  frame under 1 MiB); every frame but the last has `more: true`. A session Lite doesn't have: one frame with no
+  items.
 - Thinking blocks are never sent. `tool_result` text is cut to 4 KiB, `tool.input` to 4 KiB of JSON (else omitted),
   assistant/user text to 64 KiB, each with a trailing `…` when cut.
 - `tasks` is the whole current list on every `session` upsert (a `session` without it means none): the running
@@ -177,16 +201,19 @@ Rules for Lite:
     task (`running` → `working`, `done` → `done`, anything else → `ended`); `startedAt` is the task's (else
     the time Lite first saw it); `pending: null`; no `tasks`. It is never in a pane's `sessionIds`.
   - Sent after its parent; `gone` when its task leaves the parent's list, and before the parent's own `gone`.
-    The relay also drops a parent's subagent sessions when the parent is `gone`.
-  - Read only: commands for it are refused (`cmdResult` `ok: false`). The relay refuses them too, without forwarding.
+    Viewers also drop a parent's subagent sessions when the parent is `gone`.
+  - Read only: commands for it are refused (`cmdResult` `ok: false`).
 - A pane whose agent runs but sent no hook since Lite started shows the session it saved for "Resume" (state
   `ready`, its transcript found from the id) until a hook names the current one.
 - A session appears once Lite has seen a hook for it in one of the window's panes; sessions outside Lite panes
-  are not sent. `items` for a session not yet announced with `session` are dropped by the relay.
+  are not sent. Lite sends `items` only for a session it has announced with `session`.
 
 ## Relay → producer
 
 ```ts
+type Viewers = { t: "viewers"; count: number };   // after `hello`, and whenever the user's viewer count changes
+type Sync = { t: "sync" };                        // a viewer connected (or `hello` while viewers are there): send it all
+type Open = { t: "open"; id: string; sessionId: string };   // a viewer opened a session: answer with `backlog`
 type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: string }
          | { t: "cmd"; id: string; sessionId: string; action: "interrupt" }
          | { t: "cmd"; id: string; sessionId: string; action: "permission"; key: string; option: number }
@@ -205,7 +232,8 @@ type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: st
 type Answer = { picks: number[]; other?: string };   // per question, in order; picks are 1-based option numbers
 ```
 
-The `id` is generated by the relay (not the viewer's id), so `cmdResult` must echo it unchanged. The relay
+The `id` (of `cmd` and of `open`) is generated by the relay (not the viewer's id), so `cmdResult` and `backlog`
+must echo it unchanged. The relay
 accepts a `cmdResult` only from the producer the `cmd` went to, and fails the command itself (`ok:false`) if
 the producer disconnects or doesn't answer within 30 s.
 
@@ -245,8 +273,8 @@ never run), plus `claude`, `agy` and `codex`. A `cmd` is one word of letters in 
 (at most 64); the relay leaves out an entry that isn't, not the whole list.
 
 `close` (no session) closes pane `paneId` in Lite, as its close button does: the terminal and what runs in it
-end. Only a pane of the window's `tree` (one with agent sessions) can be closed (else `unknown_pane`, also from
-the relay), and only with control on. Its sessions are then `gone` and the pane leaves the tree. The web asks for
+end. Only a pane of the window's `tree` (one with agent sessions) can be closed (else `unknown_pane`; the relay
+only refuses a missing `paneId`), and only with control on. Its sessions are then `gone` and the pane leaves the tree. The web asks for
 a second tap to confirm.
 
 Workspace management (no session; control must be on; every workspace of the window is in `tree`, with or
@@ -262,15 +290,15 @@ without agent panes, and `active` marks the one the window shows):
 - `listDir` (for picking a folder): the subdirectories of `path` (absolute or `~/…`; default the home folder),
   hidden ones (`.name`) left out, names only, sorted case-insensitively, at most 1000 (`truncated`). Symlinks to
   directories count as directories. `bad_folder` when `path` is not a readable directory.
-Unknown workspace ids are `unknown_workspace`. The relay checks control, rate and (for workspace ids) that the
-workspace is in the window's tree, and passes `data` through to the viewer.
+Unknown workspace ids are `unknown_workspace`. The relay checks control, rate and that a workspace id is given;
+whether it is one of the window's is Lite's check. The relay passes `data` through to the viewer.
 
 `commands` (Claude Code and Antigravity sessions): sent after the session's first `session` frame and again only
 when the list changes; at most 300, sorted by name. Claude Code: a fixed list of built-ins that work without a
 dialog (`compact`, `clear`, `context`, `init`, `review`, `security-review`, ...), the user's and the project's
 (`<cwd>/.claude`) `commands/*.md` and `skills/*/SKILL.md` (name, `description` and `argument-hint` from the
-front matter), and enabled plugins' skills and commands as `plugin:name`. The relay keeps the latest list per
-session (dropped with the session) and gives it to viewers in the snapshot and as `fwd`. A slash command is sent
+front matter), and enabled plugins' skills and commands as `plugin:name`. Viewers get it as `fwd` (and again on
+every `sync`). A slash command is sent
 from the web as an ordinary `prompt` (`"/name args"`), which Lite pastes and submits like any prompt. `model`
 (Claude Code) carries the aliases viewers offer as its argument hint, `[default|opus|fable|sonnet|haiku]`: with a
 name Claude Code switches at once and also saves it as the default for new sessions, while a bare `/model` opens a
@@ -283,7 +311,7 @@ itself, not empty ones), newest first by modification time, at most 50; `title` 
 history (`~/.gemini/antigravity-cli/history.jsonl`) has in the session's folder and agy still keeps, newest first by
 their last prompt; `title` is the conversation's annotation title, else its first prompt line. Titles are redacted
 and cut to 200 chars; `/resume <id>` opens one in either agent. Refreshed with the commands list.
-The relay keeps it beside the commands (a `commands` frame without it clears it) and drops a malformed list
+Viewers keep it beside the commands (a `commands` frame without it clears it); the relay drops a malformed list
 (over 50 entries, an id over 512 or a title over 1024 chars) without dropping the commands.
 The built-ins include `resume` (args `[session]`); the web offers this list when it is picked and sends
 `/resume <id>`, which Claude Code opens directly, without its picker dialog (checked on v2.1.339). The pane then
@@ -310,9 +338,10 @@ is on; then its `hello` says `files: true`.
   page's cookie never fetches files). The answer is the file as `application/octet-stream`, `attachment`, with
   `Content-Length`; errors are JSON `{ error }` with 401, 403 (switch off), 404 (unknown window, session or file),
   413 (over 100 MB), 429 (more than 3 files at once per user), 502/503/504 (the window refused, went offline or
-  didn't answer in 30 s). A failure after the headers ends the body short of `Content-Length`.
-- **Pulling (relay → Lite).** Only for a main session of a window whose hello said `files`, and a `path` that an
-  item the relay holds for that session lists. A window whose hello said `uploads` but not `files` still answers
+  didn't answer in 30 s). An unknown window is an offline one (503). The 404s and the 403 for a window with
+  files off but uploads on come from Lite's refusal (`unknown_session`, `unknown_file`, `files_disabled`). A failure after the headers ends the body short of `Content-Length`.
+- **Pulling (relay → Lite).** Only from a window whose hello said `files` (or `uploads`, below); that the `path`
+  is one an item of a main session lists is Lite's check. A window whose hello said `uploads` but not `files` still answers
   for the session's own attachments (files right in its upload folder, "Attachments"), `files_disabled` for any
   other, so the phone can show what it sent. The relay sends `cmd` `file` with the next `offset` and asks for the
   following chunk only once the last one is written to the viewer; Lite answers each with `cmdResult` carrying a
@@ -333,9 +362,11 @@ uploads only while the window's control switch is on (as for `prompt`); there is
   `Authorization: Bearer <token>` (native viewers only, as `/api/file`; no cookie), `Content-Length` required, the
   body the file's bytes (`application/octet-stream`). `ext` is the file's extension without the dot, lower case,
   1–10 of `[a-z0-9]` (else 400 `bad_ext`; `bin` when the viewer doesn't know one). At most 25 MB a file (413
-  `too_large`, checked against `Content-Length` before reading), 3 uploads at once per user (429). The session
-  must be a main session (not a subagent's) of a window in the user's room whose hello said `control` and
-  `uploads` (else 404 `unknown_session`, 403 `control_off`, 409 `uploads_unsupported`). The answer is JSON
+  `too_large`, checked against `Content-Length` before reading), 3 uploads at once per user (429). The window
+  must be online in the user's room (else 503 `offline`), its hello must say `uploads` and its control be on
+  (else 409 `uploads_unsupported`, 403 `control_off`); the session must be a main session (not a subagent's) of
+  the window, which Lite checks on the first chunk (404 `unknown_session`; also 403 `control_off` and 409
+  `uploads_disabled` from Lite). The answer is JSON
   `{ path, size }` (200), the file's absolute path on the Mac; errors are JSON `{ error }` with 400 (`bad_ext`,
   `content_length_required` for a missing or bad `Content-Length` or any `Transfer-Encoding`, `short_body`,
   `body_failed`), 401, 403, 404, 405 (not POST), 409, 413, 429 (`too_many_uploads`; uploads have their own limit,
@@ -370,18 +401,19 @@ token>`, no `Origin` needed); see *Auth and close codes* above. Both get the sam
 Relay → viewer:
 
 ```ts
-type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame after connect
+type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame after connect: the online windows,
+                                                                 // with empty workspaces and sessions (see below)
 type ProducerState = { producerId: string; deviceId: string; deviceName: string; envId: string; envName: string;
                        online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[];
                        launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */;
                        resumable?: Record<string, Resumable[]> /* by session id, from `commands` frames that had one */;
                        files?: true; uploads?: true /* as the window's hello said */ };
-type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Item[];  // on "open"
+type Backlog = { t: "backlog"; producerId: string; sessionId: string; items: Item[];  // on "open", from the window
                  append?: true };   // a big backlog is split: the first frame replaces, later ones append
 // plus every producer message, wrapped:
-type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items | Commands | Gone | Control };
+type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items | Commands | Gone | Control | Synced };
 type Offline = { t: "offline"; producerId: string };          // also sent just before a replaced socket's hello
-type Removed = { t: "removed"; producerId: string };          // dropped after 24 h offline: remove it from the UI
+type Removed = { t: "removed"; producerId: string };          // v1 only (dropped after 24 h offline); v2 never sends it
 type CmdAck = { t: "cmdResult"; id: string; ok: boolean; error?: string; data?: unknown /* as Lite sent it; dropped if malformed */ };
 ```
 
@@ -400,13 +432,19 @@ type Focus = { t: "focus"; active: boolean };   // the iPhone app: in front or n
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item
 `id` and ordering by `seq`; a `fwd hello` for a producer that was offline (or unknown) resets its sessions.
+`fwd synced` ends a window's answer to a `sync`: every session it still has was upserted since the snapshot, so a
+viewer that kept older state may drop the sessions of that window it did not see again (v1 viewers ignore it).
 The viewer's cmd `id` (at most 128 chars) is its own; the `cmdResult` it gets back carries that id and goes
 only to the viewer that sent the command.
 
-The relay keeps, per room: each producer's latest hello/tree/sessions and up to 500 items per session (dropped
-when a session is `gone`, or a producer has been offline 24 h). Snapshots carry no items; the UI asks with `open`.
-A `cmd` is forwarded only to the producer named, only if it is online and its last `control` was true; otherwise
-the relay answers `cmdResult ok:false` itself. Commands are rate limited (10 per 10 s per viewer).
+The relay keeps, per room, only its online windows' hello and control. The snapshot lists those windows with empty
+`workspaces` and `sessions` (and no `commands`/`resumable`); right after it the relay sends each of them `viewers`
+and `sync`, and their state arrives as `fwd` frames ending with `fwd synced`. Windows that are offline are not in
+the snapshot at all: a viewer that wants to show them keeps their last state itself. An `open` goes to the window
+named (nothing happens for an offline or unknown one; the viewer keeps what it has); its `backlog` frames go to
+that viewer only, and an open nobody answers is forgotten after 30 s. A `cmd` is forwarded only to the producer
+named, only if it is online and its last `control` was true; otherwise the relay answers `cmdResult ok:false`
+itself. Commands are rate limited (10 per 10 s per viewer).
 
 ## Push
 
@@ -417,22 +455,27 @@ Apple team; otherwise through Bark (https://bark.day.app), an iOS app that shows
 left alone. Tapping a native push opens its session (`producerId`, `sessionId` in the payload); tapping a Bark push
 opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which only navigates.
 
-- **When.** On a `session` frame, with the same rules as the app's local notifications: a known main session (not
-  one first seen after a hello, never a subagent) started waiting for a permission, an answer or the person, or
-  went from `working` to `done`. Not while any of the user's viewers said `focus active:true` in the last 70 s: the
+- **When.** Lite decides, and sends `alert`, with the same rules as the app's local notifications: a known main
+  session (not one Lite sees for the first time, never a subagent) started waiting for a permission, an answer or
+  the person (state became `waiting`, a `pending` appeared or its `key` changed; a plain wait only when the state
+  was not `waiting` before), or went from `working` to `done`. Lite sends it 2 s after the change, so the agent's
+  last message is read, and only if the session is still in that state with the same `pending.key` and not
+  `watched`; it is dropped, not queued, while the socket is down. Lite sends alerts whatever the `viewers` count.
+  The relay then holds the push back while any of the user's viewers said `focus active:true` in the last 70 s: the
   app repeats it every 25 s while in front, says `active:false` on leaving, and shows its own notification
   meanwhile (in the background it leaves that to the relay, once `route` is set). At most 30 pushes a minute per
   user, whichever way.
-  Nor while the session is `watched`: Lite sets it while its window is in front, the session's pane is the focused
+  Lite holds it back while the session is `watched`: set while its window is in front, the session's pane is the focused
   one of the shown workspace and the Mac had keyboard or mouse input in the last 30 s (the same rule keeps the Mac's
   own banner back; an alert from any other pane, or after 30 s away, is shown). The app shows no notification of its
   own for a `watched` session either. A change of `watched` alone keeps the session's `updatedAt`.
   Nor for a session the person muted in the app, or one of a muted workspace (`PUT /api/push/mute`, below): it
   still shows and counts as waiting there, and the app shows no notification of its own for it.
-- **What.** Title: the agent and what happened (`Claude Code · Permission needed`); subtitle: `window › workspace`;
-  body: the session's title, then the command asked for, the question with its options, or (waiting, finished)
-  the agent's last message as plain text, up to 1200 characters. Sent 2 s after the `session` frame, so that
-  message has arrived, and not at all if the session left that state meanwhile (the person answered). One thread
+- **What.** Lite writes the text. Title: the agent and what happened (`Claude Code · Permission needed`); subtitle:
+  `window › workspace` (empty parts left out); body: the session's title, then the command asked for (`tool:
+  summary`), the question with its options (`1. label`, a blank line between questions), or (waiting, finished)
+  the agent's last message as plain text (no fences, heading or emphasis marks, link targets), up to 1200
+  characters with `…`; `<Agent> session` when there is nothing else. The relay cuts a longer text the same way. One thread
   per session (a newer push replaces the older: APNs `apns-collapse-id`, Bark `id`); a permission or a question
   is time-sensitive (APNs `interruption-level`, Bark `level`). Bark's `group` is the window name. The app's own
   notifications are laid out the same way.
@@ -459,4 +502,5 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
 ## Grouping in the UI
 
 device → env (window) → workspace → pane → sessions (newest first, older collapsed). Each group shows how many
-sessions are `waiting`. An offline producer stays listed, greyed, with its last known state.
+sessions are `waiting`. An offline producer stays listed, greyed, with its last known state: the web page while it
+stays open, the iPhone app from its cache (bounded; see ios/).

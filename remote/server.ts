@@ -28,7 +28,6 @@ try {
 if (config.fakeAuth) console.warn('[remote] DEV_FAKE_AUTH=1: authentication is BYPASSED (development only)');
 
 const log = (msg: string) => console.log(`[remote] ${msg}`);
-const ALERT_DELAY_MS = 2000;
 const dataDir = process.env.DATA_DIR || null;
 if (!dataDir && !dev) console.warn('[remote] DATA_DIR is not set: push settings are kept in memory only');
 let apns: Apns | null = null;
@@ -47,13 +46,10 @@ const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), l
 });
 const relay = new Relay({
   log,
-  // A moment later: Lite sends the agent's last message after the state that raised the alert.
-  onAlert: (userId, a) =>
-    void setTimeout(() => {
-      const ctx = a.context();
-      // Muted in the app (the session or its workspace): it still shows there, only the push is left out.
-      if (ctx && !pusher.store.isMuted(userId, a.producerId, ctx.session.workspaceId, ctx.session.id)) void pusher.notify(userId, alertText(a.alert, ctx, a.producerId));
-    }, ALERT_DELAY_MS),
+  onAlert: (userId, { producerId, windowName, alert }) => {
+    // Muted in the app (the session or its workspace): it still shows there, only the push is left out.
+    if (!pusher.store.isMuted(userId, producerId, alert.workspaceId, alert.sessionId)) void pusher.notify(userId, alertText(alert, producerId, windowName));
+  },
 });
 const notifyIcon = readFileSync(join(import.meta.dirname, 'assets', 'notify-icon.png'));
 const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };

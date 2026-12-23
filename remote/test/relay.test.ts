@@ -36,7 +36,7 @@ function setup(opts: ConstructorParameters<typeof Relay>[0] = {}) {
 
 const hello = (deviceId = 'dev1', envId = 'env1', control = true) => ({
   t: 'hello',
-  v: 1,
+  v: 2,
   producerId: `${deviceId}:${envId}`,
   deviceId,
   deviceName: 'Test Mac',
@@ -59,12 +59,27 @@ const session = (id: string, over: Partial<Session> = {}): Session => ({
 
 const item = (seq: number, over: Partial<Item> = {}): Item => ({ id: `i${seq}`, seq, kind: 'assistant', text: `msg ${seq}`, ...over });
 
+/** A window's socket: the relay's `viewers` and `sync` frames are kept apart from what it is asked (`cmd`, `open`). */
+class ProducerConn extends FakeConn {
+  private status: unknown[] = [];
+  send(data: string) {
+    const m = JSON.parse(data) as { t?: string };
+    if (m.t === 'viewers' || m.t === 'sync') this.status.push(m);
+    else this.sent.push(m);
+  }
+  relayFrames() {
+    const out = this.status;
+    this.status = [];
+    return out;
+  }
+}
+
 function connectProducer(relay: Relay, user = 'user_a', deviceId = 'dev1', envId = 'env1', control = true) {
-  const conn = new FakeConn();
+  const conn = new ProducerConn();
   const link = relay.connectProducer(user, conn);
   const send = (m: unknown) => link.onMessage(JSON.stringify(m));
   send(hello(deviceId, envId, control));
-  return { conn, link, send, pid: `${deviceId}:${envId}` };
+  return { conn, link, send, pid: `${deviceId}:${envId}`, relayFrames: () => conn.relayFrames() };
 }
 
 function connectViewer(relay: Relay, user = 'user_a') {
@@ -74,7 +89,7 @@ function connectViewer(relay: Relay, user = 'user_a') {
   return { conn, link, send };
 }
 
-describe('snapshot and forwarding', () => {
+describe('snapshot and sync', () => {
   it('sends an empty snapshot first, then forwards producer messages', () => {
     const { relay } = setup();
     const v = connectViewer(relay);
@@ -82,246 +97,166 @@ describe('snapshot and forwarding', () => {
     const p = connectProducer(relay);
     p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [{ id: 'pane1', title: 'T', sessionIds: ['s1'] }] }] });
     p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'synced' });
     const msgs = v.conn.take();
-    expect(msgs.map((m) => (m.t === 'fwd' ? m.msg.t : m.t))).toEqual(['hello', 'tree', 'session']);
+    expect(msgs.map((m) => (m.t === 'fwd' ? m.msg.t : m.t))).toEqual(['hello', 'tree', 'session', 'synced']);
     expect(msgs.every((m) => m.t === 'fwd' && m.producerId === 'dev1:env1')).toBe(true);
   });
 
-  it('a late viewer gets the full state in the snapshot, without items', () => {
+  it('keeps nothing a window streams: a late viewer gets the online windows only, and each is asked to sync', () => {
     const { relay } = setup();
     const p = connectProducer(relay);
+    const off = connectProducer(relay, 'user_a', 'dev2', 'env2');
     p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [] }] });
-    p.send({ t: 'session', session: session('old', { updatedAt: 1 }) });
-    p.send({ t: 'session', session: session('new', { updatedAt: 5 }) });
-    p.send({ t: 'items', sessionId: 'new', reset: true, items: [item(1)] });
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1)] });
+    p.send({ t: 'commands', sessionId: 's1', commands: [{ name: 'compact', source: 'builtin' }] });
+    off.link.onClose();
+    expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 0 }]);
     const v = connectViewer(relay);
     const [snap] = v.conn.take();
-    expect(snap.t).toBe('snapshot');
-    if (snap.t !== 'snapshot') return;
-    expect(snap.producers).toHaveLength(1);
-    const ps = snap.producers[0];
-    expect(ps).toMatchObject({ producerId: 'dev1:env1', deviceName: 'Test Mac', envName: 'Main', online: true, control: true });
-    expect(ps.workspaces).toHaveLength(1);
-    expect(ps.sessions.map((s) => s.id)).toEqual(['new', 'old']);
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers).toEqual([
+      { producerId: 'dev1:env1', deviceId: 'dev1', deviceName: 'Test Mac', envId: 'env1', envName: 'Main', online: true, control: true, workspaces: [], sessions: [] },
+    ]);
     expect(JSON.stringify(snap)).not.toContain('msg 1');
+    expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 1 }, { t: 'sync' }]);
   });
 
-  it('forwards and keeps a session\'s tasks; old producers without tasks stay valid', () => {
+  it('tells windows the viewer count; a window that says hello while viewers are there is asked to sync', () => {
     const { relay } = setup();
+    const v1 = connectViewer(relay);
     const p = connectProducer(relay);
-    const tasks = [
-      { id: 'b1', kind: 'shell', title: 'npm run dev', state: 'running', startedAt: 10, background: true },
-      { id: 'c1', kind: 'subagent', title: 'Review (reviewer)', state: 'done', startedAt: 5, endedAt: 9 },
-    ];
-    p.send({ t: 'session', session: session('s1', { tasks }) });
-    p.send({ t: 'session', session: session('s2') });
-    const v = connectViewer(relay);
-    const [snap] = v.conn.take();
-    if (snap.t !== 'snapshot') throw new Error('snapshot first');
-    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
-    expect(byId.s1.tasks).toEqual(tasks);
-    expect(byId.s2.tasks).toBeUndefined();
-    // An update without tasks replaces the list (the producer always sends the current one).
-    p.send({ t: 'session', session: session('s1', { tasks: [{ ...tasks[0], state: 'killed', endedAt: 20 }] }) });
-    const [fwd] = v.conn.take();
-    expect(fwd.t === 'fwd' && fwd.msg.t === 'session' && fwd.msg.session.tasks?.[0].state).toBe('killed');
-    // Unknown kinds and states pass as strings (forward compatible).
-    p.send({ t: 'session', session: session('s1', { tasks: [{ id: 'w1', kind: 'workflow', title: 'Deploy', state: 'paused' }] }) });
-    expect(v.conn.take()).toHaveLength(1);
+    expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 1 }, { t: 'sync' }]);
+    const v2 = connectViewer(relay);
+    expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 2 }, { t: 'sync' }]);
+    v1.link.onClose();
+    v2.link.onClose();
+    expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 1 }, { t: 'viewers', count: 0 }]);
+    // A repeated hello on the same socket only refreshes names and control: no new sync.
+    p.send({ ...hello(), envName: 'Renamed' });
+    expect(p.relayFrames()).toEqual([]);
+    // Another user's viewer is not counted.
+    connectViewer(relay, 'user_b');
+    expect(p.relayFrames()).toEqual([]);
   });
 
-  it("keeps a session's model; sessions without one stay valid", () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1', { model: 'Opus 5.5' }) });
-    p.send({ t: 'session', session: session('s2') });
-    const v = connectViewer(relay);
-    const [snap] = v.conn.take();
-    if (snap.t !== 'snapshot') throw new Error('snapshot first');
-    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
-    expect([byId.s1.model, byId.s2.model]).toEqual(['Opus 5.5', undefined]);
-  });
-
-  it('a malformed task list is dropped, not the session or the socket', () => {
+  it('forwards sessions with tasks, model and subagent fields as they are; a malformed task list is dropped', () => {
     const { relay } = setup();
     const p = connectProducer(relay);
     const v = connectViewer(relay);
     v.conn.take();
-    p.send({ t: 'session', session: { ...session('s1'), tasks: [{ id: 'x', kind: 'shell' }] } });
+    const tasks = [{ id: 'b1', kind: 'workflow', title: 'Deploy', state: 'paused', startedAt: 10, background: true, sessionId: 's1/a1' }];
+    p.send({ t: 'session', session: session('s1', { tasks, model: 'Opus 5.5' }) });
+    p.send({ t: 'session', session: session('s1/a1', { parentId: 's1', taskId: 'b1' }) });
     p.send({ t: 'session', session: { ...session('s2'), tasks: 'nope' } });
     const msgs = v.conn.take();
-    expect(msgs.map((m) => m.t === 'fwd' && m.msg.t === 'session' && m.msg.session.id)).toEqual(['s1', 's2']);
-    expect(msgs.every((m) => m.t === 'fwd' && m.msg.t === 'session' && m.msg.session.tasks === undefined)).toBe(true);
+    const sessions = msgs.map((m) => (m.t === 'fwd' && m.msg.t === 'session' ? m.msg.session : null));
+    expect(sessions[0]).toMatchObject({ tasks, model: 'Opus 5.5' });
+    expect(sessions[1]).toMatchObject({ parentId: 's1', taskId: 'b1' });
+    expect(sessions[2]?.tasks).toBeUndefined();
     expect(p.conn.closed).toBeNull();
   });
 
-  it('open returns the backlog', () => {
+  it('forwards items and gone of any session (Lite decides what it streams)', () => {
     const { relay } = setup();
     const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(2)] });
-    p.send({ t: 'items', sessionId: 's1', items: [item(3)] });
     const v = connectViewer(relay);
     v.conn.take();
+    p.send({ t: 'items', sessionId: 'ghost', items: [item(1)] });
+    p.send({ t: 'gone', sessionId: 'ghost' });
+    expect(v.conn.take().map((m) => (m.t === 'fwd' ? m.msg.t : m.t))).toEqual(['items', 'gone']);
+  });
+});
+
+describe('open and backlog', () => {
+  function opened(opts: ConstructorParameters<typeof Relay>[0] = {}) {
+    const env = setup(opts);
+    const p = connectProducer(env.relay);
+    const v = connectViewer(env.relay);
+    v.conn.take();
+    p.conn.take();
+    p.relayFrames();
+    return { ...env, p, v };
+  }
+
+  it('asks the window and sends its answer to the viewer that opened the session only', () => {
+    const { relay, p, v } = opened();
+    const other = connectViewer(relay);
+    other.conn.take();
     v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(1), item(2), item(3)] }]);
-    // Unknown session of a known producer: empty backlog. Unknown producer: nothing.
-    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'nope' });
-    v.send({ t: 'open', producerId: 'x:y', sessionId: 's1' });
-    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 'nope', items: [] }]);
+    expect(p.conn.take()).toEqual([{ t: 'open', id: 'r1', sessionId: 's1' }]);
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(1), item(2)] });
+    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(1), item(2)] }]);
+    expect(other.conn.take()).toEqual([]);
+    // Answered: a late or repeated frame is dropped.
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(3)] });
+    expect(v.conn.take()).toEqual([]);
   });
 
-  it('splits a large backlog into frames under the budget', () => {
-    const { relay } = setup({ backlogFrameBytes: 2000 });
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    const items = Array.from({ length: 20 }, (_, i) => item(i, { text: 'x'.repeat(300) }));
-    p.send({ t: 'items', sessionId: 's1', reset: true, items });
-    const v = connectViewer(relay);
+  it('an empty answer still replaces; an unknown or offline window gets no open', () => {
+    const { p, v } = opened();
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'nope' });
+    p.send({ t: 'backlog', id: 'r1', sessionId: 'nope', items: [] });
+    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 'nope', items: [] }]);
+    p.conn.take();
+    v.send({ t: 'open', producerId: 'x:y', sessionId: 's1' });
+    p.link.onClose();
     v.conn.take();
     v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    expect(p.conn.take()).toEqual([]);
+    expect(v.conn.take()).toEqual([]);
+  });
+
+  it('joins the window\'s frames (more) into one backlog: the first replaces, the rest append', () => {
+    const { p, v } = opened();
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(1)], more: true });
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(2)], more: true });
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [] });
+    expect(v.conn.take()).toEqual([
+      { t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(1)] },
+      { t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(2)], append: true },
+    ]);
+  });
+
+  it('re-splits a frame to the viewer budget', () => {
+    const { p, v } = opened({ backlogFrameBytes: 2000 });
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    const items = Array.from({ length: 20 }, (_, i) => item(i, { text: 'x'.repeat(300) }));
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items });
     const frames = v.conn.take().filter((m) => m.t === 'backlog');
     expect(frames.length).toBeGreaterThan(1);
     expect(frames.every((f, i) => (i === 0 ? f.append === undefined : f.append === true))).toBe(true);
     expect(frames.flatMap((f) => f.items).map((i) => i.seq)).toEqual(items.map((i) => i.seq));
   });
 
-  it('ignores items for sessions the producer has not announced', () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    const v = connectViewer(relay);
+  it('takes an answer only from that window, for that session; a repeated open replaces the older', () => {
+    const { relay, p, v } = opened();
+    const p2 = connectProducer(relay, 'user_a', 'dev2', 'env2');
     v.conn.take();
-    p.send({ t: 'items', sessionId: 'ghost', items: [item(1)] });
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    p2.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(9)] });
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's2', items: [item(9)] });
     expect(v.conn.take()).toEqual([]);
-  });
-});
-
-describe('backlog', () => {
-  it('keeps at most 500 items, dropping the lowest seq', () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: Array.from({ length: 300 }, (_, i) => item(i)) });
-    p.send({ t: 'items', sessionId: 's1', items: Array.from({ length: 300 }, (_, i) => item(300 + i)) });
-    const v = connectViewer(relay);
     v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    const b = v.conn.last();
-    if (b.t !== 'backlog') throw new Error('no backlog');
-    expect(b.items).toHaveLength(500);
-    expect(b.items[0].seq).toBe(100);
-    expect(b.items.at(-1)!.seq).toBe(599);
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(1)] });
+    expect(v.conn.take()).toEqual([]);
+    p.send({ t: 'backlog', id: 'r2', sessionId: 's1', items: [item(2)] });
+    expect(v.conn.take()).toEqual([{ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [item(2)] }]);
   });
 
-  it('upserts items by id, orders by seq, and reset replaces', () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(3)] });
-    p.send({ t: 'items', sessionId: 's1', items: [item(2), item(3, { text: 'edited' })] });
-    const v = connectViewer(relay);
+  it('forgets an open after 30 s without an answer, when the viewer leaves, or the window goes', () => {
+    const { relay, p, v, advance } = opened();
     v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    let b = v.conn.last();
-    if (b.t !== 'backlog') throw new Error();
-    expect(b.items.map((i) => [i.seq, i.text])).toEqual([
-      [1, 'msg 1'],
-      [2, 'msg 2'],
-      [3, 'edited'],
-    ]);
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(9)] });
+    advance(30_000);
+    relay.sweep();
+    p.send({ t: 'backlog', id: 'r1', sessionId: 's1', items: [item(1)] });
+    expect(v.conn.take()).toEqual([]);
     v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    b = v.conn.last();
-    if (b.t !== 'backlog') throw new Error();
-    expect(b.items.map((i) => i.seq)).toEqual([9]);
-  });
-
-  it('gone drops the session and its items', () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1)] });
-    const v = connectViewer(relay);
-    v.conn.take();
-    p.send({ t: 'gone', sessionId: 's1' });
-    expect(v.conn.take()).toEqual([{ t: 'fwd', producerId: 'dev1:env1', msg: { t: 'gone', sessionId: 's1' } }]);
-    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    expect(v.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 's1', items: [] });
-    const v2 = connectViewer(relay);
-    const snap = v2.conn.last();
-    if (snap.t !== 'snapshot') throw new Error();
-    expect(snap.producers[0].sessions).toEqual([]);
-  });
-});
-
-describe('subagent sessions', () => {
-  const tasks = [{ id: 'toolu_1', kind: 'subagent', title: 'Explore (Explore)', state: 'running', startedAt: 3, sessionId: 'p1/a1' }];
-  function withChild() {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('p1', { tasks }) });
-    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 'toolu_1' }) });
-    p.send({ t: 'session', session: session('p1/a2', { parentId: 'p1', taskId: 'toolu_2', state: 'done' }) });
-    p.send({ t: 'session', session: session('other') });
-    p.send({ t: 'items', sessionId: 'p1/a1', reset: true, items: [item(1)] });
-    p.send({ t: 'items', sessionId: 'p1/a2', reset: true, items: [item(1)] });
-    const v = connectViewer(relay);
-    return { relay, p, v };
-  }
-  const goneIds = (msgs: ToViewer[]) => msgs.map((m) => (m.t === 'fwd' && m.msg.t === 'gone' ? m.msg.sessionId : `?${m.t}`));
-
-  it('keeps parentId, taskId and the task sessionId; sessions without them stay valid', () => {
-    const { v, p } = withChild();
-    const [snap] = v.conn.take();
-    if (snap.t !== 'snapshot') throw new Error('snapshot first');
-    const byId = Object.fromEntries(snap.producers[0].sessions.map((x) => [x.id, x]));
-    expect(byId['p1/a1']).toMatchObject({ parentId: 'p1', taskId: 'toolu_1' });
-    expect(byId.p1.tasks?.[0].sessionId).toBe('p1/a1');
-    expect(byId.other.parentId).toBeUndefined();
-    expect(byId.other.taskId).toBeUndefined();
-    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 'toolu_1', state: 'done' }) });
-    const [fwd] = v.conn.take();
-    expect(fwd.t === 'fwd' && fwd.msg.t === 'session' && fwd.msg.session.parentId).toBe('p1');
-  });
-
-  it("a parent's gone also drops its subagent sessions and their items, children first", () => {
-    const { relay, p, v } = withChild();
-    v.conn.take();
-    p.send({ t: 'gone', sessionId: 'p1' });
-    expect(goneIds(v.conn.take())).toEqual(['p1/a1', 'p1/a2', 'p1']);
-    v.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'p1/a1' });
-    expect(v.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 'p1/a1', items: [] });
-    const snap = connectViewer(relay).conn.last();
-    if (snap.t !== 'snapshot') throw new Error();
-    expect(snap.producers[0].sessions.map((x) => x.id)).toEqual(['other']);
-  });
-
-  it('is idempotent when Lite sends the children gone first', () => {
-    const { p, v } = withChild();
-    v.conn.take();
-    p.send({ t: 'gone', sessionId: 'p1/a1' });
-    p.send({ t: 'gone', sessionId: 'p1/a2' });
-    p.send({ t: 'gone', sessionId: 'p1' });
-    expect(goneIds(v.conn.take())).toEqual(['p1/a1', 'p1/a2', 'p1']);
-    // A child's own gone leaves the parent alone.
-    const w = withChild();
-    w.v.conn.take();
-    w.p.send({ t: 'gone', sessionId: 'p1/a1' });
-    expect(goneIds(w.v.conn.take())).toEqual(['p1/a1']);
-    const snap = connectViewer(w.relay).conn.last();
-    if (snap.t !== 'snapshot') throw new Error();
-    expect(snap.producers[0].sessions.map((x) => x.id).sort()).toEqual(['other', 'p1', 'p1/a2']);
-  });
-
-  it('refuses commands for a subagent session without forwarding them', () => {
-    const { p, v } = withChild();
-    v.conn.take();
-    p.conn.take();
-    v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'interrupt' });
-    v.send({ t: 'cmd', id: 'c2', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'permission', key: 'k', option: 1 });
-    v.send({ t: 'cmd', id: 'c3', producerId: 'dev1:env1', sessionId: 'p1/a1', action: 'answer', key: 'k', answers: [{ picks: [1] }] });
-    expect(v.conn.take()).toEqual(
-      ['c1', 'c2', 'c3'].map((id) => ({ t: 'cmdResult', id, ok: false, error: 'a subagent session is read only' })),
-    );
-    expect(p.conn.take()).toEqual([]);
+    v.link.onClose();
+    p.send({ t: 'backlog', id: 'r2', sessionId: 's1', items: [item(1)] });
+    expect(v.conn.take()).toEqual([]);
   });
 });
 
@@ -343,6 +278,16 @@ describe('producer lifecycle', () => {
     expect(conn3.closed?.code).toBe(CLOSE.protocol);
   });
 
+  it('closes an older Lite (hello v1) and asks for an update', () => {
+    const { relay } = setup();
+    const v = connectViewer(relay);
+    v.conn.take();
+    const conn = new FakeConn();
+    relay.connectProducer('user_a', conn).onMessage(JSON.stringify({ ...hello(), v: 1 }));
+    expect(conn.closed).toEqual({ code: CLOSE.outdated, reason: 'update SplitGrid Lite' });
+    expect(v.conn.take()).toEqual([]);
+  });
+
   it('ignores unknown message types and invalid known ones after hello', () => {
     const { relay } = setup();
     const p = connectProducer(relay);
@@ -354,46 +299,15 @@ describe('producer lifecycle', () => {
     expect(v.conn.take()).toEqual([]);
   });
 
-  it('marks a producer offline on close, keeps its state, and drops it after 24 h', () => {
-    const { relay, advance } = setup();
+  it('forgets a window when it goes offline: viewers keep its state themselves', () => {
+    const { relay } = setup();
     const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1)] });
     const v = connectViewer(relay);
     v.conn.take();
     p.link.onClose();
     expect(v.conn.take()).toEqual([{ t: 'offline', producerId: 'dev1:env1' }]);
-
-    const late = connectViewer(relay);
-    const snap = late.conn.last();
-    if (snap.t !== 'snapshot') throw new Error();
-    expect(snap.producers[0]).toMatchObject({ online: false });
-    expect(snap.producers[0].sessions).toHaveLength(1);
-    late.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
-    expect(late.conn.last()).toMatchObject({ t: 'backlog', items: [item(1)] });
-
-    advance(24 * 3600 * 1000 - 1);
-    relay.sweep();
-    expect(v.conn.take()).toEqual([]);
-    advance(1);
-    relay.sweep();
-    expect(v.conn.take()).toEqual([{ t: 'removed', producerId: 'dev1:env1' }]);
-    const v3 = connectViewer(relay);
-    expect(v3.conn.last()).toEqual({ t: 'snapshot', producers: [] });
-  });
-
-  it('a reconnecting producer starts afresh', () => {
-    const { relay } = setup();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1') });
-    p.link.onClose();
-    const p2 = connectProducer(relay);
-    p2.send({ t: 'session', session: session('s2') });
-    const v = connectViewer(relay);
-    const snap = v.conn.last();
-    if (snap.t !== 'snapshot') throw new Error();
-    expect(snap.producers[0].online).toBe(true);
-    expect(snap.producers[0].sessions.map((s) => s.id)).toEqual(['s2']);
+    expect(connectViewer(relay).conn.last()).toEqual({ t: 'snapshot', producers: [] });
+    expect(relay.stats()).toMatchObject({ online: 0 });
   });
 
   it('a second socket for the same window replaces the first; the old close does not mark it offline', () => {
@@ -405,9 +319,9 @@ describe('producer lifecycle', () => {
     expect(p1.conn.closed?.code).toBe(CLOSE.replaced);
     const msgs = v.conn.take();
     expect(msgs.map((m) => (m.t === 'fwd' ? `fwd:${m.msg.t}` : m.t))).toEqual(['offline', 'fwd:hello']);
+    expect(p2.relayFrames()).toEqual([{ t: 'viewers', count: 1 }, { t: 'sync' }]);
     p1.link.onClose(); // the transport's close event arrives later
     expect(v.conn.take()).toEqual([]);
-    p2.send({ t: 'session', session: session('s1') });
     const snap = connectViewer(relay).conn.last();
     if (snap.t !== 'snapshot') throw new Error();
     expect(snap.producers[0].online).toBe(true);
@@ -470,19 +384,22 @@ describe('commands', () => {
     expect(v.conn.last()).toMatchObject({ t: 'cmdResult', id: 'c3', ok: false });
   });
 
-  it('refuses for an offline producer, an unknown producer or session, and an empty prompt', () => {
+  it('refuses for an offline or unknown producer and an empty prompt; an unknown session is the window\'s call', () => {
     const { p, v } = ready();
     v.send(prompt('a', { producerId: 'x:y' }));
-    v.send(prompt('b', { sessionId: 'nope' }));
     v.send(prompt('c', { text: '   ' }));
+    v.send(prompt('b', { sessionId: 'nope' }));
+    const [fwd] = p.conn.take<{ id: string; sessionId: string }>();
+    expect(fwd).toMatchObject({ t: 'cmd', sessionId: 'nope', action: 'prompt', text: 'hello' });
+    p.send({ t: 'cmdResult', id: fwd.id, ok: false, error: 'unknown_session' });
     p.link.onClose();
     v.send(prompt('d'));
     const res = v.conn.take().filter((m) => m.t === 'cmdResult');
-    expect(res.map((m) => m.t === 'cmdResult' && [m.id, m.ok])).toEqual([
-      ['a', false],
-      ['b', false],
-      ['c', false],
-      ['d', false],
+    expect(res.map((m) => m.t === 'cmdResult' && [m.id, m.ok, m.error])).toEqual([
+      ['a', false, 'the window is offline'],
+      ['c', false, 'empty prompt'],
+      ['b', false, 'unknown_session'],
+      ['d', false, 'the window is offline'],
     ]);
     expect(p.conn.take()).toEqual([]);
   });
@@ -682,32 +599,30 @@ describe('room isolation', () => {
     const { relay } = setup();
     const a = connectProducer(relay, 'user_a');
     const b = connectProducer(relay, 'user_b'); // same producer id, different user
-    a.send({ t: 'session', session: session('sa') });
-    b.send({ t: 'session', session: session('sb') });
     const va = connectViewer(relay, 'user_a');
     const vb = connectViewer(relay, 'user_b');
-    const sa = va.conn.take()[0];
-    const sb = vb.conn.take()[0];
-    if (sa.t !== 'snapshot' || sb.t !== 'snapshot') throw new Error();
-    expect(sa.producers[0].sessions.map((s) => s.id)).toEqual(['sa']);
-    expect(sb.producers[0].sessions.map((s) => s.id)).toEqual(['sb']);
-
+    va.conn.take();
+    vb.conn.take();
+    expect([a.relayFrames(), b.relayFrames()]).toEqual([
+      [{ t: 'viewers', count: 0 }, { t: 'viewers', count: 1 }, { t: 'sync' }],
+      [{ t: 'viewers', count: 0 }, { t: 'viewers', count: 1 }, { t: 'sync' }],
+    ]);
+    a.send({ t: 'session', session: session('sa') });
     a.send({ t: 'items', sessionId: 'sa', items: [item(1)] });
     expect(vb.conn.take()).toEqual([]);
-    expect(va.conn.take()).toHaveLength(1);
+    expect(va.conn.take()).toHaveLength(2);
 
-    // Viewer B cannot reach A's session or producer.
+    // Viewer B reaches only its own window (which refuses a session it doesn't have), never A's.
     a.conn.take();
     b.conn.take();
     vb.send({ t: 'cmd', id: 'x', producerId: 'dev1:env1', sessionId: 'sa', action: 'interrupt' });
-    expect(a.conn.take()).toEqual([]);
-    expect(b.conn.take()).toEqual([]);
-    expect(vb.conn.last()).toMatchObject({ t: 'cmdResult', id: 'x', ok: false });
     vb.send({ t: 'open', producerId: 'dev1:env1', sessionId: 'sa' });
-    expect(vb.conn.last()).toEqual({ t: 'backlog', producerId: 'dev1:env1', sessionId: 'sa', items: [] });
+    expect(a.conn.take()).toEqual([]);
+    expect(b.conn.take().map((m) => (m as { t: string }).t)).toEqual(['cmd', 'open']);
+    // A's answer to an id B's window was given goes nowhere.
+    a.send({ t: 'backlog', id: 'r2', sessionId: 'sa', items: [item(1)] });
+    expect(vb.conn.take()).toEqual([]);
 
-    vb.conn.take();
-    va.conn.take();
     a.link.onClose();
     expect(vb.conn.take()).toEqual([]);
     expect(va.conn.take()).toEqual([{ t: 'offline', producerId: 'dev1:env1' }]);
@@ -784,7 +699,6 @@ describe('launchers and spawn', () => {
       const [snap] = v.conn.take();
       if (snap.t !== 'snapshot') throw new Error('snapshot first');
       expect(snap.producers[0].launchers ?? []).toEqual([]);
-      expect(snap.producers[0].sessions).toHaveLength(1);
       v.send(spawn('c1'));
       expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'c1', ok: false, error: 'unknown_launcher' });
       expect(p.conn.take()).toEqual([]);
@@ -796,19 +710,14 @@ describe('launchers and spawn', () => {
     expect(snap.producers[0].launchers).toHaveLength(50);
   });
 
-  it('forwards close for a pane of the tree only', () => {
+  it('forwards close with only its pane (whether the tree has it is the window\'s call)', () => {
     const { p, v } = ready();
-    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W', panes: [{ id: 'pane1', title: 'claude', sessionIds: ['s1'] }] }] });
     v.conn.take();
     p.conn.take();
     v.send({ t: 'cmd', id: 'c1', producerId: 'dev1:env1', sessionId: 's1', action: 'close', paneId: 'pane1' });
     expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: '', action: 'close', paneId: 'pane1' }]);
-    v.send({ t: 'cmd', id: 'c2', producerId: 'dev1:env1', sessionId: '', action: 'close', paneId: 'other' });
     v.send({ t: 'cmd', id: 'c3', producerId: 'dev1:env1', sessionId: '', action: 'close' });
-    expect(v.conn.take()).toEqual([
-      { t: 'cmdResult', id: 'c2', ok: false, error: 'unknown_pane' },
-      { t: 'cmdResult', id: 'c3', ok: false, error: 'unknown_pane' },
-    ]);
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c3', ok: false, error: 'unknown_pane' }]);
     expect(p.conn.take()).toEqual([]);
   });
 
@@ -825,28 +734,23 @@ describe('launchers and spawn', () => {
     expect(p.conn.take()).toEqual([{ t: 'cmd', id: 'r2', sessionId: '', action: 'spawn', workspaceId: 'ws1', launcher: 'agy' }]);
   });
 
-  it('refuses unknown launchers and workspaces without forwarding', () => {
+  it('refuses unknown launchers and a missing workspace without forwarding', () => {
     const { p, v } = ready();
     v.conn.take();
     v.send(spawn('a', { launcher: 'bash' }));
     v.send(spawn('b', { launcher: undefined }));
-    v.send(spawn('c', { workspaceId: 'nope' }));
     v.send(spawn('d', { workspaceId: undefined }));
     v.send(spawn('e', { launcher: 'CCC' }));
     expect(v.conn.take()).toEqual([
       { t: 'cmdResult', id: 'a', ok: false, error: 'unknown_launcher' },
       { t: 'cmdResult', id: 'b', ok: false, error: 'unknown_launcher' },
-      { t: 'cmdResult', id: 'c', ok: false, error: 'unknown_workspace' },
       { t: 'cmdResult', id: 'd', ok: false, error: 'unknown_workspace' },
       { t: 'cmdResult', id: 'e', ok: false, error: 'unknown_launcher' },
     ]);
     expect(p.conn.take()).toEqual([]);
-    // A workspace that appears in a later tree is accepted.
-    p.send({ t: 'tree', workspaces: [{ id: 'ws2', name: 'W2', panes: [] }] });
-    v.send(spawn('f', { workspaceId: 'ws2' }));
-    v.send(spawn('g'));
+    // Whether the workspace exists is the window's call.
+    v.send(spawn('f', { workspaceId: 'nope' }));
     expect(p.conn.take()).toHaveLength(1);
-    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'g', ok: false, error: 'unknown_workspace' });
   });
 
   it('gates spawn like other commands: control, online, rate limit, timeout', () => {
@@ -893,87 +797,43 @@ describe('slash commands', () => {
   function ready() {
     const { relay } = setup();
     const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('p1') });
-    p.send({ t: 'session', session: session('p1/a1', { parentId: 'p1', taskId: 't1' }) });
-    p.send({ t: 'session', session: session('s2') });
     const v = connectViewer(relay);
     v.conn.take();
     return { relay, p, v };
   }
-  const snapOf = (relay: Relay) => {
-    const snap = connectViewer(relay).conn.last();
-    if (snap.t !== 'snapshot') throw new Error('snapshot first');
-    return snap.producers[0];
-  };
+  const resumable = [
+    { id: 'old-1', title: 'Fix the login redirect', updatedAt: 1_700_000_000_000, prompts: 4 },
+    { id: 'old-2', title: '', updatedAt: 1_699_000_000_000 },
+  ];
 
-  it('forwards the latest list per session and includes it in the snapshot', () => {
+  it('forwards each list as it is, with its resumable list; nothing is kept', () => {
     const { relay, p, v } = ready();
-    expect(snapOf(relay).commands).toBeUndefined();
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
+    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable });
     p.send({ t: 'commands', sessionId: 's2', commands: [] });
     expect(v.conn.take()).toEqual([
-      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds } },
+      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds, resumable } },
       { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 's2', commands: [] } },
     ]);
-    expect(snapOf(relay).commands).toEqual({ p1: cmds, s2: [] });
-    p.send({ t: 'commands', sessionId: 'p1', commands: [cmds[1]] });
-    expect(snapOf(relay).commands?.p1).toEqual([cmds[1]]);
+    const snap = connectViewer(relay).conn.last();
+    if (snap.t !== 'snapshot') throw new Error('snapshot first');
+    expect(snap.producers[0].commands).toBeUndefined();
+    expect(snap.producers[0].resumable).toBeUndefined();
   });
 
-  it('drops commands for unknown sessions and invalid lists', () => {
-    const { relay, p, v } = ready();
-    p.send({ t: 'commands', sessionId: 'nope', commands: cmds });
+  it('drops invalid lists', () => {
+    const { p, v } = ready();
     p.send({ t: 'commands', sessionId: 'p1', commands: Array.from({ length: 301 }, (_, i) => ({ name: `c${i}`, source: 'user' })) });
     p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: '', source: 'user' }] });
     p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: 'x' }] });
     p.send({ t: 'commands', sessionId: 'p1', commands: [{ name: 'x', source: 'user', description: 'd'.repeat(1025) }] });
     expect(v.conn.take()).toEqual([]);
     expect(p.conn.closed).toBeNull();
-    expect(snapOf(relay).commands).toBeUndefined();
     p.send({ t: 'commands', sessionId: 'p1', commands: Array.from({ length: 300 }, (_, i) => ({ name: `c${i}`, source: 'user' })) });
-    expect(snapOf(relay).commands?.p1).toHaveLength(300);
-  });
-
-  it('drops them with the session, its subagents and a new hello', () => {
-    const { relay, p } = ready();
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
-    p.send({ t: 'commands', sessionId: 'p1/a1', commands: cmds });
-    p.send({ t: 'commands', sessionId: 's2', commands: cmds });
-    p.send({ t: 'gone', sessionId: 'p1' });
-    expect(Object.keys(snapOf(relay).commands ?? {})).toEqual(['s2']);
-    // The session coming back does not bring the old list back.
-    p.send({ t: 'session', session: session('p1') });
-    expect(Object.keys(snapOf(relay).commands ?? {})).toEqual(['s2']);
-    // A new socket's hello starts afresh.
-    const p2 = connectProducer(relay);
-    p2.send({ t: 'session', session: session('s2') });
-    expect(snapOf(relay).commands).toBeUndefined();
-  });
-
-  const resumable = [
-    { id: 'old-1', title: 'Fix the login redirect', updatedAt: 1_700_000_000_000, prompts: 4 },
-    { id: 'old-2', title: '', updatedAt: 1_699_000_000_000 },
-  ];
-
-  it('keeps the resumable list with the commands, in fwd and in the snapshot', () => {
-    const { relay, p, v } = ready();
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable });
-    p.send({ t: 'commands', sessionId: 's2', commands: cmds });
-    expect(v.conn.take()).toEqual([
-      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds, resumable } },
-      { t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 's2', commands: cmds } },
-    ]);
-    expect(snapOf(relay).resumable).toEqual({ p1: resumable });
-    // The whole list each time: a frame without one clears it.
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: [resumable[1]] });
-    expect(snapOf(relay).resumable).toEqual({ p1: [resumable[1]] });
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds });
-    expect(snapOf(relay).resumable).toBeUndefined();
-    expect(snapOf(relay).commands?.p1).toEqual(cmds);
+    expect(v.conn.take()).toHaveLength(1);
   });
 
   it('drops a malformed resumable list but keeps the commands', () => {
-    const { relay, p, v } = ready();
+    const { p, v } = ready();
     const bad = [
       Array.from({ length: 51 }, (_, i) => ({ id: `r${i}`, title: 't', updatedAt: 1 })),
       [{ id: '', title: 't', updatedAt: 1 }],
@@ -990,24 +850,12 @@ describe('slash commands', () => {
       p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: r });
       const [fwd] = v.conn.take();
       expect(fwd).toEqual({ t: 'fwd', producerId: 'dev1:env1', msg: { t: 'commands', sessionId: 'p1', commands: cmds } });
-      expect(snapOf(relay).commands?.p1).toEqual(cmds);
-      expect(snapOf(relay).resumable).toBeUndefined();
     }
     expect(p.conn.closed).toBeNull();
     const max = Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`.padEnd(512, 'x'), title: 't'.repeat(1024), updatedAt: i, prompts: 0 }));
     p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable: max });
-    expect(snapOf(relay).resumable?.p1).toHaveLength(50);
-  });
-
-  it('drops the resumable list with the session and a new hello', () => {
-    const { relay, p } = ready();
-    p.send({ t: 'commands', sessionId: 'p1', commands: cmds, resumable });
-    p.send({ t: 'commands', sessionId: 's2', commands: cmds, resumable });
-    p.send({ t: 'gone', sessionId: 'p1' });
-    expect(Object.keys(snapOf(relay).resumable ?? {})).toEqual(['s2']);
-    const p2 = connectProducer(relay);
-    p2.send({ t: 'session', session: session('s2') });
-    expect(snapOf(relay).resumable).toBeUndefined();
+    const [fwd] = v.conn.take();
+    expect(fwd.t === 'fwd' && fwd.msg.t === 'commands' && fwd.msg.resumable).toHaveLength(50);
   });
 });
 
@@ -1032,10 +880,10 @@ describe('workspace management and listDir', () => {
   const cmd = (id: string, action: string, over: Record<string, unknown> = {}) => ({ t: 'cmd', id, producerId: PID, sessionId: '', action, ...over });
 
   it('keeps active on the tree; anything but true reads as absent and keeps the tree', () => {
-    const { p, v, relay } = ready();
-    const snap = connectViewer(relay).conn.last();
-    if (snap.t !== 'snapshot') throw new Error('snapshot first');
-    expect(snap.producers[0].workspaces.map((w) => w.active)).toEqual([true, undefined]);
+    const { p, v } = ready();
+    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W1', panes: [], active: true }] });
+    const [kept] = v.conn.take();
+    expect(kept.t === 'fwd' && kept.msg.t === 'tree' && kept.msg.workspaces[0].active).toBe(true);
     p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'W1', panes: [], active: false }, { id: 'ws2', name: 'W2', panes: [], active: 'yes' }] });
     expect(p.conn.closed).toBeNull();
     const [fwd] = v.conn.take();
@@ -1065,10 +913,9 @@ describe('workspace management and listDir', () => {
     ]);
   });
 
-  it('refuses workspace ids that are not in the tree, and missing name or folder, without forwarding', () => {
+  it('refuses a missing workspace id, name or folder without forwarding (an unknown id is the window\'s call)', () => {
     const { p, v } = ready(true, { rateLimit: { count: 100, windowMs: 10_000 } });
     for (const action of ['wsRename', 'wsFolder', 'wsClose', 'wsActivate']) {
-      v.send(cmd(`${action}-x`, action, { workspaceId: 'nope', name: 'N', cwd: '/d' }));
       v.send(cmd(`${action}-y`, action, { name: 'N', cwd: '/d' }));
     }
     v.send(cmd('n1', 'wsRename', { workspaceId: 'ws1' }));
@@ -1077,22 +924,15 @@ describe('workspace management and listDir', () => {
     v.send(cmd('f2', 'wsFolder', { workspaceId: 'ws1', cwd: '' }));
     const errs = v.conn.take().map((m) => (m.t === 'cmdResult' ? [m.id, m.error] : null));
     expect(errs).toEqual([
-      ...['wsRename', 'wsFolder', 'wsClose', 'wsActivate'].flatMap((a) => [
-        [`${a}-x`, 'unknown_workspace'],
-        [`${a}-y`, 'unknown_workspace'],
-      ]),
+      ...['wsRename', 'wsFolder', 'wsClose', 'wsActivate'].map((a) => [`${a}-y`, 'unknown_workspace']),
       ['n1', 'bad_name'],
       ['n2', 'bad_name'],
       ['f1', 'bad_folder'],
       ['f2', 'bad_folder'],
     ]);
     expect(p.conn.take()).toEqual([]);
-    // A workspace that appears in a later tree is accepted; one that left is refused.
-    p.send({ t: 'tree', workspaces: [{ id: 'ws3', name: 'W3', panes: [] }] });
-    v.send(cmd('k', 'wsActivate', { workspaceId: 'ws3' }));
-    v.send(cmd('l', 'wsActivate', { workspaceId: 'ws1' }));
+    v.send(cmd('k', 'wsActivate', { workspaceId: 'nope' }));
     expect(p.conn.take()).toHaveLength(1);
-    expect(v.conn.last()).toEqual({ t: 'cmdResult', id: 'l', ok: false, error: 'unknown_workspace' });
   });
 
   it('enforces the field limits: name 100, cwd and path 4096', () => {
@@ -1169,7 +1009,7 @@ describe('workspace management and listDir', () => {
 
     const { p, v } = ready();
     v.send({ ...cmd('c', 'listDir'), producerId: 'dev1:other' });
-    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c', ok: false, error: 'unknown window' }]);
+    expect(v.conn.take()).toEqual([{ t: 'cmdResult', id: 'c', ok: false, error: 'the window is offline' }]);
     v.send(cmd('d', 'wsActivate', { workspaceId: 'ws2' }));
     p.conn.take();
     p.link.onClose();
@@ -1286,7 +1126,7 @@ describe('files', () => {
     expect(relay.stats().rooms).toBe(1);
   });
 
-  it('only from a window that allows it, for a file an item lists', () => {
+  it('only from a window that allows it; the window checks the path', () => {
     const off = ready(false);
     const s1 = new Sink();
     off.relay.pullFile('user_a', req, s1);
@@ -1298,16 +1138,21 @@ describe('files', () => {
     up.relay.pullFile('user_a', req, new Sink());
     expect(up.p.conn.take()).toEqual([{ t: 'cmd', id: 'r1', sessionId: 's1', action: 'file', path: FILE.path, offset: 0 }]);
     const { relay, p } = ready();
-    const cases: [Partial<typeof req>, number][] = [[{ path: '/etc/passwd' }, 404], [{ sessionId: 'nope' }, 404], [{ producerId: 'x:y' }, 404]];
-    for (const [over, status] of cases) {
+    // An unknown window is an offline one; another user's window is out of reach.
+    for (const [user, over] of [['user_a', { producerId: 'x:y' }], ['user_b', {}]] as const) {
       const s = new Sink();
-      relay.pullFile('user_a', { ...req, ...over }, s);
-      expect(s.failed?.[0]).toBe(status);
+      relay.pullFile(user, { ...req, ...over }, s);
+      expect(s.failed?.[0]).toBe(503);
     }
-    const other = new Sink();
-    relay.pullFile('user_b', req, other);
-    expect(other.failed?.[0]).toBe(404);
     expect(p.conn.take()).toEqual([]);
+    // Whether the path is one an item of a main session lists is the window's call: its refusals map to statuses.
+    for (const [error, status] of [['unknown_file', 404], ['unknown_session', 404], ['files_disabled', 403]] as const) {
+      const s = new Sink();
+      relay.pullFile('user_a', { ...req, path: '/etc/passwd' }, s);
+      const [ask] = p.conn.take<{ id: string }>();
+      p.send({ t: 'cmdResult', id: ask.id, ok: false, error });
+      expect(s.failed).toEqual([status, error]);
+    }
   });
 
   it("maps the window's refusals and catches a file that changes or lies", async () => {
@@ -1354,107 +1199,81 @@ describe('files', () => {
 });
 
 describe('alerts', () => {
-  const perm = (key: string) => ({ kind: 'permission' as const, key, tool: 'Bash', summary: 'rm -rf build' });
+  const alertFrame = (over: Record<string, unknown> = {}) => ({
+    t: 'alert',
+    sessionId: 's1',
+    workspaceId: 'ws1',
+    kind: 'finished',
+    title: 'Claude Code · Finished',
+    subtitle: 'Main › splitgrid-rs',
+    body: 'All green.',
+    ...over,
+  });
 
   function alerting(opts: ConstructorParameters<typeof Relay>[0] = {}) {
-    const alerts: { user: string; kind: string; session: string; window: string }[] = [];
-    const s = setup({ onAlert: (user, a) => alerts.push({ user, kind: a.alert.kind, session: a.session.id, window: a.windowName }), ...opts });
-    return { ...s, alerts };
+    const events: (AlertEvent & { user: string })[] = [];
+    const s = setup({ onAlert: (user, a) => events.push({ user, ...a }), ...opts });
+    return { ...s, events };
   }
 
-  it('alerts when a known session starts waiting or finishes, not when it first appears', () => {
-    const { relay, alerts } = alerting();
+  it('passes a window\'s alert on with the window, and never to viewers', () => {
+    const { relay, events } = alerting();
     const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1') }) });
-    expect(alerts).toEqual([]);
-    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
-    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k2') }) });
-    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k2') }) });
-    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
-    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    expect(alerts).toEqual([
-      { user: 'user_a', kind: 'permission', session: 's1', window: 'Main' },
-      { user: 'user_a', kind: 'finished', session: 's1', window: 'Main' },
+    const v = connectViewer(relay);
+    v.conn.take();
+    p.send(alertFrame({ kind: 'permission', title: 'Claude Code · Permission needed' }));
+    expect(events).toEqual([
+      {
+        user: 'user_a',
+        producerId: 'dev1:env1',
+        windowName: 'Main',
+        alert: { t: 'alert', sessionId: 's1', workspaceId: 'ws1', kind: 'permission', title: 'Claude Code · Permission needed', subtitle: 'Main › splitgrid-rs', body: 'All green.' },
+      },
     ]);
+    expect(v.conn.take()).toEqual([]);
+    // A malformed one is dropped, not the socket.
+    p.send(alertFrame({ kind: 'dance' }));
+    p.send(alertFrame({ sessionId: '' }));
+    expect(events).toHaveLength(1);
+    expect(p.conn.closed).toBeNull();
   });
 
-  it('a window that reconnects re-announces its sessions without alerting', () => {
-    const { relay, alerts } = alerting();
+  it('session frames alone never alert: Lite decides', () => {
+    const { relay, events } = alerting();
     const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
-    const again = connectProducer(relay);
-    again.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    expect(alerts).toEqual([]);
-  });
-
-  it('no alert while the user is looking at the session on the Mac (watched)', () => {
-    const { relay, alerts } = alerting();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('s1', { state: 'working', watched: true }) });
-    p.send({ t: 'session', session: session('s1', { state: 'done', watched: true }) });
-    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1'), watched: true }) });
-    expect(alerts).toEqual([]);
     p.send({ t: 'session', session: session('s1', { state: 'working' }) });
     p.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    expect(alerts.map((a) => a.kind)).toEqual(['finished']);
-  });
-
-  it('subagent sessions never alert', () => {
-    const { relay, alerts } = alerting();
-    const p = connectProducer(relay);
-    p.send({ t: 'session', session: session('sub', { parentId: 's1' }) });
-    p.send({ t: 'session', session: session('sub', { parentId: 's1', state: 'done' }) });
-    expect(alerts).toEqual([]);
+    expect(events).toEqual([]);
   });
 
   it('waits while an app says it is in front, until it says otherwise or stops repeating it', () => {
-    const { relay, alerts, advance } = alerting({ focusTtlMs: 60_000 });
+    const { relay, events, advance } = alerting({ focusTtlMs: 60_000 });
     const p = connectProducer(relay);
     const v = connectViewer(relay);
-    const flip = () => {
-      p.send({ t: 'session', session: session('s1', { state: 'working' }) });
-      p.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    };
-    p.send({ t: 'session', session: session('s1') });
     v.send({ t: 'focus', active: true });
-    flip();
-    expect(alerts).toHaveLength(0);
+    p.send(alertFrame());
+    expect(events).toHaveLength(0);
     v.send({ t: 'focus', active: false });
-    flip();
-    expect(alerts).toHaveLength(1);
+    p.send(alertFrame());
+    expect(events).toHaveLength(1);
     v.send({ t: 'focus', active: true });
     advance(60_000);
-    flip();
-    expect(alerts).toHaveLength(2);
+    p.send(alertFrame());
+    expect(events).toHaveLength(2);
     // Another user's app in front changes nothing here.
     connectViewer(relay, 'user_b').send({ t: 'focus', active: true });
-    flip();
-    expect(alerts).toHaveLength(3);
-  });
-
-  it('the context, read later, has the workspace and the last reply, or nothing once the person answered', () => {
-    const events: AlertEvent[] = [];
-    const { relay } = setup({ onAlert: (_u, a) => events.push(a) });
-    const p = connectProducer(relay);
-    p.send({ t: 'tree', workspaces: [{ id: 'ws1', name: 'splitgrid-rs', panes: [] }] });
-    p.send({ t: 'session', session: session('s1') });
-    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    p.send({ t: 'items', sessionId: 's1', reset: true, items: [item(1), item(2, { kind: 'user', text: 'thanks' }), item(3, { text: 'All green.' })] });
-    expect(events[0].context()).toMatchObject({ windowName: 'Main', workspaceName: 'splitgrid-rs', lastText: 'All green.' });
-    p.send({ t: 'session', session: session('s1', { state: 'waiting', pending: perm('k1') }) });
-    p.send({ t: 'session', session: session('s1', { state: 'working' }) });
-    expect(events[1].context()).toBeNull();
-    expect(events[0].context()).toBeNull();
+    p.send(alertFrame());
+    expect(events).toHaveLength(3);
   });
 
   it('a viewer that closes no longer holds pushes back', () => {
-    const { relay, alerts } = alerting();
+    const { relay, events } = alerting();
     const p = connectProducer(relay);
     const v = connectViewer(relay);
-    p.send({ t: 'session', session: session('s1') });
     v.send({ t: 'focus', active: true });
     v.link.onClose();
-    p.send({ t: 'session', session: session('s1', { state: 'done' }) });
-    expect(alerts).toHaveLength(1);
+    p.send(alertFrame());
+    expect(events).toHaveLength(1);
   });
 });
+

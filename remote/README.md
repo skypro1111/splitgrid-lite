@@ -95,9 +95,9 @@ location = /api/upload {
 }
 ```
 
-State is in memory (one process, one node): a restart drops it and Lite windows re-send everything on reconnect.
-The one exception is the push settings (PROTOCOL.md, "Push": Bark keys and the phones registered for native
-pushes), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a volume (`-v ~/splitgrid-remote/data:/data -e
+The relay keeps no session data (PROTOCOL.md): it forwards what Lite windows stream to the viewers connected at
+that moment, and holds only each online window's hello in memory. A restart costs nothing but reconnects. The one
+thing on disk is the push settings (PROTOCOL.md, "Push": Bark keys, the phones registered for native pushes, mutes), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a volume (`-v ~/splitgrid-remote/data:/data -e
 DATA_DIR=/data`) so they survive a redeploy. Native pushes also need the APNs key: put the `.p8` in that volume and
 set `APNS_KEY_FILE`, `APNS_KEY_ID` and `APNS_TEAM_ID` (see `.env.example`); the log says `APNs on` at start.
 

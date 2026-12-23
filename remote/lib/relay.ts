@@ -1,26 +1,26 @@
 // Relay state machine for SplitGrid Remote (PROTOCOL.md). Transport-free: sockets are passed in as `Conn`s and
 // the clock is injectable, so the whole thing is unit tested without a network.
+//
+// It keeps nothing of what the windows stream (no tree, sessions, items or commands, no offline windows): per online
+// window only its hello and control switch, which routing needs. Viewers get the state from the windows themselves
+// (`sync`), and a session's history when they open it (`open` → the window's `backlog`).
 import { randomUUID } from 'node:crypto';
-import { sessionAlert, type AlertContext, type SessionAlert } from './alerts';
-import { mergeItems } from './items';
 import {
-  BACKLOG_CAP,
   MAX_FILE_BYTES,
   MAX_FRAME_BYTES,
   MAX_UPLOAD_BYTES,
+  PROTOCOL_V,
   parseProducerMsg,
   parseViewerMsg,
+  type Alert,
+  type Backlog,
   type FwdMsg,
   type Hello,
-  type Item,
   type ProducerState,
   type RelayCmd,
-  type Resumable,
-  type Session,
-  type SlashCommand,
+  type RelayToProducer,
   type ToViewer,
   type ViewerCmd,
-  type Workspace,
   UPLOAD_CHUNK_BYTES,
 } from './protocol';
 import type { ChunkSource, UploadRequest } from './upload';
@@ -34,8 +34,6 @@ export interface RelayOptions {
   now?: () => number;
   newId?: () => string;
   log?: (msg: string) => void;
-  /** How long an offline producer's last state is kept. */
-  offlineTtlMs?: number;
   /** A forwarded command without a `cmdResult` fails after this long. */
   cmdTimeoutMs?: number;
   rateLimit?: { count: number; windowMs: number };
@@ -47,7 +45,7 @@ export interface RelayOptions {
   maxPulls?: number;
   /** Attachments being uploaded to windows at once, per room (apart from `maxPulls`). */
   maxUploads?: number;
-  /** A session started needing the person (or finished) while no app of theirs is in front: push it. */
+  /** A window says a session needs the person (or finished), and no app of theirs is in front: push it. */
   onAlert?: (userId: string, alert: AlertEvent) => void;
   /** How long an app's `focus` (active) counts without being repeated. */
   focusTtlMs?: number;
@@ -56,13 +54,7 @@ export interface RelayOptions {
 export interface AlertEvent {
   producerId: string;
   windowName: string;
-  session: Session;
-  alert: SessionAlert;
-  /**
-   * What the push says, read when it is sent (a moment later, so the agent's last message has arrived too): null if
-   * the session is gone or no longer in the state that raised the alert (the person answered meanwhile).
-   */
-  context: () => AlertContext | null;
+  alert: Alert;
 }
 
 
@@ -117,6 +109,8 @@ type ChunkAnswer = { ok: boolean; error?: string; data?: unknown };
 
 /** Lite's `file` refusals as HTTP statuses. */
 const FILE_STATUS: Record<string, number> = { unknown_file: 404, unknown_session: 404, files_disabled: 403, too_large: 413 };
+/** Lite's `upload` refusals that have a status of their own (the rest are 502 with Lite's code). */
+const UPLOAD_STATUS: Record<string, number> = { unknown_session: 404, control_off: 403, uploads_disabled: 409 };
 
 /** Close codes the relay uses on its sockets. */
 export const CLOSE = {
@@ -124,20 +118,25 @@ export const CLOSE = {
   protocol: 4400,
   unauthorized: 4401,
   forbidden: 4403,
+  /** A producer older than this relay's protocol (`hello.v`): Lite has to be updated. */
+  outdated: 4426,
 } as const;
 
+/** An online window: all the relay keeps of it. */
 interface ProducerRec {
   hello: Hello;
   control: boolean;
-  link: ProducerLink | null;
-  offlineSince: number | null;
-  workspaces: Workspace[];
-  sessions: Map<string, Session>;
-  items: Map<string, Item[]>;
-  /** The latest slash commands per session. */
-  commands: Map<string, SlashCommand[]>;
-  /** The latest `resumable` list per session, for sessions whose `commands` frame carried one. */
-  resumable: Map<string, Resumable[]>;
+  link: ProducerLink;
+}
+
+/** A viewer's `open`, waiting for the window's `backlog`. */
+interface PendingOpen {
+  viewer: ViewerLink;
+  producerId: string;
+  sessionId: string;
+  /** No frame of it was sent to the viewer yet (the first replaces, the rest append). */
+  first: boolean;
+  deadline: number;
 }
 
 interface PendingCmd {
@@ -152,6 +151,8 @@ class Room {
   readonly producers = new Map<string, ProducerRec>();
   readonly viewers = new Set<ViewerLink>();
   readonly pending = new Map<string, PendingCmd>();
+  /** Viewers' `open`s, by the relay id the window answers with. */
+  readonly opens = new Map<string, PendingOpen>();
   /** Files being pulled for viewers, by the relay id of the chunk each one waits for. */
   readonly pulls = new Map<string, FilePull>();
   readonly activePulls = new Set<FilePull>();
@@ -211,7 +212,6 @@ export class Relay {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly log: (msg: string) => void;
-  private readonly offlineTtlMs: number;
   private readonly cmdTimeoutMs: number;
   private readonly rate: { count: number; windowMs: number };
   private readonly listDirRate: { count: number; windowMs: number };
@@ -225,7 +225,6 @@ export class Relay {
     this.now = opts.now ?? Date.now;
     this.newId = opts.newId ?? randomUUID;
     this.log = opts.log ?? (() => {});
-    this.offlineTtlMs = opts.offlineTtlMs ?? 24 * 60 * 60 * 1000;
     this.cmdTimeoutMs = opts.cmdTimeoutMs ?? 30_000;
     this.rate = opts.rateLimit ?? { count: 10, windowMs: 10_000 };
     this.listDirRate = opts.listDirRateLimit ?? { count: 30, windowMs: 10_000 };
@@ -256,20 +255,33 @@ export class Relay {
     const room = this.room(userId);
     const v = new ViewerLink(this, room, conn);
     room.viewers.add(v);
+    // The online windows only, without their state: each sends it again for this viewer (`sync`), as `fwd` frames.
     this.sendTo(v, { t: 'snapshot', producers: [...room.producers.values()].map(producerState) });
+    this.viewersChanged(room, true);
     return v;
   }
 
-  /** Drops producers offline past the TTL, fails timed-out commands, forgets empty rooms. Call periodically. */
+  /** Tells every window of the room how many viewers there are, and (`sync`) to send its whole state again. */
+  private viewersChanged(room: Room, sync: boolean) {
+    for (const rec of room.producers.values()) {
+      this.toProducer(rec.link, { t: 'viewers', count: room.viewers.size });
+      if (sync) this.toProducer(rec.link, { t: 'sync' });
+    }
+  }
+
+  private toProducer(link: ProducerLink, msg: RelayToProducer) {
+    try {
+      link.conn.send(JSON.stringify(msg));
+    } catch {
+      /* socket closing; its close handler cleans up */
+    }
+  }
+
+  /** Fails timed-out commands, forgets unanswered opens and empty rooms. Call periodically. */
   sweep() {
     const now = this.now();
     for (const [userId, room] of this.rooms) {
-      for (const [pid, rec] of room.producers) {
-        if (rec.offlineSince !== null && now - rec.offlineSince >= this.offlineTtlMs) {
-          room.producers.delete(pid);
-          this.broadcast(room, { t: 'removed', producerId: pid });
-        }
-      }
+      for (const [oid, o] of room.opens) if (now >= o.deadline) room.opens.delete(oid);
       for (const [cid, p] of room.pending) {
         if (now >= p.deadline) {
           room.pending.delete(cid);
@@ -283,15 +295,13 @@ export class Relay {
   }
 
   stats() {
-    let producers = 0;
     let online = 0;
     let viewers = 0;
     for (const r of this.rooms.values()) {
-      producers += r.producers.size;
+      online += r.producers.size;
       viewers += r.viewers.size;
-      for (const p of r.producers.values()) if (p.link) online++;
     }
-    return { rooms: this.rooms.size, producers, online, viewers };
+    return { rooms: this.rooms.size, online, viewers };
   }
 
   // ── producers ─────────────────────────────────────────────────────────────
@@ -310,44 +320,21 @@ export class Relay {
     const room = link.room;
     const pid = rec.hello.producerId;
     switch (msg.t) {
+      // The window's state and its changes go straight through: nothing of them is kept.
       case 'tree':
-        rec.workspaces = msg.workspaces;
-        return this.fwd(room, pid, msg);
-      case 'session': {
-        const prev = rec.sessions.get(msg.session.id);
-        rec.sessions.set(msg.session.id, msg.session);
-        this.fwd(room, pid, msg);
-        return this.maybeAlert(room, rec, prev, msg.session);
-      }
-      case 'items': {
-        // Items for a session the producer has not announced are dropped (Lite sends `session` first).
-        if (!rec.sessions.has(msg.sessionId)) return;
-        const prev = msg.reset ? [] : (rec.items.get(msg.sessionId) ?? []);
-        rec.items.set(msg.sessionId, mergeItems(prev, msg.items, BACKLOG_CAP));
-        return this.fwd(room, pid, msg);
-      }
+      case 'session':
+      case 'items':
       case 'commands':
-        // Like items: only for a session the producer has announced.
-        if (!rec.sessions.has(msg.sessionId)) return;
-        rec.commands.set(msg.sessionId, msg.commands);
-        // The whole list each time: a frame without one clears the last.
-        if (msg.resumable) rec.resumable.set(msg.sessionId, msg.resumable);
-        else rec.resumable.delete(msg.sessionId);
+      case 'gone':
+      case 'synced':
         return this.fwd(room, pid, msg);
-      case 'gone': {
-        // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
-        const children: string[] = [];
-        for (const x of rec.sessions.values()) if (x.parentId === msg.sessionId) children.push(x.id);
-        for (const cid of children) {
-          dropSession(rec, cid);
-          this.fwd(room, pid, { t: 'gone', sessionId: cid });
-        }
-        dropSession(rec, msg.sessionId);
-        return this.fwd(room, pid, msg);
-      }
       case 'control':
         rec.control = msg.control;
         return this.fwd(room, pid, msg);
+      case 'backlog':
+        return this.backlogFrame(room, pid, msg);
+      case 'alert':
+        return this.maybeAlert(room, rec, msg);
       case 'cmdResult': {
         const pull = room.pulls.get(msg.id);
         if (pull) {
@@ -377,37 +364,34 @@ export class Relay {
     }
   }
 
-  /** An app in front shows its own notification (or the session itself), so no push then; nor while the user is
-   * looking at the session's pane on the Mac (`watched`). */
-  private maybeAlert(room: Room, rec: ProducerRec, prev: Session | undefined, next: Session) {
+  /** Lite decides what is worth an alert (and holds it back while the person looks at the pane on the Mac). An app
+   * in front shows its own notification (or the session itself), so no push then. */
+  private maybeAlert(room: Room, rec: ProducerRec, alert: Alert) {
     if (!this.onAlert) return;
-    const alert = sessionAlert(prev, next);
-    if (!alert || next.watched) return;
     const now = this.now();
     for (const v of room.viewers) if (v.focusUntil > now) return;
     try {
-      const context = (): AlertContext | null => {
-        const now = rec.sessions.get(next.id);
-        if (!now || now.watched || now.state !== next.state || (now.pending?.key ?? null) !== (next.pending?.key ?? null)) return null;
-        const items = rec.items.get(next.id) ?? [];
-        let lastText = '';
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (items[i].kind === 'assistant' && items[i].text?.trim()) {
-            lastText = items[i].text!;
-            break;
-          }
-        }
-        const workspaceName = rec.workspaces.find((w) => w.id === now.workspaceId)?.name ?? '';
-        return { windowName: rec.hello.envName, workspaceName, session: now, lastText };
-      };
-      this.onAlert(room.userId, { producerId: rec.hello.producerId, windowName: rec.hello.envName, session: next, alert, context });
+      this.onAlert(room.userId, { producerId: rec.hello.producerId, windowName: rec.hello.envName, alert });
     } catch (e) {
       this.log(`alert failed: ${(e as Error).message}`);
     }
   }
 
+  /** A frame of the window's answer to an `open`: to the viewer that asked, re-split to the viewer's frame budget. */
+  private backlogFrame(room: Room, producerId: string, msg: Backlog) {
+    const o = room.opens.get(msg.id);
+    if (!o || o.producerId !== producerId || o.sessionId !== msg.sessionId) return;
+    if (msg.more) o.deadline = this.now() + this.cmdTimeoutMs;
+    else room.opens.delete(msg.id);
+    if (o.viewer.closed) return room.opens.delete(msg.id);
+    if (!msg.items.length && !o.first) return;
+    this.sendBacklog(o.viewer, producerId, msg.sessionId, msg.items, o.first);
+    o.first = false;
+  }
+
   private hello(link: ProducerLink, msg: Hello) {
     const room = link.room;
+    if (msg.v < PROTOCOL_V) return this.closeProducer(link, CLOSE.outdated, 'update SplitGrid Lite');
     if (msg.producerId !== `${msg.deviceId}:${msg.envId}`) return this.closeProducer(link, CLOSE.protocol, 'producerId must be deviceId:envId');
     if (link.rec) {
       // A repeated hello on the same socket only refreshes the names and the control switch.
@@ -417,7 +401,7 @@ export class Relay {
       return this.fwd(room, msg.producerId, msg);
     }
     let rec = room.producers.get(msg.producerId);
-    if (rec?.link && rec.link !== link) {
+    if (rec && rec.link !== link) {
       // Same window connected again (e.g. after a network change): the newer socket wins.
       // Viewers see it go offline first, so they reset its sessions on the hello that follows.
       const old = rec.link;
@@ -426,21 +410,13 @@ export class Relay {
       this.broadcast(room, { t: 'offline', producerId: msg.producerId });
     }
     if (rec) this.failPending(room, msg.producerId, 'the window reconnected');
-    // A hello on a new connection starts the producer afresh: Lite re-sends tree, sessions and items next.
-    rec = {
-      hello: msg,
-      control: msg.control,
-      link,
-      offlineSince: null,
-      workspaces: [],
-      sessions: new Map(),
-      items: new Map(),
-      commands: new Map(),
-      resumable: new Map(),
-    };
+    // A hello on a new connection starts the producer afresh: viewers reset it, and it sends its state on `sync`.
+    rec = { hello: msg, control: msg.control, link };
     room.producers.set(msg.producerId, rec);
     link.rec = rec;
     this.fwd(room, msg.producerId, msg);
+    this.toProducer(link, { t: 'viewers', count: room.viewers.size });
+    if (room.viewers.size) this.toProducer(link, { t: 'sync' });
   }
 
   producerClosed(link: ProducerLink) {
@@ -449,9 +425,9 @@ export class Relay {
     link.rec = null;
     // A socket that was replaced by a newer one no longer owns the producer.
     if (!rec || rec.link !== link) return;
-    rec.link = null;
-    rec.offlineSince = this.now();
     const room = link.room;
+    // Forgotten at once: viewers keep its last state themselves.
+    room.producers.delete(rec.hello.producerId);
     this.failPending(room, rec.hello.producerId, 'the window went offline');
     this.broadcast(room, { t: 'offline', producerId: rec.hello.producerId });
   }
@@ -469,6 +445,7 @@ export class Relay {
   private failPending(room: Room, producerId: string, error: string) {
     for (const pull of room.activePulls) if (pull.producerId === producerId) this.endPull(room, pull, 503, error);
     for (const up of room.activeUploads) if (up.producerId === producerId) this.endUpload(room, up, 503, 'offline');
+    for (const [oid, o] of room.opens) if (o.producerId === producerId) room.opens.delete(oid);
     for (const [cid, p] of room.pending) {
       if (p.producerId !== producerId) continue;
       room.pending.delete(cid);
@@ -494,9 +471,16 @@ export class Relay {
       return;
     }
     if (msg.t === 'open') {
-      const rec = v.room.producers.get(msg.producerId);
+      // The window answers with the session's last items; an offline or unknown window: nothing (the viewer keeps
+      // what it has).
+      const room = v.room;
+      const rec = room.producers.get(msg.producerId);
       if (!rec) return;
-      this.sendBacklog(v, msg.producerId, msg.sessionId, rec.items.get(msg.sessionId) ?? []);
+      // One open per viewer and session at a time: a repeated one replaces the older.
+      for (const [oid, o] of room.opens) if (o.viewer === v && o.producerId === msg.producerId && o.sessionId === msg.sessionId) room.opens.delete(oid);
+      const id = this.newId();
+      room.opens.set(id, { viewer: v, producerId: msg.producerId, sessionId: msg.sessionId, first: true, deadline: this.now() + this.cmdTimeoutMs });
+      this.toProducer(rec.link, { t: 'open', id, sessionId: msg.sessionId });
       return;
     }
     this.viewerCmd(v, msg);
@@ -513,30 +497,28 @@ export class Relay {
 
     const room = v.room;
     const rec = room.producers.get(msg.producerId);
-    if (!rec) return fail('unknown window');
-    if (!rec.link) return fail('the window is offline');
+    // An unknown window is an offline one: the relay forgets a window when it goes.
+    if (!rec) return fail('the window is offline');
     if (!rec.control) return fail('control is off in this window');
     const relayId = this.newId();
     if (msg.action === 'spawn') {
-      // Not tied to a session. Only a launcher the window offered, only in a workspace of its tree.
+      // Not tied to a session. Only a launcher the window offered; whether the workspace exists is Lite's call.
       const launcher = msg.launcher ?? '';
       if (!rec.hello.launchers?.some((l) => l.cmd === launcher)) return fail('unknown_launcher');
       const workspaceId = msg.workspaceId ?? '';
-      if (!rec.workspaces.some((w) => w.id === workspaceId)) return fail('unknown_workspace');
+      if (!workspaceId) return fail('unknown_workspace');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawn', workspaceId, launcher });
     }
     if (msg.action === 'close') {
-      // Not tied to a session: only a pane the window's tree shows (one with agent sessions).
+      // Not tied to a session: only a pane of the window's tree (one with agent sessions), which Lite checks.
       const paneId = msg.paneId ?? '';
-      if (!rec.workspaces.some((w) => w.panes.some((p) => p.id === paneId))) return fail('unknown_pane');
+      if (!paneId) return fail('unknown_pane');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
     }
     // Workspace management and folder listing: not tied to a session either. Only the fields of the action go on;
-    // whether a folder exists or a name fits after trimming is Lite's call (`bad_folder`, `bad_name`).
-    const wsId = () => {
-      const workspaceId = msg.workspaceId ?? '';
-      return rec.workspaces.some((w) => w.id === workspaceId) ? workspaceId : null;
-    };
+    // whether the workspace exists, a folder exists or a name fits after trimming is Lite's call
+    // (`unknown_workspace`, `bad_folder`, `bad_name`).
+    const wsId = () => msg.workspaceId || null;
     switch (msg.action) {
       case 'wsCreate': {
         const out: RelayCmd = { t: 'cmd', id: relayId, sessionId: '', action: 'wsCreate' };
@@ -569,9 +551,8 @@ export class Relay {
         return this.forward(v, rec, msg.id, out);
       }
     }
-    const sess = rec.sessions.get(msg.sessionId);
-    if (!sess) return fail('unknown session');
-    if (sess.parentId !== undefined) return fail('a subagent session is read only');
+    // Whether the session is the window's, and a main one (a subagent's is read only), is Lite's call.
+    if (!msg.sessionId) return fail('unknown session');
     let out: RelayCmd;
     switch (msg.action) {
       case 'prompt': {
@@ -605,7 +586,6 @@ export class Relay {
   private forward(v: ViewerLink, rec: ProducerRec, viewerCmdId: string, out: RelayCmd) {
     const room = v.room;
     const link = rec.link;
-    if (!link) return this.sendTo(v, { t: 'cmdResult', id: viewerCmdId, ok: false, error: 'the window is offline' });
     room.pending.set(out.id, { viewer: v, viewerCmdId, producerId: rec.hello.producerId, deadline: this.now() + this.cmdTimeoutMs });
     try {
       link.conn.send(JSON.stringify(out));
@@ -619,15 +599,16 @@ export class Relay {
     const room = v.room;
     room.viewers.delete(v);
     for (const [cid, p] of room.pending) if (p.viewer === v) room.pending.delete(cid);
+    for (const [oid, o] of room.opens) if (o.viewer === v) room.opens.delete(oid);
+    this.viewersChanged(room, false);
   }
 
-  private sendBacklog(v: ViewerLink, producerId: string, sessionId: string, items: Item[]) {
+  private sendBacklog(v: ViewerLink, producerId: string, sessionId: string, items: Backlog['items'], first: boolean) {
     // Split so no frame passes the budget; the first frame replaces, the rest append.
     // Serialize each item once so large backlogs don't stringify every item twice.
     const prefix = `{"t":"backlog","producerId":${JSON.stringify(producerId)},"sessionId":${JSON.stringify(sessionId)},"items":[`;
     let chunk: string[] = [];
     let size = 0;
-    let first = true;
     const flush = () => {
       this.sendRaw(v, `${prefix}${chunk.join(',')}${first ? ']}' : '],"append":true}'}`);
       first = false;
@@ -648,8 +629,8 @@ export class Relay {
 
   /**
    * Sends `req.path` from the window to `sink`, a chunk at a time: the next is asked for only once the last is
-   * written out. Only a file an item of the session lists, from a window whose hello said `files` (or `uploads`, for
-   * which Lite serves only the session's attachments). Returns a
+   * written out. Only from a window whose hello said `files` (or `uploads`, for which Lite serves only the session's
+   * attachments); that the file is one an item of a main session lists is Lite's check. Returns a
    * function that stops it (the viewer went away).
    */
   pullFile(userId: string, req: FileRequest, sink: FileSink): () => void {
@@ -659,14 +640,10 @@ export class Relay {
       sink.fail(status, error);
       return () => {};
     };
-    if (!rec) return refuse(404, 'unknown window');
-    if (!rec.link) return refuse(503, 'the window is offline');
+    if (!rec) return refuse(503, 'the window is offline');
     // A window that takes attachments lets the phone read its own back even with files off: Lite answers only for
     // a file in the session's upload folder, `files_disabled` for any other.
     if (rec.hello.files !== true && rec.hello.uploads !== true) return refuse(403, 'opening files is off in this window');
-    const sess = rec.sessions.get(req.sessionId);
-    if (!sess || sess.parentId !== undefined) return refuse(404, 'unknown session');
-    if (!rec.items.get(req.sessionId)?.some((i) => i.files?.some((f) => f.path === req.path))) return refuse(404, 'unknown_file');
     if (room.activePulls.size >= this.maxPulls) return refuse(429, 'too many files at once, try again shortly');
     const pull: FilePull = { ...req, sink, offset: 0, size: null, asking: null, deadline: 0, done: false };
     room.activePulls.add(pull);
@@ -742,8 +719,8 @@ export class Relay {
   /**
    * Pushes an attachment from `body` to the window as `upload` chunks (PROTOCOL.md, "Attachments"): a chunk is read
    * from the body only once the window answered the one before, so at most one is held. The last chunk's answer
-   * (`{path, size}`) goes to `sink.done`. Only to a main session of a window whose hello said `uploads` and whose
-   * control is on. `req.size` is the whole body's (checked against the cap before). Returns a function that stops
+   * (`{path, size}`) goes to `sink.done`. Only to a window whose hello said `uploads` and whose control is on; that
+   * the session is a main one of the window is Lite's check (`unknown_session`). `req.size` is the whole body's (checked against the cap before). Returns a function that stops
    * it (the viewer went away); the window drops the partial file on its own.
    */
   pushUpload(userId: string, req: UploadRequest, body: ChunkSource, sink: UploadSink): () => void {
@@ -753,11 +730,9 @@ export class Relay {
       sink.fail(status, error);
       return () => {};
     };
-    const sess = rec?.sessions.get(req.sessionId);
-    if (!rec || !sess || sess.parentId !== undefined) return refuse(404, 'unknown_session');
+    if (!rec) return refuse(503, 'offline');
     if (rec.hello.uploads !== true) return refuse(409, 'uploads_unsupported');
     if (!rec.control) return refuse(403, 'control_off');
-    if (!rec.link) return refuse(503, 'offline');
     if (!Number.isSafeInteger(req.size) || req.size < 0 || req.size > MAX_UPLOAD_BYTES) return refuse(413, 'too_large');
     if (room.activeUploads.size >= this.maxUploads) return refuse(429, 'too_many_uploads');
     const up: Upload = { ...req, uploadId: randomUUID(), sink, offset: 0, asking: null, deadline: Number.POSITIVE_INFINITY, done: false, answered: null };
@@ -776,7 +751,7 @@ export class Relay {
       const last = up.offset + buf.length === up.size;
       const ans = await this.sendUploadChunk(room, up, buf);
       if (!ans || up.done) return;
-      if (!ans.ok) return this.endUpload(room, up, 502, ans.error || 'refused');
+      if (!ans.ok) return this.endUpload(room, up, UPLOAD_STATUS[ans.error ?? ''] ?? 502, ans.error || 'refused');
       up.offset += buf.length;
       const d = ans.data as { received?: unknown; path?: unknown; size?: unknown } | undefined;
       if (!last) {
@@ -862,13 +837,6 @@ function cmdIdOf(raw: string): string | null {
   }
 }
 
-function dropSession(rec: ProducerRec, sessionId: string) {
-  rec.sessions.delete(sessionId);
-  rec.items.delete(sessionId);
-  rec.commands.delete(sessionId);
-  rec.resumable.delete(sessionId);
-}
-
 function producerState(rec: ProducerRec): ProducerState {
   const h = rec.hello;
   const out: ProducerState = {
@@ -877,15 +845,14 @@ function producerState(rec: ProducerRec): ProducerState {
     deviceName: h.deviceName,
     envId: h.envId,
     envName: h.envName,
-    online: rec.link !== null,
+    online: true,
     control: rec.control,
-    workspaces: rec.workspaces,
-    sessions: [...rec.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt),
+    // Its state follows as `fwd` frames, once it answers `sync`.
+    workspaces: [],
+    sessions: [],
   };
   if (h.launchers) out.launchers = h.launchers;
   if (h.files) out.files = true;
   if (h.uploads) out.uploads = true;
-  if (rec.commands.size) out.commands = Object.fromEntries(rec.commands);
-  if (rec.resumable.size) out.resumable = Object.fromEntries(rec.resumable);
   return out;
 }
