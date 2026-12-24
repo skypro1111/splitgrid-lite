@@ -15,7 +15,7 @@ sql-core = { path = "crates/sql-core" }
 
 [package]
 name = "splitgrid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
