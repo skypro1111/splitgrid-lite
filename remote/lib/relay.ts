@@ -8,7 +8,7 @@
 // A v1 window (Lite 0.1.0) answers neither `sync` nor `open`: for it alone the relay keeps a bounded copy of what it
 // streams while it is online and answers for it (lib/legacy.ts; PROTOCOL.md, "v1 producers (compatibility)").
 import { randomUUID } from 'node:crypto';
-import { LegacyStore, legacyAlert, sessionAlert, stillAlerting, type LegacyLimits } from './legacy';
+import { LEGACY_USER_BYTES, LegacyPool, LegacyStore, legacyAlert, sessionAlert, stillAlerting, type LegacyLimits } from './legacy';
 import {
   MAX_FILE_BYTES,
   MAX_FRAME_BYTES,
@@ -35,6 +35,8 @@ import type { ChunkSource, UploadRequest } from './upload';
 export interface Conn {
   send(data: string): void;
   close(code: number, reason: string): void;
+  /** Bytes sent and not yet written to the network (`ws.bufferedAmount`); absent: always 0. */
+  buffered?(): number;
 }
 
 export interface RelayOptions {
@@ -63,7 +65,15 @@ export interface RelayOptions {
   /** A v1 window's first burst ends (`synced` to viewers) after this long without a state frame, or `legacySyncMaxMs` after its hello. */
   legacySyncQuietMs?: number;
   legacySyncMaxMs?: number;
-  legacyLimits?: LegacyLimits;
+  legacyLimits?: Partial<LegacyLimits>;
+  /** Bytes all of one user's v1 windows' copies may hold together. */
+  legacyUserBytes?: number;
+  /** v1 windows one user may have online; one more is closed with `CLOSE.tooManyLegacy`. */
+  legacyWindows?: number;
+  /** `open`s of v1 windows' sessions a viewer may send (each is answered from the relay's copy). */
+  legacyOpenRateLimit?: { count: number; windowMs: number };
+  /** A viewer with more than this still to be written out gets no replay of a v1 window's session. */
+  maxViewerBuffered?: number;
 }
 
 export interface AlertEvent {
@@ -135,6 +145,8 @@ export const CLOSE = {
   forbidden: 4403,
   /** A producer older than the oldest protocol this relay serves (`LEGACY_V`): Lite has to be updated. */
   outdated: 4426,
+  /** One v1 window more than a user may have online (`legacyWindows`): those windows' Lite has to be updated. */
+  tooManyLegacy: 4429,
 } as const;
 
 /** The oldest `hello.v` served: v1 windows are answered for from a copy the relay keeps (`legacy`). */
@@ -147,6 +159,8 @@ interface Legacy {
   syncAt: number | null;
   /** The latest `syncAt` may move to. */
   syncBy: number;
+  /** A refusal over the budget was logged. */
+  overLogged: boolean;
 }
 
 /** An online window: all the relay keeps of it (and, of a v1 window, its `legacy` copy). */
@@ -175,7 +189,11 @@ interface PendingCmd {
 }
 
 class Room {
-  constructor(readonly userId: string) {}
+  constructor(
+    readonly userId: string,
+    /** What the user's v1 windows' copies hold together. */
+    readonly legacyPool: LegacyPool,
+  ) {}
   readonly producers = new Map<string, ProducerRec>();
   readonly viewers = new Set<ViewerLink>();
   readonly pending = new Map<string, PendingCmd>();
@@ -218,6 +236,10 @@ export class ViewerLink {
   readonly listDirTimes: number[] = [];
   /** Until when the app said it is in front (0: it isn't, or never said). */
   focusUntil = 0;
+  /** When it opened sessions of v1 windows, for their rate limit. */
+  readonly legacyOpenTimes: number[] = [];
+  /** v1 windows' sessions (`producerId\nsessionId`) whose replay may still be in its outgoing buffer. */
+  readonly legacyReplays = new Set<string>();
   constructor(
     private readonly relay: Relay,
     readonly room: Room,
@@ -252,7 +274,11 @@ export class Relay {
   private readonly legacyAlertDelayMs: number;
   private readonly legacySyncQuietMs: number;
   private readonly legacySyncMaxMs: number;
-  private readonly legacyLimits: LegacyLimits | undefined;
+  private readonly legacyLimits: Partial<LegacyLimits>;
+  private readonly legacyUserBytes: number;
+  private readonly legacyWindows: number;
+  private readonly legacyOpenRate: { count: number; windowMs: number };
+  private readonly maxViewerBuffered: number;
 
   constructor(opts: RelayOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -270,13 +296,17 @@ export class Relay {
     this.legacyAlertDelayMs = opts.legacyAlertDelayMs ?? 2_000;
     this.legacySyncQuietMs = opts.legacySyncQuietMs ?? 2_000;
     this.legacySyncMaxMs = opts.legacySyncMaxMs ?? 15_000;
-    this.legacyLimits = opts.legacyLimits;
+    this.legacyLimits = opts.legacyLimits ?? {};
+    this.legacyUserBytes = opts.legacyUserBytes ?? LEGACY_USER_BYTES;
+    this.legacyWindows = opts.legacyWindows ?? 20;
+    this.legacyOpenRate = opts.legacyOpenRateLimit ?? { count: 30, windowMs: 10_000 };
+    this.maxViewerBuffered = opts.maxViewerBuffered ?? 8 * 1024 * 1024;
   }
 
   private room(userId: string): Room {
     let r = this.rooms.get(userId);
     if (!r) {
-      r = new Room(userId);
+      r = new Room(userId, new LegacyPool(this.legacyUserBytes));
       this.rooms.set(userId, r);
     }
     return r;
@@ -419,14 +449,15 @@ export class Relay {
     };
     switch (msg.t) {
       case 'tree':
-        st.workspaces = msg.workspaces;
+        if (!st.putTree(msg.workspaces)) return this.overBudget(legacy, 'a tree');
         burst();
         return this.fwd(room, pid, msg);
       case 'session': {
-        const prev = st.putSession(msg.session);
+        const put = st.putSession(msg.session);
+        if (!put.ok) return this.overBudget(legacy, 'a session');
         burst();
         this.fwd(room, pid, msg);
-        return this.legacyAlert(room, rec, legacy, prev, msg.session);
+        return this.legacyAlert(room, rec, legacy, put.prev, msg.session);
       }
       case 'items':
         // Items for a session the window has not announced are dropped (Lite sends `session` first).
@@ -434,7 +465,8 @@ export class Relay {
         burst();
         return this.fwd(room, pid, msg);
       case 'commands':
-        if (!st.putCommands(msg.sessionId, msg.commands, msg.resumable)) return;
+        if (!st.sessions.has(msg.sessionId)) return;
+        if (!st.putCommands(msg.sessionId, msg.commands, msg.resumable)) return this.overBudget(legacy, 'a command list');
         burst();
         return this.fwd(room, pid, msg);
       case 'gone':
@@ -448,6 +480,14 @@ export class Relay {
         return this.cmdResult(room, pid, msg);
       // `synced`, `backlog` and `alert` are v2 frames: a v1 window doesn't send them.
     }
+  }
+
+  /** State of a v1 window that doesn't fit its copy's budget (or the user's) even without items: refused, neither
+   * kept nor forwarded, so the copy and what viewers see stay the same. Logged once per window. */
+  private overBudget(legacy: Legacy, what: string) {
+    if (legacy.overLogged) return;
+    legacy.overLogged = true;
+    this.log(`producer v1: ${what} over the copy's budget, refused (more of it is not logged)`);
   }
 
   /** The old relay's push rule for a v1 window: a change worth it, then a moment later (Lite sends the agent's last
@@ -537,11 +577,29 @@ export class Relay {
       this.closeProducer(old, CLOSE.replaced, 'replaced by a newer connection');
       this.broadcast(room, { t: 'offline', producerId: msg.producerId });
     }
-    if (rec) this.failPending(room, msg.producerId, 'the window reconnected');
+    if (rec) {
+      this.failPending(room, msg.producerId, 'the window reconnected');
+      rec.legacy?.store.release();
+    }
+    if (msg.v < PROTOCOL_V) {
+      let n = 0;
+      for (const [pid, r] of room.producers) if (r.legacy && pid !== msg.producerId) n++;
+      if (n >= this.legacyWindows) {
+        // The replaced record (if any) is gone with its copy: forget it too, so it doesn't stay online.
+        if (rec) {
+          room.producers.delete(msg.producerId);
+          this.broadcast(room, { t: 'offline', producerId: msg.producerId });
+        }
+        return this.closeProducer(link, CLOSE.tooManyLegacy, `more than ${this.legacyWindows} windows on an old SplitGrid Lite: update it`);
+      }
+    }
     // A hello on a new connection starts the producer afresh: viewers reset it, and it sends its state on `sync`.
     // A v1 window sends it right after its hello instead, unasked; the relay keeps a copy and ends it with `synced`.
     const now = this.now();
-    const legacy = msg.v < PROTOCOL_V ? { store: new LegacyStore(this.legacyLimits), syncAt: now + this.legacySyncQuietMs, syncBy: now + this.legacySyncMaxMs } : null;
+    const legacy =
+      msg.v < PROTOCOL_V
+        ? { store: new LegacyStore(this.legacyLimits, room.legacyPool), syncAt: now + this.legacySyncQuietMs, syncBy: now + this.legacySyncMaxMs, overLogged: false }
+        : null;
     if (legacy) this.log(`producer v${msg.v} connected: served from a copy until it updates`);
     rec = { hello: msg, control: msg.control, link, legacy };
     room.producers.set(msg.producerId, rec);
@@ -559,8 +617,9 @@ export class Relay {
     // A socket that was replaced by a newer one no longer owns the producer.
     if (!rec || rec.link !== link) return;
     const room = link.room;
-    // Forgotten at once: viewers keep its last state themselves.
+    // Forgotten at once (a v1 window's copy too): viewers keep its last state themselves.
     room.producers.delete(rec.hello.producerId);
+    rec.legacy?.store.release();
     this.failPending(room, rec.hello.producerId, 'the window went offline');
     this.broadcast(room, { t: 'offline', producerId: rec.hello.producerId });
   }
@@ -610,7 +669,7 @@ export class Relay {
       const rec = room.producers.get(msg.producerId);
       if (!rec) return;
       // A v1 window can't answer: its copy does (an unknown session: an empty backlog, as the old relay sent).
-      if (rec.legacy) return this.sendBacklog(v, msg.producerId, msg.sessionId, rec.legacy.store.items.get(msg.sessionId) ?? [], true);
+      if (rec.legacy) return this.legacyOpen(v, rec.legacy, msg.producerId, msg.sessionId);
       // One open per viewer and session at a time: a repeated one replaces the older.
       for (const [oid, o] of room.opens) if (o.viewer === v && o.producerId === msg.producerId && o.sessionId === msg.sessionId) room.opens.delete(oid);
       const id = this.newId();
@@ -619,6 +678,28 @@ export class Relay {
       return;
     }
     this.viewerCmd(v, msg);
+  }
+
+  /**
+   * Answers a viewer's `open` of a v1 window's session from the copy. Bounded, since the relay itself sends the
+   * bytes: a rate limit per viewer, one replay of a session at a time (until the viewer's socket has written the last
+   * one out), and none while the viewer's outgoing buffer is over `maxViewerBuffered`. A refused open gets nothing:
+   * the viewer keeps what it has, and opens again later.
+   */
+  private legacyOpen(v: ViewerLink, legacy: Legacy, producerId: string, sessionId: string) {
+    const now = this.now();
+    const times = v.legacyOpenTimes;
+    while (times.length && now - times[0] >= this.legacyOpenRate.windowMs) times.shift();
+    if (times.length >= this.legacyOpenRate.count) return this.log('viewer: v1 open rate limited');
+    const buffered = v.conn.buffered?.() ?? 0;
+    if (buffered > this.maxViewerBuffered) return this.log('viewer: v1 open refused, the viewer is behind');
+    // Written out: no replay is in flight any more.
+    if (buffered === 0) v.legacyReplays.clear();
+    const key = `${producerId}\n${sessionId}`;
+    if (v.legacyReplays.has(key)) return this.log('viewer: v1 open refused, the last replay of it is still going out');
+    times.push(now);
+    this.sendBacklog(v, producerId, sessionId, legacy.store.items.get(sessionId) ?? [], true);
+    if ((v.conn.buffered?.() ?? 0) > 0) v.legacyReplays.add(key);
   }
 
   private viewerCmd(v: ViewerLink, msg: ViewerCmd) {

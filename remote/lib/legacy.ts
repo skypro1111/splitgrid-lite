@@ -10,8 +10,11 @@ import { ALERT_MAX, type Alert, type Item, type Resumable, type Session, type Sl
 export const LEGACY_ITEMS = 300;
 /** Sessions kept per window; past it the oldest ended ones go first, then the oldest. */
 export const LEGACY_SESSIONS = 200;
-/** About this many bytes of items (as JSON) per window; past it the oldest items of the largest sessions go. */
+/** About this many bytes (as JSON) per window: items, and the tree, sessions and command lists. Past it the oldest
+ * items of the largest sessions go; state other than items that doesn't fit even without items is refused. */
 export const LEGACY_BYTES = 4 * 1024 * 1024;
+/** The same across all of one user's v1 windows. */
+export const LEGACY_USER_BYTES = 16 * 1024 * 1024;
 
 export interface LegacyLimits {
   items: number;
@@ -19,14 +22,26 @@ export interface LegacyLimits {
   bytes: number;
 }
 
+const DEFAULT_LIMITS: LegacyLimits = { items: LEGACY_ITEMS, sessions: LEGACY_SESSIONS, bytes: LEGACY_BYTES };
+
 const itemBytes = new WeakMap<Item, number>();
 function sizeOf(it: Item): number {
   let n = itemBytes.get(it);
   if (n === undefined) {
-    n = Buffer.byteLength(JSON.stringify(it), 'utf8');
+    n = jsonBytes(it);
     itemBytes.set(it, n);
   }
   return n;
+}
+const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
+
+/** One user's v1 windows' copies: their bytes together stay under `limit`. */
+export class LegacyPool {
+  readonly stores = new Set<LegacyStore>();
+  /** All bytes held, and the part that isn't items (which can't be trimmed). */
+  used = 0;
+  fixed = 0;
+  constructor(readonly limit: number = LEGACY_USER_BYTES) {}
 }
 
 export class LegacyStore {
@@ -37,23 +52,57 @@ export class LegacyStore {
   readonly resumable = new Map<string, Resumable[]>();
   /** Bytes of each session's items. */
   private readonly bytes = new Map<string, number>();
+  /** Bytes of the tree, of each session record, and of each session's command and resumable lists. */
+  private treeBytes = 0;
+  private readonly sessionBytes = new Map<string, number>();
+  private readonly commandBytes = new Map<string, number>();
   private total = 0;
+  private fixed = 0;
+  private readonly limits: LegacyLimits;
 
-  constructor(private readonly limits: LegacyLimits = { items: LEGACY_ITEMS, sessions: LEGACY_SESSIONS, bytes: LEGACY_BYTES }) {}
+  constructor(
+    limits: Partial<LegacyLimits> = {},
+    private readonly pool: LegacyPool = new LegacyPool(Number.POSITIVE_INFINITY),
+  ) {
+    this.limits = { ...DEFAULT_LIMITS, ...limits };
+    pool.stores.add(this);
+  }
 
-  /** Bytes of items held (for tests and stats). */
-  get itemBytes() {
+  /** Bytes held (for tests and stats). */
+  get heldBytes() {
     return this.total;
   }
 
-  /** Returns the session as it was before (undefined: first seen). */
-  putSession(s: Session): Session | undefined {
+  /** Gives its bytes back to the pool (the window went). */
+  release() {
+    this.pool.used -= this.total;
+    this.pool.fixed -= this.fixed;
+    this.pool.stores.delete(this);
+    this.total = this.fixed = 0;
+  }
+
+  /** False: the tree doesn't fit (it is not taken). */
+  putTree(workspaces: Workspace[]): boolean {
+    const n = jsonBytes(workspaces);
+    if (!this.setFixed(n - this.treeBytes)) return false;
+    this.treeBytes = n;
+    this.workspaces = workspaces;
+    this.capBytes();
+    return true;
+  }
+
+  /** `prev`: the session as it was before (undefined: first seen). Not ok: it doesn't fit (it is not taken). */
+  putSession(s: Session): { ok: false } | { ok: true; prev: Session | undefined } {
     const prev = this.sessions.get(s.id);
+    const n = jsonBytes(s);
+    if (!this.setFixed(n - (this.sessionBytes.get(s.id) ?? 0))) return { ok: false };
+    this.sessionBytes.set(s.id, n);
     // Re-inserted, so the map's order is the order sessions last changed in.
     this.sessions.delete(s.id);
     this.sessions.set(s.id, s);
     if (!prev) this.capSessions();
-    return prev;
+    this.capBytes();
+    return { ok: true, prev };
   }
 
   /** False: a session the window has not announced (dropped, as the old relay did). */
@@ -67,13 +116,17 @@ export class LegacyStore {
     return true;
   }
 
-  /** False: a session the window has not announced. */
+  /** False: a session the window has not announced, or the lists don't fit (they are not taken). */
   putCommands(sessionId: string, commands: SlashCommand[], resumable: Resumable[] | undefined): boolean {
     if (!this.sessions.has(sessionId)) return false;
+    const n = jsonBytes(commands) + (resumable ? jsonBytes(resumable) : 0);
+    if (!this.setFixed(n - (this.commandBytes.get(sessionId) ?? 0))) return false;
+    this.commandBytes.set(sessionId, n);
     this.commands.set(sessionId, commands);
     // The whole list each time: a frame without one clears the last.
     if (resumable) this.resumable.set(sessionId, resumable);
     else this.resumable.delete(sessionId);
+    this.capBytes();
     return true;
   }
 
@@ -98,10 +151,26 @@ export class LegacyStore {
     this.commands.delete(id);
     this.resumable.delete(id);
     this.setBytes(id, 0);
+    this.setFixed(-((this.sessionBytes.get(id) ?? 0) + (this.commandBytes.get(id) ?? 0)));
+    this.sessionBytes.delete(id);
+    this.commandBytes.delete(id);
+  }
+
+  /** Moves the state other than items by `delta` bytes; false (nothing moved) when that passes the window's or the
+   * user's budget even with every item trimmed. */
+  private setFixed(delta: number): boolean {
+    if (delta > 0 && (this.fixed + delta > this.limits.bytes || this.pool.fixed + delta > this.pool.limit)) return false;
+    this.fixed += delta;
+    this.total += delta;
+    this.pool.fixed += delta;
+    this.pool.used += delta;
+    return true;
   }
 
   private setBytes(id: string, n: number) {
-    this.total += n - (this.bytes.get(id) ?? 0);
+    const delta = n - (this.bytes.get(id) ?? 0);
+    this.total += delta;
+    this.pool.used += delta;
     if (n) this.bytes.set(id, n);
     else this.bytes.delete(id);
   }
@@ -121,26 +190,37 @@ export class LegacyStore {
     }
   }
 
+  /** Under the window's budget by trimming its own items, then under the user's by trimming the largest sessions of
+   * any of the user's windows. */
   private capBytes() {
-    while (this.total > this.limits.bytes) {
-      let largest: string | undefined;
-      let most = 0;
-      for (const [id, n] of this.bytes) {
+    while (this.total > this.limits.bytes && this.trimLargest([this], this.total - this.limits.bytes));
+    while (this.pool.used > this.pool.limit && this.trimLargest([...this.pool.stores], this.pool.used - this.pool.limit));
+  }
+
+  /** Drops the oldest items of the largest session among `stores` (at least `over` bytes, or a quarter of it); false:
+   * no items left to drop. */
+  private trimLargest(stores: LegacyStore[], over: number): boolean {
+    let from: LegacyStore | undefined;
+    let largest = '';
+    let most = 0;
+    for (const st of stores) {
+      for (const [id, n] of st.bytes) {
         if (n > most) {
           most = n;
           largest = id;
+          from = st;
         }
       }
-      const items = largest === undefined ? undefined : this.items.get(largest);
-      if (!largest || !items?.length) return;
-      // Oldest first, until under budget or this session is no longer the largest by much: a few items per pass.
-      const keep = items.slice();
-      let freed = 0;
-      const target = Math.max(this.total - this.limits.bytes, Math.ceil(most / 4));
-      while (keep.length && freed < target) freed += sizeOf(keep.shift()!);
-      this.items.set(largest, keep);
-      this.setBytes(largest, most - freed);
     }
+    const items = from?.items.get(largest);
+    if (!from || !items?.length) return false;
+    const keep = items.slice();
+    let freed = 0;
+    const target = Math.max(over, Math.ceil(most / 4));
+    while (keep.length && freed < target) freed += sizeOf(keep.shift()!);
+    from.items.set(largest, keep);
+    from.setBytes(largest, most - freed);
+    return true;
   }
 }
 

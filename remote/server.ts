@@ -358,6 +358,7 @@ async function onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
         if (ws.readyState === ws.OPEN) ws.send(data);
       },
       close: (code: number, reason: string) => ws.close(code, reason),
+      buffered: () => ws.bufferedAmount,
     };
     const link = path === '/ws/producer' ? relay.connectProducer(userId, conn) : relay.connectViewer(userId, conn);
     ws.on('message', (data, isBinary) => {

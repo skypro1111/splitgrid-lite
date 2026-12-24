@@ -52,7 +52,8 @@ A viewer authenticates one of two ways:
 With `DEV_FAKE_AUTH=1` (development only) the checks are bypassed: a producer's `Bearer dev:<user>` joins room
 `<user>`, a cookie viewer from the relay's own origin joins `dev-user`, and a bearer viewer joins `dev-user` with
 any well-formed token (or `<user>` for `dev:<user>`), so the iOS simulator can use a local dev relay. On an open socket the relay
-closes with 4400 (protocol error, e.g. a message before `hello`), 4426 (a producer older than the oldest version served, v1: update Lite) or
+closes with 4400 (protocol error, e.g. a message before `hello`), 4426 (a producer older than the oldest version
+served, v1: update Lite), 4429 (a v1 window past the per-user count, see "v1 producers (compatibility)") or
 4000 (replaced: the same `producerId` connected again on a newer socket). The relay pings every 30 s and drops sockets that stop answering.
 
 ## Ids
@@ -220,13 +221,21 @@ as a v2 window would:
 - Its frames go to viewers as they come, and into the copy: `items` and `commands` only for a session the window
   announced, a `gone` also drops the session's subagents (a `gone` each goes to viewers).
 - The copy is bounded: 300 items per session, 200 sessions per window (past that the oldest ended ones go first,
-  then the oldest), and about 4 MB of items (as JSON) per window (past that the oldest items of its largest
-  sessions go). It is dropped when the socket closes; a new socket starts empty.
+  then the oldest), and about 4 MB per window and 16 MB per user, counted as JSON over the items, the tree, the
+  session records and the command and resumable lists. Past a budget the oldest items of the largest sessions go
+  (of that window, or of any of the user's v1 windows); a tree, session or command list that doesn't fit even
+  without items is refused: neither kept nor forwarded (logged once per window). It is dropped when the socket
+  closes; a new socket starts empty.
+- A user may have 20 v1 windows online; one more is closed with 4429 ("more than 20 windows on an old SplitGrid
+  Lite: update it"). The same window reconnecting replaces itself and does not count again.
 - The burst after its hello ends with a `fwd synced` from the relay to every viewer, once the window has sent no
   state frame for 2 s, or 15 s after the hello at the latest (the relay checks every few seconds).
 - A viewer that connects gets, after the snapshot, the copy as a v2 window answers `sync`: tree, sessions (parents
   first), non-empty commands, then `synced` (no `synced` while the first burst still runs: that one ends it).
-- `open` is answered from the copy, to that viewer only (an unknown session: an empty `backlog`).
+- `open` is answered from the copy, to that viewer only (an unknown session: an empty `backlog`). Since the relay
+  sends those bytes itself: 30 such opens per viewer per 10 s, one replay of a session at a time per viewer (until
+  its socket has written the last one out), and none while the viewer has more than 8 MB still to send. A refused
+  `open` gets no answer: the viewer keeps what it has and can open again later.
 - Commands, files and uploads get the checks a v2 window does itself, from the copy: the workspace (`spawn`,
   workspace actions) and pane (`close`) must be in its tree, a session command needs a known main session
   (`unknown session`, `a subagent session is read only`), a file must be listed by an item of a main session

@@ -1,12 +1,17 @@
 // A v1 window (Lite 0.1.0) on the v2 relay: the relay keeps a bounded copy of what it streams while it is online and
 // answers `sync` and `open` for it (PROTOCOL.md, "v1 producers (compatibility)").
 import { describe, expect, it } from 'vitest';
-import { LegacyStore, legacyAlert, plainText, sessionAlert } from '../lib/legacy';
+import { LegacyPool, LegacyStore, legacyAlert, plainText, sessionAlert } from '../lib/legacy';
 import type { Item, Session, ToViewer } from '../lib/protocol';
-import { Relay, type AlertEvent, type Conn, type FileSink, type UploadSink } from '../lib/relay';
+import { CLOSE, Relay, type AlertEvent, type Conn, type FileSink, type UploadSink } from '../lib/relay';
 
 class FakeConn implements Conn {
   sent: unknown[] = [];
+  /** What `buffered()` says: bytes still to be written out. */
+  pending = 0;
+  buffered() {
+    return this.pending;
+  }
   closed: { code: number; reason: string } | null = null;
   send(data: string) {
     this.sent.push(JSON.parse(data));
@@ -383,14 +388,14 @@ describe('the copy', () => {
     st.putSession(session('small'));
     st.putItems('small', [item(1)], false);
     st.putItems('big', Array.from({ length: 10 }, (_, i) => item(i + 1, { text: 'x'.repeat(200) })), false);
-    expect(st.itemBytes).toBeLessThanOrEqual(1_000);
+    expect(st.heldBytes).toBeLessThanOrEqual(1_000);
     const big = st.items.get('big')!;
     expect(big.at(-1)!.seq).toBe(10);
     expect(big.length).toBeLessThan(10);
     expect(st.items.get('small')).toHaveLength(1);
     st.gone('big');
     st.gone('small');
-    expect(st.itemBytes).toBe(0);
+    expect(st.heldBytes).toBe(0);
   });
 });
 
@@ -413,5 +418,122 @@ describe('alert rules and text', () => {
     expect(legacyAlert({ kind: 'question', question: 'Which?' }, st, '', s)).toMatchObject({ title: 'Codex · Question', subtitle: '', body: 'Which?\n1. A\n2. B' });
     expect(plainText('# Done\n\n```ts\nx\n```\n[link](http://x) **b**')).toBe('Done\n\nx\n\nlink b');
     expect(legacyAlert({ kind: 'waiting' }, st, 'Main', session('s', { agent: '' }))).toMatchObject({ title: 'Agent · Waiting for you', body: 'Agent session' });
+  });
+});
+
+describe('bounds on what the relay sends and keeps for v1 windows', () => {
+  const open = (v: ReturnType<typeof viewer>, sessionId = 's1') => {
+    v.send({ t: 'open', producerId: 'dev1:env1', sessionId });
+    return v.conn.take<{ t: string }>().filter((m) => m.t === 'backlog').length;
+  };
+
+  it('rate limits opens per viewer', () => {
+    const { relay, advance } = streamed({ legacyOpenRateLimit: { count: 2, windowMs: 1_000 } });
+    const v = viewer(relay);
+    v.conn.take();
+    expect([open(v), open(v), open(v)]).toEqual([1, 1, 0]);
+    // Another viewer has its own budget.
+    const w = viewer(relay);
+    w.conn.take();
+    expect(open(w)).toBe(1);
+    advance(1_000);
+    expect(open(v)).toBe(1);
+  });
+
+  it('one replay of a session at a time, until the viewer has written it out', () => {
+    const { relay } = streamed();
+    const v = viewer(relay);
+    v.conn.take();
+    v.conn.pending = 500;
+    expect(open(v)).toBe(1);
+    // Still going out: the same session again is refused, another one is not.
+    expect(open(v)).toBe(0);
+    expect(open(v, 's1/a1')).toBe(1);
+    v.conn.pending = 0;
+    expect(open(v)).toBe(1);
+  });
+
+  it('no replay to a viewer whose outgoing buffer is over the limit', () => {
+    const { relay } = streamed({ maxViewerBuffered: 1_000 });
+    const v = viewer(relay);
+    v.conn.take();
+    v.conn.pending = 1_001;
+    expect(open(v)).toBe(0);
+    v.conn.pending = 1_000;
+    expect(open(v)).toBe(1);
+  });
+
+  it('counts the tree, sessions and command lists in the budget, and refuses what does not fit', () => {
+    const logs: string[] = [];
+    const { relay } = setup({ legacyLimits: { bytes: 2_000 }, log: (m) => logs.push(m) });
+    const p = producer(relay);
+    const v = viewer(relay);
+    v.conn.take();
+    p.send(tree);
+    p.send({ t: 'session', session: session('s1') });
+    // Items make room for state: the oldest go.
+    p.send({ t: 'items', sessionId: 's1', items: Array.from({ length: 20 }, (_, i) => item(i + 1, { text: 'x'.repeat(100) })) });
+    const big = { t: 'tree', workspaces: [{ id: 'ws1', name: 'y'.repeat(3_000), panes: [] }] };
+    p.send(big);
+    p.send({ t: 'session', session: session('s2', { title: 'z'.repeat(3_000) }) });
+    p.send({ t: 'commands', sessionId: 's1', commands: [{ name: 'c', source: 'user', description: 'd'.repeat(3_000) }] });
+    // Refused ones are neither kept nor forwarded.
+    expect(v.conn.take<{ msg: { t: string } }>().map((m) => m.msg.t)).toEqual(['tree', 'session', 'items']);
+    expect(logs.filter((l) => l.includes('over the copy')).length).toBe(1);
+    const late = viewer(relay);
+    const frames = late.conn.take<{ msg?: { t: string; workspaces?: { name: string }[]; session?: Session } }>();
+    expect(frames.find((f) => f.msg?.t === 'tree')?.msg?.workspaces?.[0].name).toBe('Proj');
+    expect(frames.filter((f) => f.msg?.t === 'session').map((f) => f.msg?.session?.id)).toEqual(['s1']);
+    late.send({ t: 'open', producerId: 'dev1:env1', sessionId: 's1' });
+    const items = late.conn.take<{ items: Item[] }>()[0].items;
+    expect(items.length).toBeLessThan(20);
+    expect(items.at(-1)!.seq).toBe(20);
+  });
+
+  it('keeps all of one user\'s copies under the user budget, trimming the largest sessions of any window', () => {
+    const pool = new LegacyPool(3_000);
+    const a = new LegacyStore({}, pool);
+    const b = new LegacyStore({}, pool);
+    a.putSession(session('a1'));
+    b.putSession(session('b1'));
+    a.putItems('a1', Array.from({ length: 10 }, (_, i) => item(i + 1, { text: 'x'.repeat(200) })), false);
+    b.putItems('b1', Array.from({ length: 4 }, (_, i) => item(i + 1, { text: 'x'.repeat(200) })), false);
+    expect(pool.used).toBeLessThanOrEqual(3_000);
+    expect(pool.used).toBe(a.heldBytes + b.heldBytes);
+    // The other window's larger session paid for it.
+    expect(a.items.get('a1')!.length).toBeLessThan(10);
+    expect(b.items.get('b1')).toHaveLength(4);
+    // State past the user budget is refused even when the window's own budget has room.
+    expect(b.putSession(session('b2', { title: 'z'.repeat(3_000) })).ok).toBe(false);
+    a.release();
+    expect(pool.used).toBe(b.heldBytes);
+    expect(pool.stores.size).toBe(1);
+  });
+
+  it('releases a window\'s bytes when it goes or is replaced, in the relay', () => {
+    const { relay } = setup({ legacyUserBytes: 3_000 });
+    const p = producer(relay);
+    p.send(tree);
+    p.send({ t: 'session', session: session('s1') });
+    p.send({ t: 'items', sessionId: 's1', items: Array.from({ length: 10 }, (_, i) => item(i + 1, { text: 'x'.repeat(200) })) });
+    // A replacing socket and a closed one leave nothing behind: a new window can use the whole budget.
+    producer(relay).link.onClose();
+    const q = producer(relay, 1, 'user_a', 'dev2', 'env1');
+    q.send({ t: 'session', session: session('s9', { title: 'z'.repeat(2_000) }) });
+    const v = viewer(relay);
+    expect(v.conn.take<{ producerId?: string; msg?: { t: string } }>().filter((f) => f.msg?.t === 'session').map((f) => f.producerId)).toEqual(['dev2:env1']);
+  });
+
+  it('closes a v1 window past the per-user count; v2 windows and other users are not counted', () => {
+    const { relay } = setup({ legacyWindows: 2 });
+    producer(relay, 1, 'user_a', 'd1');
+    producer(relay, 1, 'user_a', 'd2');
+    producer(relay, 2, 'user_a', 'd3');
+    producer(relay, 1, 'user_b', 'd4');
+    // The same window reconnecting replaces itself and is not one more.
+    expect(producer(relay, 1, 'user_a', 'd2').conn.closed).toBeNull();
+    const extra = producer(relay, 1, 'user_a', 'd5');
+    expect(extra.conn.closed).toEqual({ code: CLOSE.tooManyLegacy, reason: 'more than 2 windows on an old SplitGrid Lite: update it' });
+    expect(relay.stats()).toMatchObject({ online: 4, legacy: 3 });
   });
 });
