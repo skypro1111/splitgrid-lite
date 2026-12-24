@@ -22,8 +22,8 @@ Lite window ──/ws/producer (Bearer WorkOS access token)──► relay (serv
   can't set headers on a WebSocket. A malformed bearer gets a 401 and the cookie is not tried.
 - **`/ws/producer`**: `Authorization: Bearer <WorkOS access token>`, verified against the JWKS of the client named
   in its `iss` (must be `WORKOS_CLIENT_ID` or in `ACCEPTED_TOKEN_CLIENT_IDS`). Only user access tokens count.
-- In both, the room is the token's `sub`, and `ALLOWED_USER_IDS` must list it (required unless
-  `NODE_ENV=development`). Tokens are checked when a socket opens.
+- In both, the room is the token's `sub`, and `ALLOWED_USER_IDS` must list it, or be `*` to let any
+  signed-in user in (required unless `NODE_ENV=development`). Tokens are checked when a socket opens.
 
 ## WorkOS setup (dashboard, once)
 

@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import { sealData } from 'iron-session';
 import { describe, expect, it } from 'vitest';
 import { AuthError, authenticateProducer, authenticateViewer, bearerToken, readCookie, type AuthDeps, type TokenVerifier } from '../lib/auth';
-import { loadServerConfig } from '../lib/config';
+import { isAllowedUser, loadServerConfig } from '../lib/config';
 import { fakeAuthEnabled } from '../lib/devauth';
 
 const PASSWORD = 'test-cookie-password-that-is-long-enough-123';
@@ -158,6 +158,12 @@ describe('dev bypass gate and config', () => {
     expect(() => loadServerConfig({ NODE_ENV: 'production', ...prodEnv, WORKOS_CLIENT_ID: '' })).toThrow(/WORKOS_CLIENT_ID/);
     expect(loadServerConfig({ NODE_ENV: 'development', ...prodEnv, ALLOWED_USER_IDS: '' }).allowedUserIds).toEqual([]);
     expect(loadServerConfig({ NODE_ENV: 'development', DEV_FAKE_AUTH: '1' }).fakeAuth).toBe(true);
+  });
+
+  it('lets any user in with *', () => {
+    const c = loadServerConfig({ NODE_ENV: 'production', ...prodEnv, ALLOWED_USER_IDS: '*' });
+    expect(isAllowedUser('user_z', c.allowedUserIds)).toBe(true);
+    expect(isAllowedUser('user_z', ['user_a'])).toBe(false);
   });
 
   it('parses headers', () => {
