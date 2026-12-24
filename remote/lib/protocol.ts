@@ -4,7 +4,7 @@ import { z } from 'zod';
 
 /** Largest WebSocket frame either socket accepts. */
 export const MAX_FRAME_BYTES = 1024 * 1024;
-/** The producer protocol version this relay speaks; an older `hello.v` is closed with `CLOSE.outdated`. */
+/** The producer protocol version this relay speaks. A v1 `hello` is still served, from a copy (`LEGACY_V`, lib/legacy.ts). */
 export const PROTOCOL_V = 2;
 
 const id = z.string().min(1).max(512);

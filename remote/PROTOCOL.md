@@ -26,8 +26,9 @@ WS out to relay           ──►   forwards; keeps no session data         �
   keep their own copy for when the Mac is offline (the iPhone app keeps a bounded cache). Lite decides which
   session changes are worth a push (`alert`).
 - v2 replaced v1 (where the relay held every window's state, 500 items per session and offline windows for 24 h).
-  A v1 producer (`hello.v: 1`, Lite 0.1.0) is closed with 4426 "update SplitGrid Lite". The viewer side is
-  unchanged on the wire: v1 viewers work against a v2 relay.
+  A v1 producer (`hello.v: 1`, Lite 0.1.0) still works: the relay keeps a bounded copy of what it streams while it
+  is online and answers for it (see "v1 producers (compatibility)"). The viewer side is unchanged on the wire: v1
+  viewers work against a v2 relay.
 
 All frames are JSON text, one message per frame, with a `t` field. Unknown `t` values are ignored (forward
 compatible). Every message from Lite carries no secrets: no tokens, no email from agent payloads.
@@ -51,7 +52,8 @@ A viewer authenticates one of two ways:
 With `DEV_FAKE_AUTH=1` (development only) the checks are bypassed: a producer's `Bearer dev:<user>` joins room
 `<user>`, a cookie viewer from the relay's own origin joins `dev-user`, and a bearer viewer joins `dev-user` with
 any well-formed token (or `<user>` for `dev:<user>`), so the iOS simulator can use a local dev relay. On an open socket the relay
-closes with 4400 (protocol error, e.g. a message before `hello`), 4426 (a producer older than v2: update Lite) or
+closes with 4400 (protocol error, e.g. a message before `hello`), 4426 (a producer older than the oldest version
+served, v1: update Lite), 4429 (a v1 window past the per-user count, see "v1 producers (compatibility)") or
 4000 (replaced: the same `producerId` connected again on a newer socket). The relay pings every 30 s and drops sockets that stop answering.
 
 ## Ids
@@ -158,7 +160,7 @@ none.
 
 Rules for Lite:
 - `hello` is the first frame, `v` is 2, and `producerId` must equal `` `${deviceId}:${envId}` ``; otherwise the relay
-  closes with 4426 (an older `v`) or 4400. A `hello` on a new socket starts that producer afresh: viewers drop the
+  closes with 4400 (a `v` of 1 is served as a v1 producer, below; one older than that gets 4426). A `hello` on a new socket starts that producer afresh: viewers drop the
   sessions and items they had for it on its `fwd hello`, so sessions that ended while it was offline disappear. A
   repeated `hello` on the same socket only updates names, launchers, flags and `control`.
 - After `hello` Lite sends nothing else on its own. The relay tells it how many viewers the user has connected
@@ -207,6 +209,43 @@ Rules for Lite:
   `ready`, its transcript found from the id) until a hook names the current one.
 - A session appears once Lite has seen a hook for it in one of the window's panes; sessions outside Lite panes
   are not sent. Lite sends `items` only for a session it has announced with `session`.
+
+## v1 producers (compatibility)
+
+Lite 0.1.0 says `hello` with `v: 1`. It streams its whole state (tree, sessions, every session's items, commands)
+right after its hello and then every change, whether a viewer is there or not, and it knows neither `viewers`,
+`sync`, `open` nor `alert`. So for a v1 window, and only while its socket is open, the relay keeps a copy and acts
+as a v2 window would:
+
+- It never sends a v1 window `viewers`, `sync` or `open`.
+- Its frames go to viewers as they come, and into the copy: `items` and `commands` only for a session the window
+  announced, a `gone` also drops the session's subagents (a `gone` each goes to viewers).
+- The copy is bounded: 300 items per session, 200 sessions per window (past that the oldest ended ones go first,
+  then the oldest), and about 4 MB per window and 16 MB per user, counted as JSON over the items, the tree, the
+  session records and the command and resumable lists. Past a budget the oldest items of the largest sessions go
+  (of that window, or of any of the user's v1 windows); a tree, session or command list that doesn't fit even
+  without items is refused: neither kept nor forwarded (logged once per window). It is dropped when the socket
+  closes; a new socket starts empty.
+- A user may have 20 v1 windows online; one more is closed with 4429 ("more than 20 windows on an old SplitGrid
+  Lite: update it"). The same window reconnecting replaces itself and does not count again.
+- The burst after its hello ends with a `fwd synced` from the relay to every viewer, once the window has sent no
+  state frame for 2 s, or 15 s after the hello at the latest (the relay checks every few seconds).
+- A viewer that connects gets, after the snapshot, the copy as a v2 window answers `sync`: tree, sessions (parents
+  first), non-empty commands, then `synced` (no `synced` while the first burst still runs: that one ends it).
+- `open` is answered from the copy, to that viewer only (an unknown session: an empty `backlog`). Since the relay
+  sends those bytes itself: 30 such opens per viewer per 10 s, one replay of a session at a time per viewer (until
+  its socket has written the last one out), and none while the viewer has more than 8 MB still to send. A refused
+  `open` gets no answer: the viewer keeps what it has and can open again later.
+- Commands, files and uploads get the checks a v2 window does itself, from the copy: the workspace (`spawn`,
+  workspace actions) and pane (`close`) must be in its tree, a session command needs a known main session
+  (`unknown session`, `a subagent session is read only`), a file must be listed by an item of a main session
+  (404), and an upload must go to a main session (404 `unknown_session`).
+- Pushes follow the old rules (Lite 0.2's own): a known main session starts waiting for a permission or an answer,
+  starts waiting, or goes from working to done, and is not `watched`. After 2 s it is pushed only if it is still in
+  that state, with the same text a v2 window would send (agent and what happened; window › workspace; the session's
+  title, then the command, the question and its options, or the last reply). Mutes and an app in front apply as
+  for any `alert`.
+- `GET /healthz` counts v1 windows as `legacy`. The relay logs one line per v1 connection, without its data.
 
 ## Relay → producer
 
