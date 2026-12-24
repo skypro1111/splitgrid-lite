@@ -96,7 +96,9 @@ location = /api/upload {
 ```
 
 The relay keeps no session data (PROTOCOL.md): it forwards what Lite windows stream to the viewers connected at
-that moment, and holds only each online window's hello in memory. A restart costs nothing but reconnects. The one
+that moment, and holds only each online window's hello in memory. Of a window still on Lite 0.1.0 (protocol v1) it
+also keeps a bounded copy while it is online, so that window keeps working (PROTOCOL.md, "v1 producers
+(compatibility)"). A restart costs nothing but reconnects. The one
 thing on disk is the push settings (PROTOCOL.md, "Push": Bark keys, the phones registered for native pushes, mutes), kept in `$DATA_DIR/push.json`: give `DATA_DIR` a volume (`-v ~/splitgrid-remote/data:/data -e
 DATA_DIR=/data`) so they survive a redeploy. Native pushes also need the APNs key: put the `.p8` in that volume and
 set `APNS_KEY_FILE`, `APNS_KEY_ID` and `APNS_TEAM_ID` (see `.env.example`); the log says `APNs on` at start.

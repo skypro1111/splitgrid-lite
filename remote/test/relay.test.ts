@@ -278,16 +278,6 @@ describe('producer lifecycle', () => {
     expect(conn3.closed?.code).toBe(CLOSE.protocol);
   });
 
-  it('closes an older Lite (hello v1) and asks for an update', () => {
-    const { relay } = setup();
-    const v = connectViewer(relay);
-    v.conn.take();
-    const conn = new FakeConn();
-    relay.connectProducer('user_a', conn).onMessage(JSON.stringify({ ...hello(), v: 1 }));
-    expect(conn.closed).toEqual({ code: CLOSE.outdated, reason: 'update SplitGrid Lite' });
-    expect(v.conn.take()).toEqual([]);
-  });
-
   it('ignores unknown message types and invalid known ones after hello', () => {
     const { relay } = setup();
     const p = connectProducer(relay);

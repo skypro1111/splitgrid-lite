@@ -4,7 +4,11 @@
 // It keeps nothing of what the windows stream (no tree, sessions, items or commands, no offline windows): per online
 // window only its hello and control switch, which routing needs. Viewers get the state from the windows themselves
 // (`sync`), and a session's history when they open it (`open` → the window's `backlog`).
+//
+// A v1 window (Lite 0.1.0) answers neither `sync` nor `open`: for it alone the relay keeps a bounded copy of what it
+// streams while it is online and answers for it (lib/legacy.ts; PROTOCOL.md, "v1 producers (compatibility)").
 import { randomUUID } from 'node:crypto';
+import { LegacyStore, legacyAlert, sessionAlert, stillAlerting, type LegacyLimits } from './legacy';
 import {
   MAX_FILE_BYTES,
   MAX_FRAME_BYTES,
@@ -14,11 +18,14 @@ import {
   parseViewerMsg,
   type Alert,
   type Backlog,
+  type CmdResult,
   type FwdMsg,
   type Hello,
+  type ProducerMsg,
   type ProducerState,
   type RelayCmd,
   type RelayToProducer,
+  type Session,
   type ToViewer,
   type ViewerCmd,
   UPLOAD_CHUNK_BYTES,
@@ -49,6 +56,14 @@ export interface RelayOptions {
   onAlert?: (userId: string, alert: AlertEvent) => void;
   /** How long an app's `focus` (active) counts without being repeated. */
   focusTtlMs?: number;
+  /** Runs `fn` after `ms` (tests pass their own). Only v1 windows' alerts use it. */
+  schedule?: (fn: () => void, ms: number) => void;
+  /** A v1 window's alert waits this long, then counts only if the session is still in that state (Lite's 2 s). */
+  legacyAlertDelayMs?: number;
+  /** A v1 window's first burst ends (`synced` to viewers) after this long without a state frame, or `legacySyncMaxMs` after its hello. */
+  legacySyncQuietMs?: number;
+  legacySyncMaxMs?: number;
+  legacyLimits?: LegacyLimits;
 }
 
 export interface AlertEvent {
@@ -118,15 +133,28 @@ export const CLOSE = {
   protocol: 4400,
   unauthorized: 4401,
   forbidden: 4403,
-  /** A producer older than this relay's protocol (`hello.v`): Lite has to be updated. */
+  /** A producer older than the oldest protocol this relay serves (`LEGACY_V`): Lite has to be updated. */
   outdated: 4426,
 } as const;
 
-/** An online window: all the relay keeps of it. */
+/** The oldest `hello.v` served: v1 windows are answered for from a copy the relay keeps (`legacy`). */
+export const LEGACY_V = 1;
+
+/** A v1 window's copy and its first burst: it streams everything once after its hello, with no `synced` at the end. */
+interface Legacy {
+  store: LegacyStore;
+  /** When the relay ends the burst with a `synced` to viewers (null: it did). Moved on by each state frame. */
+  syncAt: number | null;
+  /** The latest `syncAt` may move to. */
+  syncBy: number;
+}
+
+/** An online window: all the relay keeps of it (and, of a v1 window, its `legacy` copy). */
 interface ProducerRec {
   hello: Hello;
   control: boolean;
   link: ProducerLink;
+  legacy: Legacy | null;
 }
 
 /** A viewer's `open`, waiting for the window's `backlog`. */
@@ -220,6 +248,11 @@ export class Relay {
   private readonly maxUploads: number;
   private readonly onAlert: ((userId: string, alert: AlertEvent) => void) | null;
   private readonly focusTtlMs: number;
+  private readonly schedule: (fn: () => void, ms: number) => void;
+  private readonly legacyAlertDelayMs: number;
+  private readonly legacySyncQuietMs: number;
+  private readonly legacySyncMaxMs: number;
+  private readonly legacyLimits: LegacyLimits | undefined;
 
   constructor(opts: RelayOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -233,6 +266,11 @@ export class Relay {
     this.maxUploads = opts.maxUploads ?? 3;
     this.onAlert = opts.onAlert ?? null;
     this.focusTtlMs = opts.focusTtlMs ?? 70_000;
+    this.schedule = opts.schedule ?? ((fn, ms) => void setTimeout(fn, ms).unref?.());
+    this.legacyAlertDelayMs = opts.legacyAlertDelayMs ?? 2_000;
+    this.legacySyncQuietMs = opts.legacySyncQuietMs ?? 2_000;
+    this.legacySyncMaxMs = opts.legacySyncMaxMs ?? 15_000;
+    this.legacyLimits = opts.legacyLimits;
   }
 
   private room(userId: string): Room {
@@ -258,12 +296,32 @@ export class Relay {
     // The online windows only, without their state: each sends it again for this viewer (`sync`), as `fwd` frames.
     this.sendTo(v, { t: 'snapshot', producers: [...room.producers.values()].map(producerState) });
     this.viewersChanged(room, true);
+    // A v1 window can't answer `sync`: the relay sends its copy, as the window would have.
+    for (const rec of room.producers.values()) if (rec.legacy) this.legacySync(v, rec, rec.legacy);
     return v;
+  }
+
+  /** A v1 window's state for one viewer, as a v2 window answers `sync`: tree, sessions (parents first), commands,
+   * `synced`. Without `synced` while its first burst still runs: that one ends with a `synced` to every viewer. */
+  private legacySync(v: ViewerLink, rec: ProducerRec, legacy: Legacy) {
+    const pid = rec.hello.producerId;
+    const st = legacy.store;
+    const send = (msg: FwdMsg) => this.sendTo(v, { t: 'fwd', producerId: pid, msg });
+    send({ t: 'tree', workspaces: st.workspaces });
+    for (const session of st.orderedSessions()) send({ t: 'session', session });
+    for (const [sessionId, commands] of st.commands) {
+      if (!commands.length) continue;
+      const resumable = st.resumable.get(sessionId);
+      send(resumable ? { t: 'commands', sessionId, commands, resumable } : { t: 'commands', sessionId, commands });
+    }
+    if (legacy.syncAt === null) send({ t: 'synced' });
   }
 
   /** Tells every window of the room how many viewers there are, and (`sync`) to send its whole state again. */
   private viewersChanged(room: Room, sync: boolean) {
     for (const rec of room.producers.values()) {
+      // A v1 window knows neither frame (it streams all the time).
+      if (rec.legacy) continue;
       this.toProducer(rec.link, { t: 'viewers', count: room.viewers.size });
       if (sync) this.toProducer(rec.link, { t: 'sync' });
     }
@@ -282,6 +340,13 @@ export class Relay {
     const now = this.now();
     for (const [userId, room] of this.rooms) {
       for (const [oid, o] of room.opens) if (now >= o.deadline) room.opens.delete(oid);
+      for (const rec of room.producers.values()) {
+        const l = rec.legacy;
+        if (l && l.syncAt !== null && now >= l.syncAt) {
+          l.syncAt = null;
+          this.fwd(room, rec.hello.producerId, { t: 'synced' });
+        }
+      }
       for (const [cid, p] of room.pending) {
         if (now >= p.deadline) {
           room.pending.delete(cid);
@@ -296,12 +361,14 @@ export class Relay {
 
   stats() {
     let online = 0;
+    let legacy = 0;
     let viewers = 0;
     for (const r of this.rooms.values()) {
       online += r.producers.size;
       viewers += r.viewers.size;
+      for (const p of r.producers.values()) if (p.legacy) legacy++;
     }
-    return { rooms: this.rooms.size, online, viewers };
+    return { rooms: this.rooms.size, online, legacy, viewers };
   }
 
   // ── producers ─────────────────────────────────────────────────────────────
@@ -319,6 +386,7 @@ export class Relay {
     if (!rec) return this.closeProducer(link, CLOSE.protocol, 'hello first');
     const room = link.room;
     const pid = rec.hello.producerId;
+    if (rec.legacy) return this.legacyMessage(room, rec, rec.legacy, msg);
     switch (msg.t) {
       // The window's state and its changes go straight through: nothing of them is kept.
       case 'tree':
@@ -335,33 +403,93 @@ export class Relay {
         return this.backlogFrame(room, pid, msg);
       case 'alert':
         return this.maybeAlert(room, rec, msg);
-      case 'cmdResult': {
-        const pull = room.pulls.get(msg.id);
-        if (pull) {
-          if (pull.producerId !== pid) return;
-          return this.pullAnswer(room, pull, msg);
-        }
-        const up = room.uploads.get(msg.id);
-        if (up) {
-          if (up.producerId !== pid) return;
-          room.uploads.delete(msg.id);
-          up.asking = null;
-          // Until the next chunk is sent the relay reads the viewer's body: not the window's time.
-          up.deadline = Number.POSITIVE_INFINITY;
-          const answered = up.answered;
-          up.answered = null;
-          return answered?.(msg);
-        }
-        const p = room.pending.get(msg.id);
-        // Only the producer the command went to may answer it.
-        if (!p || p.producerId !== pid) return;
-        room.pending.delete(msg.id);
-        const out: ToViewer = { t: 'cmdResult', id: p.viewerCmdId, ok: msg.ok };
-        if (msg.error !== undefined) out.error = msg.error;
-        if (msg.data !== undefined) out.data = msg.data;
-        return this.sendTo(p.viewer, out);
-      }
+      case 'cmdResult':
+        return this.cmdResult(room, pid, msg);
     }
+  }
+
+  /** A v1 window's frame: its state goes into the copy and through to viewers, as the old relay did; a session change
+   * may be worth a push (the window sends no `alert`). */
+  private legacyMessage(room: Room, rec: ProducerRec, legacy: Legacy, msg: ProducerMsg) {
+    const pid = rec.hello.producerId;
+    const st = legacy.store;
+    // Its first burst lasts while state keeps coming.
+    const burst = () => {
+      if (legacy.syncAt !== null) legacy.syncAt = Math.min(this.now() + this.legacySyncQuietMs, legacy.syncBy);
+    };
+    switch (msg.t) {
+      case 'tree':
+        st.workspaces = msg.workspaces;
+        burst();
+        return this.fwd(room, pid, msg);
+      case 'session': {
+        const prev = st.putSession(msg.session);
+        burst();
+        this.fwd(room, pid, msg);
+        return this.legacyAlert(room, rec, legacy, prev, msg.session);
+      }
+      case 'items':
+        // Items for a session the window has not announced are dropped (Lite sends `session` first).
+        if (!st.putItems(msg.sessionId, msg.items, msg.reset === true)) return;
+        burst();
+        return this.fwd(room, pid, msg);
+      case 'commands':
+        if (!st.putCommands(msg.sessionId, msg.commands, msg.resumable)) return;
+        burst();
+        return this.fwd(room, pid, msg);
+      case 'gone':
+        // A parent's subagent sessions go with it. Lite usually sends their `gone` first, so this is a no-op then.
+        for (const cid of st.gone(msg.sessionId)) this.fwd(room, pid, { t: 'gone', sessionId: cid });
+        return this.fwd(room, pid, msg);
+      case 'control':
+        rec.control = msg.control;
+        return this.fwd(room, pid, msg);
+      case 'cmdResult':
+        return this.cmdResult(room, pid, msg);
+      // `synced`, `backlog` and `alert` are v2 frames: a v1 window doesn't send them.
+    }
+  }
+
+  /** The old relay's push rule for a v1 window: a change worth it, then a moment later (Lite sends the agent's last
+   * message after the state that raised it) only if the session is still in that state and not looked at. */
+  private legacyAlert(room: Room, rec: ProducerRec, legacy: Legacy, prev: Session | undefined, next: Session) {
+    if (!this.onAlert) return;
+    const alert = sessionAlert(prev, next);
+    if (!alert || next.watched) return;
+    this.schedule(() => {
+      // Gone offline (or replaced) meanwhile: its copy is no longer the window's.
+      if (room.producers.get(rec.hello.producerId) !== rec || rec.legacy !== legacy) return;
+      const now = legacy.store.sessions.get(next.id);
+      if (!stillAlerting(next, now)) return;
+      this.maybeAlert(room, rec, legacyAlert(alert, legacy.store, rec.hello.envName, now));
+    }, this.legacyAlertDelayMs);
+  }
+
+  private cmdResult(room: Room, pid: string, msg: CmdResult) {
+    const pull = room.pulls.get(msg.id);
+    if (pull) {
+      if (pull.producerId !== pid) return;
+      return this.pullAnswer(room, pull, msg);
+    }
+    const up = room.uploads.get(msg.id);
+    if (up) {
+      if (up.producerId !== pid) return;
+      room.uploads.delete(msg.id);
+      up.asking = null;
+      // Until the next chunk is sent the relay reads the viewer's body: not the window's time.
+      up.deadline = Number.POSITIVE_INFINITY;
+      const answered = up.answered;
+      up.answered = null;
+      return answered?.(msg);
+    }
+    const p = room.pending.get(msg.id);
+    // Only the producer the command went to may answer it.
+    if (!p || p.producerId !== pid) return;
+    room.pending.delete(msg.id);
+    const out: ToViewer = { t: 'cmdResult', id: p.viewerCmdId, ok: msg.ok };
+    if (msg.error !== undefined) out.error = msg.error;
+    if (msg.data !== undefined) out.data = msg.data;
+    return this.sendTo(p.viewer, out);
   }
 
   /** Lite decides what is worth an alert (and holds it back while the person looks at the pane on the Mac). An app
@@ -391,7 +519,7 @@ export class Relay {
 
   private hello(link: ProducerLink, msg: Hello) {
     const room = link.room;
-    if (msg.v < PROTOCOL_V) return this.closeProducer(link, CLOSE.outdated, 'update SplitGrid Lite');
+    if (msg.v < LEGACY_V) return this.closeProducer(link, CLOSE.outdated, 'update SplitGrid Lite');
     if (msg.producerId !== `${msg.deviceId}:${msg.envId}`) return this.closeProducer(link, CLOSE.protocol, 'producerId must be deviceId:envId');
     if (link.rec) {
       // A repeated hello on the same socket only refreshes the names and the control switch.
@@ -411,10 +539,15 @@ export class Relay {
     }
     if (rec) this.failPending(room, msg.producerId, 'the window reconnected');
     // A hello on a new connection starts the producer afresh: viewers reset it, and it sends its state on `sync`.
-    rec = { hello: msg, control: msg.control, link };
+    // A v1 window sends it right after its hello instead, unasked; the relay keeps a copy and ends it with `synced`.
+    const now = this.now();
+    const legacy = msg.v < PROTOCOL_V ? { store: new LegacyStore(this.legacyLimits), syncAt: now + this.legacySyncQuietMs, syncBy: now + this.legacySyncMaxMs } : null;
+    if (legacy) this.log(`producer v${msg.v} connected: served from a copy until it updates`);
+    rec = { hello: msg, control: msg.control, link, legacy };
     room.producers.set(msg.producerId, rec);
     link.rec = rec;
     this.fwd(room, msg.producerId, msg);
+    if (legacy) return;
     this.toProducer(link, { t: 'viewers', count: room.viewers.size });
     if (room.viewers.size) this.toProducer(link, { t: 'sync' });
   }
@@ -476,6 +609,8 @@ export class Relay {
       const room = v.room;
       const rec = room.producers.get(msg.producerId);
       if (!rec) return;
+      // A v1 window can't answer: its copy does (an unknown session: an empty backlog, as the old relay sent).
+      if (rec.legacy) return this.sendBacklog(v, msg.producerId, msg.sessionId, rec.legacy.store.items.get(msg.sessionId) ?? [], true);
       // One open per viewer and session at a time: a repeated one replaces the older.
       for (const [oid, o] of room.opens) if (o.viewer === v && o.producerId === msg.producerId && o.sessionId === msg.sessionId) room.opens.delete(oid);
       const id = this.newId();
@@ -500,25 +635,31 @@ export class Relay {
     // An unknown window is an offline one: the relay forgets a window when it goes.
     if (!rec) return fail('the window is offline');
     if (!rec.control) return fail('control is off in this window');
+    // A v2 window checks workspaces, panes and sessions itself; for a v1 window the relay does, from its copy, as the
+    // old relay did.
+    const st = rec.legacy?.store ?? null;
     const relayId = this.newId();
     if (msg.action === 'spawn') {
       // Not tied to a session. Only a launcher the window offered; whether the workspace exists is Lite's call.
       const launcher = msg.launcher ?? '';
       if (!rec.hello.launchers?.some((l) => l.cmd === launcher)) return fail('unknown_launcher');
       const workspaceId = msg.workspaceId ?? '';
-      if (!workspaceId) return fail('unknown_workspace');
+      if (!workspaceId || (st && !st.workspaces.some((w) => w.id === workspaceId))) return fail('unknown_workspace');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawn', workspaceId, launcher });
     }
     if (msg.action === 'close') {
       // Not tied to a session: only a pane of the window's tree (one with agent sessions), which Lite checks.
       const paneId = msg.paneId ?? '';
-      if (!paneId) return fail('unknown_pane');
+      if (!paneId || (st && !st.workspaces.some((w) => w.panes.some((p) => p.id === paneId)))) return fail('unknown_pane');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
     }
     // Workspace management and folder listing: not tied to a session either. Only the fields of the action go on;
     // whether the workspace exists, a folder exists or a name fits after trimming is Lite's call
     // (`unknown_workspace`, `bad_folder`, `bad_name`).
-    const wsId = () => msg.workspaceId || null;
+    const wsId = () => {
+      const workspaceId = msg.workspaceId || null;
+      return workspaceId && st && !st.workspaces.some((w) => w.id === workspaceId) ? null : workspaceId;
+    };
     switch (msg.action) {
       case 'wsCreate': {
         const out: RelayCmd = { t: 'cmd', id: relayId, sessionId: '', action: 'wsCreate' };
@@ -551,8 +692,14 @@ export class Relay {
         return this.forward(v, rec, msg.id, out);
       }
     }
-    // Whether the session is the window's, and a main one (a subagent's is read only), is Lite's call.
+    // Whether the session is the window's, and a main one (a subagent's is read only), is Lite's call (a v1 window's:
+    // the relay's).
     if (!msg.sessionId) return fail('unknown session');
+    if (st) {
+      const sess = st.sessions.get(msg.sessionId);
+      if (!sess) return fail('unknown session');
+      if (sess.parentId !== undefined) return fail('a subagent session is read only');
+    }
     let out: RelayCmd;
     switch (msg.action) {
       case 'prompt': {
@@ -644,6 +791,13 @@ export class Relay {
     // A window that takes attachments lets the phone read its own back even with files off: Lite answers only for
     // a file in the session's upload folder, `files_disabled` for any other.
     if (rec.hello.files !== true && rec.hello.uploads !== true) return refuse(403, 'opening files is off in this window');
+    // A v1 window: only a file an item of a main session lists (from its copy), as the old relay did.
+    const st = rec.legacy?.store;
+    if (st) {
+      const sess = st.sessions.get(req.sessionId);
+      if (!sess || sess.parentId !== undefined) return refuse(404, 'unknown session');
+      if (!st.items.get(req.sessionId)?.some((i) => i.files?.some((f) => f.path === req.path))) return refuse(404, 'unknown_file');
+    }
     if (room.activePulls.size >= this.maxPulls) return refuse(429, 'too many files at once, try again shortly');
     const pull: FilePull = { ...req, sink, offset: 0, size: null, asking: null, deadline: 0, done: false };
     room.activePulls.add(pull);
@@ -731,6 +885,9 @@ export class Relay {
       return () => {};
     };
     if (!rec) return refuse(503, 'offline');
+    // A v1 window: only to a main session its copy has, as the old relay did.
+    const sess = rec.legacy?.store.sessions.get(req.sessionId);
+    if (rec.legacy && (!sess || sess.parentId !== undefined)) return refuse(404, 'unknown_session');
     if (rec.hello.uploads !== true) return refuse(409, 'uploads_unsupported');
     if (!rec.control) return refuse(403, 'control_off');
     if (!Number.isSafeInteger(req.size) || req.size < 0 || req.size > MAX_UPLOAD_BYTES) return refuse(413, 'too_large');
