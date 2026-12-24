@@ -24,9 +24,9 @@ export function allowedUserIds(env: Record<string, string | undefined> = process
   return list(env.ALLOWED_USER_IDS);
 }
 
-/** Whether `userId` may use the relay. Empty allowlist = anyone (only allowed in development). */
+/** Whether `userId` may use the relay. `*` = any signed-in user; empty = anyone (only allowed in development). */
 export function isAllowedUser(userId: string, allowed: string[]): boolean {
-  return allowed.length === 0 || allowed.includes(userId);
+  return allowed.length === 0 || allowed.includes('*') || allowed.includes(userId);
 }
 
 /** Loads and validates the config; throws with a readable message naming what is missing. */

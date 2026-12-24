@@ -16,8 +16,8 @@ WS out to relay           ──►   keeps per-room state + backlog          �
 
 - One origin serves the web UI and both WebSockets: a custom Node server (`remote/server.ts`) runs the Next.js
   request handler and upgrades `/ws/producer` and `/ws/viewer` itself.
-- **Room** = WorkOS user id (`sub`). `ALLOWED_USER_IDS` (comma separated) limits who may connect at all; it is
-  required unless `NODE_ENV=development`.
+- **Room** = WorkOS user id (`sub`). `ALLOWED_USER_IDS` (comma separated) limits who may connect at all (`*`: any
+  signed-in user, each in their own room); it is required unless `NODE_ENV=development`.
 - **Producer** = one Lite *window* (= one environment). Each window logs in on its own and has its own socket.
 - State lives in memory; a relay restart loses it and producers re-send everything on reconnect.
 
