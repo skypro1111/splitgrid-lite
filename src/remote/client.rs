@@ -3,9 +3,11 @@
 //! touch the UI thread.
 //!
 //! The window tells it what changed ([`ToProducer`]); it keeps the latest hello, tree and sessions and each
-//! session's tail, sends the changes while connected, and everything again after a reconnect (the relay keeps
-//! no state across restarts). Reconnects back off up to 30 s; a ping every 20 s, and a socket silent for 60 s is
-//! dropped. A relay that refuses the token is not a sign-out (only WorkOS can say that): it is retried.
+//! session's tail. The relay keeps none of it (remote/PROTOCOL.md): after a (re)connect only `hello` goes out;
+//! the full state answers the relay's `sync`, a session's history its `open`, and the changes go out only while
+//! the relay says viewers are there (`viewers`). Lite also decides the notifications (`alert`, super::alerts).
+//! Reconnects back off up to 30 s; a ping every 20 s, and a socket silent for 60 s is dropped. A relay that
+//! refuses the token is not a sign-out (only WorkOS can say that): it is retried.
 //! Commands from the relay go to the window ([`super::Event::Cmd`]), whose answer comes back as a `cmdResult`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,11 +19,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use super::alerts::{self, SessionAlert};
 use super::auth::{self, TokenError};
 use super::messages;
 use super::resume::{self, Resumable};
@@ -51,6 +54,9 @@ const COMMANDS_EVERY: Duration = Duration::from_secs(60);
 /// How often the sessions' transcripts are checked between hooks. Claude Code writes the prompt after its
 /// `UserPromptSubmit` hook and the reply as it goes, while the next hook may be minutes away, and `/rename` runs none.
 const POLL_EVERY: Duration = Duration::from_secs(1);
+/// An alert goes this long after the change that raised it, if the session is still in that state (so the
+/// transcript's last reply has been read, and a wait answered at once on the Mac says nothing).
+const ALERT_DELAY: Duration = Duration::from_secs(2);
 
 /// What the window tells its producer.
 pub enum ToProducer {
@@ -96,6 +102,21 @@ pub struct Producer {
     agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
     /// Attachments being uploaded (`cmd` `upload`), in the data dir.
     uploads: Uploads,
+    /// The relay's last `viewers` count on this socket (0 until it says): changes go out only while it is above 0.
+    viewers: u64,
+    /// A socket is up: alerts are raised only then (dropped, not queued, while it is down).
+    online: bool,
+    /// Alerts raised and not yet due ([`ALERT_DELAY`]).
+    alerts: Vec<PendingAlert>,
+}
+
+/// An alert waiting for its time, with what the session must still be then.
+struct PendingAlert {
+    session_id: String,
+    alert: SessionAlert,
+    state: Value,
+    key: Option<Value>,
+    due: Instant,
 }
 
 /// A session's pane name (the window's `title`) and whether it is newer than the agent's own title.
@@ -203,7 +224,29 @@ impl Producer {
         let resume_cache = resume::Cache::default();
         let agent_roots = None;
         let uploads = Uploads::new(dir.clone());
-        Producer { id, env, url, dir, keys, rx, events, hello: None, tree: None, sessions, tails, pane_titles: HashMap::new(), subagents, commands, resume_cache, home, agent_roots, uploads }
+        Producer {
+            id,
+            env,
+            url,
+            dir,
+            keys,
+            rx,
+            events,
+            hello: None,
+            tree: None,
+            sessions,
+            tails,
+            pane_titles: HashMap::new(),
+            subagents,
+            commands,
+            resume_cache,
+            home,
+            agent_roots,
+            uploads,
+            viewers: 0,
+            online: false,
+            alerts: Vec::new(),
+        }
     }
 
     fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
@@ -251,6 +294,8 @@ impl Producer {
                             self.status(ConnStatus::Connected);
                             let up = Instant::now();
                             let exit = self.connected(ws, token);
+                            self.online = false;
+                            self.alerts.clear();
                             // The relay fails the uploads of a socket that went: their partial files go too.
                             self.uploads.abort_all();
                             // A relay that accepts and then closes at once must not be hammered.
@@ -333,6 +378,7 @@ impl Producer {
                 }
                 self.with_title(&id, &mut s);
                 self.with_tasks(&id, &mut s);
+                self.raise_alert(&id, &s, Instant::now());
                 let new = self.sessions.insert(id.clone(), s.clone()).is_none();
                 let mut out = vec![messages::session_frame(s)];
                 // Its slash commands right after it: read when it is new or its cwd changed.
@@ -650,19 +696,76 @@ impl Producer {
         out
     }
 
-    /// Everything, after a (re)connect: hello, tree, sessions (subagents after the parents), their slash
-    /// commands, then each session's backlog.
-    fn snapshot(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = self.hello.iter().chain(self.tree.iter()).cloned().collect();
+    /// The answer to the relay's `sync`: the tree (an empty one before the window sent any: the phone tells its own
+    /// answer by a tree before `synced`), the sessions (subagents after the parents), their slash
+    /// commands, then `synced`. No items (a viewer asks for a session's with `open`).
+    fn sync_frames(&self) -> Vec<Value> {
+        let mut out = vec![self.tree.clone().unwrap_or_else(|| json!({ "t": "tree", "workspaces": [] }))];
         let (children, parents): (Vec<&Value>, Vec<&Value>) = self.sessions.values().partition(|s| s.get("parentId").is_some());
         out.extend(parents.into_iter().chain(children).cloned().map(messages::session_frame));
         let mut commands: Vec<(&String, &Commands)> = self.commands.iter().filter(|(id, c)| !c.is_empty() && self.sessions.contains_key(*id)).collect();
         commands.sort_by_key(|(id, _)| *id);
         out.extend(commands.into_iter().map(|(id, c)| c.frame(id)));
-        for (id, tail) in &self.tails {
-            if self.sessions.contains_key(id) {
-                out.extend(messages::items_frames(id, true, tail.backlog()));
+        out.push(json!({ "t": "synced" }));
+        out
+    }
+
+    /// The answer to the relay's `open` `id`: the session's last items (a subagent's too) in `backlog` frames; one
+    /// empty frame for a session it doesn't know (one not announced, even if its transcript was read).
+    fn backlog_frames(&self, id: &str, session_id: &str) -> Vec<Value> {
+        let items = self.tails.get(session_id).filter(|_| self.sessions.contains_key(session_id)).map(Tail::backlog).unwrap_or_default();
+        messages::backlog_frames(id, session_id, items)
+    }
+
+    /// Whether a frame of [`Self::apply`] or [`Self::poll_sessions`] goes out now: the state's changes only while
+    /// viewers are there (a viewer that comes gets it all with the next `sync`); the rest always.
+    fn passes(&self, frame: &Value) -> bool {
+        match frame.get("t").and_then(Value::as_str) {
+            Some("tree" | "session" | "gone" | "commands" | "items") => self.viewers > 0,
+            _ => true,
+        }
+    }
+
+    /// A session upserted by the window (`next`, before it replaces what is kept): an alert to send in
+    /// [`ALERT_DELAY`] if the change means one (super::alerts), the session isn't watched and a socket is up.
+    fn raise_alert(&mut self, id: &str, next: &Value, now: Instant) {
+        if !self.online || next.get("watched").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let Some(alert) = alerts::session_alert(self.sessions.get(id), next) else { return };
+        let (state, key) = (next.get("state").cloned().unwrap_or(Value::Null), alerts::pending_key(next).cloned());
+        self.alerts.push(PendingAlert { session_id: id.to_owned(), alert, state, key, due: now + ALERT_DELAY });
+    }
+
+    /// The `alert` frames due at `now`: each only if its session is still in the state that raised it, with the
+    /// same pending, and not watched (the person answered meanwhile, or is looking at it).
+    fn due_alerts(&mut self, now: Instant) -> Vec<Value> {
+        if self.alerts.is_empty() {
+            return Vec::new();
+        }
+        let (due, later): (Vec<PendingAlert>, Vec<PendingAlert>) = std::mem::take(&mut self.alerts).into_iter().partition(|a| a.due <= now);
+        self.alerts = later;
+        let window = self.hello.as_ref().and_then(|h| h.get("envName")).and_then(Value::as_str).unwrap_or("");
+        let mut out = Vec::new();
+        for a in due {
+            let Some(s) = self.sessions.get(&a.session_id) else { continue };
+            let watched = s.get("watched").and_then(Value::as_bool) == Some(true);
+            if watched || s.get("state").unwrap_or(&Value::Null) != &a.state || alerts::pending_key(s) != a.key.as_ref() {
+                continue;
             }
+            let workspace_id = s.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+            let workspace = self
+                .tree
+                .as_ref()
+                .and_then(|t| t.get("workspaces"))
+                .and_then(Value::as_array)
+                .and_then(|ws| ws.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(workspace_id)))
+                .and_then(|w| w.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let last_text = self.tails.get(&a.session_id).and_then(Tail::last_assistant_text).unwrap_or("");
+            let text = alerts::alert_text(&a.alert, &alerts::Context { window_name: window, workspace_name: workspace, session: s, last_text });
+            out.push(alerts::frame(&a.session_id, workspace_id, &a.alert, text));
         }
         out
     }
@@ -682,11 +785,15 @@ impl Producer {
                 }
             }
         }
-        for frame in self.snapshot() {
-            if let Err(e) = ws.send(Message::text(frame.to_string())) {
-                return Exit::Lost(format!("send: {e}"));
-            }
+        // Only hello: the rest when the relay asks (`sync`, `open`) and while it says viewers are there.
+        self.viewers = 0;
+        self.alerts.clear();
+        if let Some(h) = &self.hello
+            && let Err(e) = ws.send(Message::text(h.to_string()))
+        {
+            return Exit::Lost(format!("send: {e}"));
         }
+        self.online = true;
         let (mut last_ping, mut last_heard) = (Instant::now(), Instant::now());
         let mut next_refresh_try = Instant::now();
         let mut last_poll = Instant::now();
@@ -695,7 +802,8 @@ impl Producer {
             loop {
                 match self.rx.try_recv() {
                     Ok(m) => {
-                        for frame in self.apply(m) {
+                        let frames = self.apply(m);
+                        for frame in frames.into_iter().filter(|f| self.passes(f)) {
                             if let Err(e) = ws.send(Message::text(frame.to_string())) {
                                 return Exit::Lost(format!("send: {e}"));
                             }
@@ -713,7 +821,12 @@ impl Producer {
             match ws.read() {
                 Ok(Message::Text(t)) => {
                     last_heard = Instant::now();
-                    self.incoming(t.as_str(), &mut ws);
+                    // Answered in full before the next frame is read (a `sync` in one go).
+                    for frame in self.incoming(t.as_str()) {
+                        if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                            return Exit::Lost(format!("send: {e}"));
+                        }
+                    }
                 }
                 Ok(Message::Close(Some(f))) if u16::from(f.code) == CLOSE_REPLACED => return Exit::Replaced,
                 Ok(Message::Close(f)) => return Exit::Lost(format!("closed by the relay{}", f.map(|f| format!(": {} {}", f.code, f.reason)).unwrap_or_default())),
@@ -723,13 +836,19 @@ impl Producer {
             }
             if last_poll.elapsed() >= POLL_EVERY {
                 last_poll = Instant::now();
-                for frame in self.poll_sessions() {
+                let frames = self.poll_sessions();
+                for frame in frames.into_iter().filter(|f| self.passes(f)) {
                     if let Err(e) = ws.send(Message::text(frame.to_string())) {
                         return Exit::Lost(format!("send: {e}"));
                     }
                 }
             }
             let now = Instant::now();
+            for frame in self.due_alerts(now) {
+                if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                    return Exit::Lost(format!("send: {e}"));
+                }
+            }
             self.uploads.expire(now);
             if now.duration_since(last_heard) > SILENT_LIMIT {
                 return Exit::Lost("the relay went silent".into());
@@ -763,31 +882,49 @@ impl Producer {
         }
     }
 
-    fn incoming(&mut self, text: &str, ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
-        if v.get("t").and_then(Value::as_str) != Some("cmd") {
-            return;
+    /// A frame from the relay; what to send back. `viewers`: how many viewers the room has now; `sync`: the full
+    /// state; `open`: a session's backlog; `cmd`: to the window (its answer comes later), or answered here (a file
+    /// or upload chunk, a bad or read-only command).
+    fn incoming(&mut self, text: &str) -> Vec<Value> {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+        let s = |k: &str| v.get(k).and_then(Value::as_str);
+        match s("t") {
+            Some("viewers") => {
+                self.viewers = v.get("count").and_then(Value::as_u64).unwrap_or(0);
+                Vec::new()
+            }
+            Some("sync") => self.sync_frames(),
+            Some("open") => match (s("id"), s("sessionId")) {
+                (Some(id), Some(sid)) => self.backlog_frames(id, sid),
+                _ => Vec::new(),
+            },
+            Some("cmd") => self.cmd(&v).into_iter().collect(),
+            _ => Vec::new(),
         }
-        // A chunk of a media file: read here, off the UI thread, past this window's gate.
-        if v.get("action").and_then(Value::as_str) == Some("file") {
-            let Some(id) = v.get("id").and_then(Value::as_str) else { return };
-            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.file_chunk(&v)).to_string()));
-            return;
+    }
+
+    /// A `cmd`: its `cmdResult` when it is answered here.
+    fn cmd(&mut self, v: &Value) -> Option<Value> {
+        let id = v.get("id").and_then(Value::as_str).filter(|i| !i.is_empty());
+        match v.get("action").and_then(Value::as_str) {
+            // A chunk of a media file: read here, off the UI thread, past this window's gate.
+            Some("file") => return Some(messages::cmd_result_data(id?, self.file_chunk(v))),
+            // A chunk of an attachment: written here too.
+            Some("upload") => return Some(messages::cmd_result_data(id?, self.upload_chunk(v, Instant::now()))),
+            _ => {}
         }
-        // A chunk of an attachment: written here too.
-        if v.get("action").and_then(Value::as_str) == Some("upload") {
-            let Some(id) = v.get("id").and_then(Value::as_str).filter(|i| !i.is_empty()) else { return };
-            let _ = ws.send(Message::text(messages::cmd_result_data(id, self.upload_chunk(&v, Instant::now())).to_string()));
-            return;
+        // A subagent's session is read only (the window never published it, so it would say so too).
+        let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        if self.sessions.get(sid).is_some_and(|s| s.get("parentId").is_some()) {
+            return Some(messages::cmd_result(id?, Err("unknown_session")));
         }
-        match messages::parse_cmd(&v) {
+        match messages::parse_cmd(v) {
             Ok(cmd) => {
                 let _ = self.events.unbounded_send(Event::Cmd { env: self.env.clone(), cmd });
+                None
             }
-            Err((Some(id), why)) => {
-                let _ = ws.send(Message::text(messages::cmd_result(&id, Err(why)).to_string()));
-            }
-            Err((None, _)) => {}
+            Err((Some(id), why)) => Some(messages::cmd_result(&id, Err(why))),
+            Err((None, _)) => None,
         }
     }
 }
@@ -1088,6 +1225,168 @@ mod tests {
         hello["files"] = true.into();
         p.apply(ToProducer::Hello(hello));
         assert_eq!(p.file_chunk(&ask(&listed, "s1")).unwrap()["data"], "UE5HIQ==");
+        assert_eq!(p.file_chunk(&ask(&listed, "s1/a1")), Err("unknown_session"), "never through a subagent");
+    }
+
+    /// A producer driven directly (its window channel is never read), its home in `dir`.
+    fn producer(dir: &Path) -> Producer {
+        let keys = Arc::new(SecretBox::open(dir).unwrap());
+        let (_, rx) = std::sync::mpsc::channel();
+        let (etx, _erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.into(), keys, rx, etx);
+        p.home = dir.into();
+        p
+    }
+
+    fn relay(p: &mut Producer, v: Value) -> Vec<Value> {
+        p.incoming(&v.to_string())
+    }
+
+    /// `sync` is answered with the whole state in order, then `synced`, as often as it comes, whatever the viewers
+    /// count; the changes themselves go out only while the relay says viewers are there.
+    #[test]
+    fn sync_answers_in_full_and_changes_wait_for_viewers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = producer(dir.path());
+        let hello = messages::hello("d", "Mac", "env-a", "Work", true, &[]);
+        p.apply(ToProducer::Hello(hello.clone()));
+        // Before the window sent a tree: an empty one all the same (the phone looks for a tree before `synced`).
+        assert_eq!(relay(&mut p, json!({ "t": "sync" })), [json!({ "t": "tree", "workspaces": [] }), json!({ "t": "synced" })]);
+        let tree = json!({ "t": "tree", "workspaces": [{ "id": "w1", "name": "API", "panes": [] }] });
+        p.apply(ToProducer::Tree(tree.clone()));
+        let child = json!({ "id": "s1/a1", "parentId": "s1", "state": "working" });
+        p.sessions.insert("s1/a1".into(), child);
+        p.apply(ToProducer::Session("s2".into(), json!({ "id": "s2", "agent": "codex", "state": "working" })));
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "agent": "codex", "state": "done" })));
+
+        let answer = relay(&mut p, json!({ "t": "sync" }));
+        assert_eq!(kinds(&answer), ["tree:", "session:s1", "session:s2", "session:s1/a1", "synced:"], "parents before subagents");
+        assert_eq!(answer[0], tree);
+        assert_eq!(relay(&mut p, json!({ "t": "sync" })), answer, "two syncs, two full answers");
+
+        // No viewers (the default on a new socket): the state is kept, nothing of it goes out.
+        assert_eq!(p.viewers, 0);
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "agent": "codex", "state": "working" })));
+        assert!(frames.iter().all(|f| !p.passes(f)));
+        assert_eq!(p.sessions["s1"]["state"], "working", "tracked all the same");
+        for f in [p.apply(ToProducer::Tree(tree.clone())), p.apply(ToProducer::Gone("s2".into()))].concat() {
+            assert!(!p.passes(&f), "{f}");
+        }
+        assert!(!p.passes(&messages::items("s1", false, vec![])) && !p.passes(&slash::frame("s1", &[], None)));
+        // Always: hello, control, cmdResult, backlog, alert.
+        let mut always = p.apply(ToProducer::Hello(hello));
+        always.extend(p.apply(ToProducer::Control(false)));
+        always.extend(p.apply(ToProducer::CmdResult(messages::cmd_result("k", Ok(())))));
+        always.extend(relay(&mut p, json!({ "t": "open", "id": "o1", "sessionId": "s1" })));
+        always.push(json!({ "t": "alert" }));
+        assert_eq!(always.iter().map(|f| f["t"].as_str().unwrap()).collect::<Vec<_>>(), ["hello", "control", "cmdResult", "backlog", "alert"]);
+        assert!(always.iter().all(|f| p.passes(f)));
+
+        assert!(relay(&mut p, json!({ "t": "viewers", "count": 2 })).is_empty(), "a sync follows from the relay");
+        let frames = p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "agent": "codex", "state": "done" })));
+        assert!(frames.iter().all(|f| p.passes(f)));
+        relay(&mut p, json!({ "t": "viewers", "count": 0 }));
+        assert!(!p.passes(&frames[0]));
+        // The answer to a sync never waits for viewers.
+        assert_eq!(kinds(&relay(&mut p, json!({ "t": "sync" }))), ["tree:", "session:s1", "session:s1/a1", "synced:"]);
+        assert!(relay(&mut p, json!({ "t": "nonsense" })).is_empty() && p.incoming("not json").is_empty());
+    }
+
+    /// `open` is answered with the session's tail backlog (≤300 items); a session not announced, one unknown or
+    /// one without a transcript yet: a single empty frame.
+    #[test]
+    fn open_answers_with_the_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = producer(dir.path());
+        let path = dir.path().join("s1.jsonl");
+        let lines: String = (0..350).map(|i| json!({ "type": "user", "uuid": format!("u{i}"), "message": { "content": format!("prompt {i}") } }).to_string() + "\n").collect();
+        std::fs::write(&path, lines).unwrap();
+        let mut tail = Tail::new("s1", "claude", path);
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let empty = |id: &str, sid: &str| vec![json!({ "t": "backlog", "id": id, "sessionId": sid, "items": [] })];
+        assert_eq!(relay(&mut p, json!({ "t": "open", "id": "o1", "sessionId": "s1" })), empty("o1", "s1"), "read, not announced");
+        p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "working" })));
+        let frames = relay(&mut p, json!({ "t": "open", "id": "o2", "sessionId": "s1" }));
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].get("more").is_none());
+        let items = frames[0]["items"].as_array().unwrap();
+        assert_eq!((items.len(), items[0]["id"].as_str(), items[299]["id"].as_str()), (messages::BACKLOG, Some("u50"), Some("u349")));
+        assert_eq!(relay(&mut p, json!({ "t": "open", "id": "o3", "sessionId": "nope" })), empty("o3", "nope"));
+        p.apply(ToProducer::Session("s2".into(), json!({ "id": "s2", "state": "working" })));
+        assert_eq!(relay(&mut p, json!({ "t": "open", "id": "o4", "sessionId": "s2" })), empty("o4", "s2"), "no transcript yet");
+        assert!(relay(&mut p, json!({ "t": "open", "sessionId": "s2" })).is_empty(), "no id: nothing to answer");
+    }
+
+    /// Alerts: raised by a change of a known main session while a socket is up, sent 2 s later only if the
+    /// session is still so (same state, same pending, not watched), with the window's and the workspace's names and
+    /// the last reply.
+    #[test]
+    fn alerts_are_raised_on_a_change_and_sent_if_it_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = producer(dir.path());
+        p.apply(ToProducer::Hello(messages::hello("d", "Mac", "env-a", "Main", true, &[])));
+        p.apply(ToProducer::Tree(json!({ "t": "tree", "workspaces": [{ "id": "w1", "name": "splitgrid-rs", "panes": [] }] })));
+        let path = dir.path().join("s1.jsonl");
+        let reply = |uuid: &str, text: &str| json!({ "type": "assistant", "uuid": uuid, "message": { "model": "m", "content": text } });
+        write_lines(&path, &[json!({ "type": "user", "uuid": "u1", "message": { "content": "Fix CI" } }), reply("a1", "All **green**.")]);
+        let mut tail = Tail::new("s1", "claude", path);
+        tail.read().unwrap();
+        p.tails.insert("s1".into(), tail);
+        let session = |state: &str, pending: Value| json!({ "id": "s1", "workspaceId": "w1", "agent": "claude", "state": state, "pending": pending });
+        let perm = |key: &str| json!({ "kind": "permission", "key": key, "tool": "Bash", "summary": "rm -rf build" });
+        let set = |p: &mut Producer, s: Value| {
+            p.apply(ToProducer::Session("s1".into(), s));
+        };
+        let later = || Instant::now() + ALERT_DELAY;
+
+        // Offline: nothing is raised (dropped, not queued).
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("done", Value::Null));
+        assert!(p.alerts.is_empty());
+        p.online = true;
+
+        // A finish: not before its time, then with the last reply.
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("done", Value::Null));
+        assert!(p.due_alerts(Instant::now()).is_empty(), "not yet");
+        let sent = p.due_alerts(later());
+        assert_eq!(sent, [json!({ "t": "alert", "sessionId": "s1", "workspaceId": "w1", "kind": "finished", "title": "Claude Code · Finished",
+                                  "subtitle": "Main › splitgrid-rs", "body": "Fix CI\nAll green." })]);
+        assert!(p.due_alerts(later()).is_empty(), "sent once");
+
+        // A permission answered within the 2 s: nothing; a new key while waiting: the newest one only.
+        set(&mut p, session("waiting", perm("k1")));
+        set(&mut p, session("working", Value::Null));
+        assert!(p.due_alerts(later()).is_empty());
+        set(&mut p, session("waiting", perm("k1")));
+        set(&mut p, session("waiting", perm("k2")));
+        let sent = p.due_alerts(later());
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0]["kind"].as_str(), sent[0]["body"].as_str()), (Some("permission"), Some("Fix CI\nBash: rm -rf build")));
+
+        // Watched: never raised; watched by the time it is due: not sent.
+        set(&mut p, { let mut s = session("working", Value::Null); s["watched"] = true.into(); s });
+        set(&mut p, { let mut s = session("done", Value::Null); s["watched"] = true.into(); s });
+        assert!(p.alerts.is_empty());
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("done", Value::Null));
+        set(&mut p, { let mut s = session("done", Value::Null); s["watched"] = true.into(); s });
+        assert!(p.due_alerts(later()).is_empty());
+
+        // First seen, a subagent, a session gone by then: nothing.
+        let fresh = json!({ "id": "s2", "agent": "claude", "state": "waiting", "pending": perm("k") });
+        p.apply(ToProducer::Session("s2".into(), fresh));
+        let child = json!({ "id": "s1/a1", "parentId": "s1", "state": "working" });
+        p.apply(ToProducer::Session("s1/a1".into(), child.clone()));
+        let mut done = child;
+        done["state"] = "done".into();
+        p.apply(ToProducer::Session("s1/a1".into(), done));
+        assert!(p.alerts.is_empty());
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("waiting", Value::Null));
+        p.apply(ToProducer::Gone("s1".into()));
+        assert!(p.due_alerts(later()).is_empty());
     }
 
     /// A session's transcript is read between hooks once it grows, working or not (`/rename` runs no hook).
@@ -1140,8 +1439,8 @@ mod tests {
         assert_eq!(frames[0]["session"]["title"], "Fix the reconnect loop", "the title from the transcript");
         // Already announced: an update is the session alone.
         assert_eq!(p.apply(ToProducer::Session("s1".into(), json!({ "id": "s1", "state": "done" }))).len(), 1);
-        let snapshot: Vec<String> = p.snapshot().iter().map(|f| f["t"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(snapshot, ["session", "items"]);
+        let sync: Vec<String> = p.sync_frames().iter().map(|f| f["t"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(sync, ["tree", "session", "synced"], "a sync has no items");
     }
 
     /// The session carries its tasks; a line that only ends a task (no items) still sends the session again.
@@ -1178,7 +1477,7 @@ mod tests {
         let kinds: Vec<&str> = frames.iter().map(|f| f["t"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["session"], "no items, only the session");
         assert_eq!(frames[0]["session"]["tasks"][0]["state"], "done");
-        assert_eq!(p.snapshot()[0]["session"]["tasks"][0]["state"], "done", "a reconnect sends the latest");
+        assert_eq!(p.sync_frames()[1]["session"]["tasks"][0]["state"], "done", "a sync sends the latest");
         assert!(p.read_allowed("s1".into(), "claude".into(), path.clone(), false).is_empty(), "nothing new, nothing sent");
 
         // A Stop that reports no background work settles a task whose end never showed up.
@@ -1276,15 +1575,16 @@ mod tests {
         moved["state"] = "done".into();
         assert_eq!(kinds(&p.apply(ToProducer::Session("s1".into(), moved))), ["session:s1"]);
 
-        // A reconnect: the parent, then its child, the parent's slash commands (none for the child), then the
-        // backlogs.
-        let snapshot = p.snapshot();
-        let order = kinds(&snapshot);
-        assert_eq!(&order[..3], ["session:s1", "session:s1/a1", "commands:s1"]);
-        let mut items: Vec<&str> = order[3..].iter().map(String::as_str).collect();
-        items.sort_unstable();
-        assert_eq!(items, ["items:s1", "items:s1/a1"]);
-        assert_eq!(snapshot.iter().find(|f| f["sessionId"] == "s1/a1").unwrap()["items"].as_array().unwrap().len(), 3);
+        // A sync: the parent, then its child, the parent's slash commands (none for the child), then `synced`.
+        assert_eq!(kinds(&p.sync_frames()), ["tree:", "session:s1", "session:s1/a1", "commands:s1", "synced:"]);
+        // An `open` of the child: its backlog.
+        let backlog = p.incoming(&json!({ "t": "open", "id": "o1", "sessionId": "s1/a1" }).to_string());
+        assert_eq!(backlog.len(), 1);
+        let ids: Vec<&str> = backlog[0]["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!((backlog[0]["t"].as_str(), backlog[0]["id"].as_str(), ids), (Some("backlog"), Some("o1"), vec!["c1", "c2", "c3"]));
+        // A subagent is read only: answered here, never handed to the window.
+        let cmd = json!({ "t": "cmd", "id": "k1", "sessionId": "s1/a1", "action": "prompt", "text": "hi" });
+        assert_eq!(p.incoming(&cmd.to_string()), [messages::cmd_result("k1", Err("unknown_session"))]);
 
         // The parent goes: its child first.
         assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1/a1", "gone:s1"]);
@@ -1389,12 +1689,13 @@ mod tests {
             assert_eq!(kinds(&p.apply(ToProducer::Session(id.into(), json!({ "id": id, "agent": agent, "state": "working" })))), [format!("session:{id}")]);
         }
 
-        // A reconnect: sessions, then commands, then backlogs.
-        let order = kinds(&p.snapshot());
+        // A sync: sessions, then commands, then `synced`.
+        let order = kinds(&p.sync_frames());
         assert_eq!(order.iter().filter(|k| k.starts_with("commands:")).collect::<Vec<_>>(), ["commands:s1"]);
         let first_commands = order.iter().position(|k| k.starts_with("commands:")).unwrap();
-        assert!(order[..first_commands].iter().all(|k| k.starts_with("session:")));
-        assert!(order[first_commands + 1..].iter().all(|k| k.starts_with("items:")));
+        assert_eq!(order[0], "tree:");
+        assert!(order[1..first_commands].iter().all(|k| k.starts_with("session:")));
+        assert_eq!(order[first_commands + 1..], ["synced:"]);
 
         assert_eq!(kinds(&p.apply(ToProducer::Gone("s1".into()))), ["gone:s1"]);
         assert!(!p.commands.contains_key("s1"));
@@ -1437,9 +1738,9 @@ mod tests {
         assert_eq!(ids, ["newer", "old"]);
         backdate(&mut p);
         assert!(p.apply(hook()).is_empty());
-        // A reconnect sends it again.
-        let snapshot = p.snapshot();
-        let commands = snapshot.iter().find(|f| f["t"] == "commands").unwrap();
+        // A sync sends it again.
+        let sync = p.sync_frames();
+        let commands = sync.iter().find(|f| f["t"] == "commands").unwrap();
         assert_eq!(commands["resumable"].as_array().unwrap().len(), 2);
 
         // Announced before any hook: its cwd's project folder.
@@ -1484,7 +1785,8 @@ mod tests {
         assert!(!err.is_empty());
     }
 
-    /// Against a local plain relay: the bearer token, the snapshot in order, a command out and its result back.
+    /// Against a local plain relay: the bearer token, only hello until a `sync`, its answer in order, an `open`'s
+    /// backlog, a command out and its result back.
     #[test]
     #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
     fn a_session_over_a_local_socket() {
@@ -1501,11 +1803,21 @@ mod tests {
             })
             .unwrap();
             let mut got = Vec::new();
-            while got.len() < 3 {
+            let read = |ws: &mut WebSocket<TcpStream>, got: &mut Vec<Value>| loop {
                 if let Message::Text(t) = ws.read().unwrap() {
                     got.push(serde_json::from_str::<Value>(t.as_str()).unwrap());
+                    return;
                 }
+            };
+            // Only hello until the relay asks.
+            read(&mut ws, &mut got);
+            ws.send(Message::text(json!({ "t": "viewers", "count": 1 }).to_string())).unwrap();
+            ws.send(Message::text(json!({ "t": "sync" }).to_string())).unwrap();
+            while got.last().is_none_or(|v| v["t"] != "synced") {
+                read(&mut ws, &mut got);
             }
+            ws.send(Message::text(json!({ "t": "open", "id": "o1", "sessionId": "s1" }).to_string())).unwrap();
+            read(&mut ws, &mut got);
             ws.send(Message::text(json!({ "t": "cmd", "id": "k1", "sessionId": "s1", "action": "interrupt" }).to_string())).unwrap();
             ws.send(Message::text(json!({ "t": "cmd", "id": "k2", "sessionId": "s1", "action": "dance" }).to_string())).unwrap();
             loop {
@@ -1513,7 +1825,7 @@ mod tests {
                     let v: Value = serde_json::from_str(t.as_str()).unwrap();
                     if v["t"] == "cmdResult" {
                         got.push(v);
-                        if got.len() == 5 {
+                        if got.len() == 7 {
                             break;
                         }
                     }
@@ -1546,8 +1858,10 @@ mod tests {
         let (auth, got) = seen_rx.recv().unwrap();
         assert_eq!(auth.as_deref(), Some("Bearer tok-123"));
         let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["hello", "tree", "session", "cmdResult", "cmdResult"]);
-        let results: Vec<(&str, bool)> = got[3..].iter().map(|v| (v["id"].as_str().unwrap(), v["ok"].as_bool().unwrap())).collect();
+        assert_eq!(kinds, ["hello", "tree", "session", "synced", "backlog", "cmdResult", "cmdResult"]);
+        assert_eq!(got[0]["v"], 2);
+        assert_eq!(got[4], json!({ "t": "backlog", "id": "o1", "sessionId": "s1", "items": [] }));
+        let results: Vec<(&str, bool)> = got[5..].iter().map(|v| (v["id"].as_str().unwrap(), v["ok"].as_bool().unwrap())).collect();
         assert!(results.contains(&("k2", false)) && results.contains(&("k1", true)), "{results:?}");
         drop(tx);
         assert!(runner.join().unwrap(), "letting go of the producer stops it");

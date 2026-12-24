@@ -1,6 +1,9 @@
 // The web UI's state: a pure reducer over relay → viewer messages (PROTOCOL.md "Viewer ↔ relay").
 import { mergeItems } from './items';
-import { BACKLOG_CAP, type CmdData, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
+import { type CmdData, type Item, type ProducerState, type Session, type ToViewer } from './protocol';
+
+/** Items kept per session. */
+const BACKLOG_CAP = 500;
 
 export type ConnStatus = 'connecting' | 'open' | 'reconnecting' | 'signedOut';
 export type CmdAction = 'prompt' | 'interrupt' | 'permission' | 'answer' | 'spawn' | 'close' | 'wsCreate' | 'wsRename' | 'wsFolder' | 'wsClose' | 'wsActivate' | 'listDir';

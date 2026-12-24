@@ -174,9 +174,16 @@ impl Tail {
         &mut self.tasks
     }
 
-    /// The last items, for a (re)connect's `reset`.
+    /// The last items, for an `open`'s `backlog` (and a new session's first `items`).
     pub fn backlog(&self) -> Vec<Value> {
         self.backlog.iter().cloned().collect()
+    }
+
+    /// The text of the newest assistant item with any, for an alert.
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.backlog.iter().rev().filter(|i| i.get("kind").and_then(Value::as_str) == Some("assistant")).find_map(|i| {
+            i.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty())
+        })
     }
 
     /// Read what was appended since the last call. `Some((true, backlog))` the first time and after the file was

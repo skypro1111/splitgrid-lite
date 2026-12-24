@@ -74,6 +74,8 @@ public struct SentPrompt: Sendable, Equatable {
 public struct RowWindow: Sendable, Equatable {
     public static let page = 30
     public private(set) var firstId: String?
+    /// The person asked for earlier pages.
+    public private(set) var expanded = false
 
     public init() {}
 
@@ -91,12 +93,20 @@ public struct RowWindow: Sendable, Equatable {
         firstId = rows[start(in: rows)].id
     }
 
+    /// The session's backlog arrived and replaced what was shown (cached items): unless the person paged up, show its
+    /// last page, not everything after the row that was first (with many new rows that would lay out hundreds).
+    public mutating func settleLoaded(_ rows: [ChatRow]) {
+        if !expanded { firstId = nil }
+        settle(rows)
+    }
+
     /// A page more above; the row that was first, to keep in place.
     @discardableResult
     public mutating func showEarlier(_ rows: [ChatRow]) -> String? {
         let s = start(in: rows)
         guard s > 0 else { return nil }
         firstId = rows[max(0, s - Self.page)].id
+        expanded = true
         return rows[s].id
     }
 }

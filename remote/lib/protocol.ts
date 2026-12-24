@@ -1,11 +1,11 @@
-// Wire types and validators for SplitGrid Remote protocol v1 (see PROTOCOL.md).
+// Wire types and validators for SplitGrid Remote protocol v2 (see PROTOCOL.md).
 // Shared by the relay (server.ts, lib/relay.ts) and the web UI (types only).
 import { z } from 'zod';
 
 /** Largest WebSocket frame either socket accepts. */
 export const MAX_FRAME_BYTES = 1024 * 1024;
-/** Items the relay keeps per session. */
-export const BACKLOG_CAP = 500;
+/** The producer protocol version this relay speaks; an older `hello.v` is closed with `CLOSE.outdated`. */
+export const PROTOCOL_V = 2;
 
 const id = z.string().min(1).max(512);
 const name = z.string().max(1024);
@@ -135,7 +135,7 @@ export const MAX_LAUNCHERS = 50;
 
 export const HelloSchema = z.object({
   t: z.literal('hello'),
-  v: z.literal(1),
+  v: z.number().int().min(1),
   producerId: id,
   deviceId: id,
   deviceName: name,
@@ -190,6 +190,30 @@ export const CommandsSchema = z.object({
   resumable: z.array(ResumableSchema).max(MAX_RESUMABLE).optional().catch(undefined),
 });
 export const GoneSchema = z.object({ t: z.literal('gone'), sessionId: id });
+// The end of the full state that answers a relay `sync`.
+export const SyncedSchema = z.object({ t: z.literal('synced') });
+// A session's last items, for the viewer that opened it (relay `open` with the same `id`); `more`: frames follow.
+export const BacklogSchema = z.object({
+  t: z.literal('backlog'),
+  id,
+  sessionId: id,
+  items: z.array(ItemSchema).max(5000),
+  more: z.literal(true).optional(),
+});
+/** Most characters of an alert's title, subtitle and body (APNs takes 4 KB; Bark's encrypted form is a third larger). */
+export const ALERT_MAX = { title: 200, subtitle: 300, body: 1200 } as const;
+// Lite decided a session needs the person (or finished): the relay pushes it unless an app is in front or it is muted.
+// Too long a text is cut, not refused.
+const clipped = (max: number) => z.string().max(64 * 1024).transform((s) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s));
+export const AlertSchema = z.object({
+  t: z.literal('alert'),
+  sessionId: id,
+  workspaceId: id,
+  kind: z.enum(['permission', 'question', 'waiting', 'finished']),
+  title: clipped(ALERT_MAX.title),
+  subtitle: clipped(ALERT_MAX.subtitle),
+  body: clipped(ALERT_MAX.body),
+});
 export const ControlSchema = z.object({ t: z.literal('control'), control: z.boolean() });
 /** Most folders a `listDir` listing carries. */
 export const MAX_DIRS = 1000;
@@ -237,6 +261,9 @@ const producerSchemas = {
   gone: GoneSchema,
   control: ControlSchema,
   cmdResult: CmdResultSchema,
+  synced: SyncedSchema,
+  backlog: BacklogSchema,
+  alert: AlertSchema,
 } as const;
 
 export const OpenSchema = z.object({ t: z.literal('open'), producerId: id, sessionId: id });
@@ -277,14 +304,19 @@ export type Tree = z.infer<typeof TreeSchema>;
 export type SessionUp = z.infer<typeof SessionUpSchema>;
 export type Items = z.infer<typeof ItemsSchema>;
 export type Gone = z.infer<typeof GoneSchema>;
+export type Synced = z.infer<typeof SyncedSchema>;
+export type Backlog = z.infer<typeof BacklogSchema>;
+export type Alert = z.infer<typeof AlertSchema>;
 export type Control = z.infer<typeof ControlSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
 export type DirListing = z.infer<typeof DirListingSchema>;
 export type CmdData = z.infer<typeof CmdDataSchema>;
 export type FileChunk = z.infer<typeof FileChunkSchema>;
 export type ItemFile = z.infer<typeof ItemFileSchema>;
-export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult;
-export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert;
+export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | Synced;
+/** The relay's own frames to a producer besides `cmd`. */
+export type RelayToProducer = { t: 'viewers'; count: number } | { t: 'sync' } | { t: 'open'; id: string; sessionId: string };
 export type Open = z.infer<typeof OpenSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
 export type Focus = z.infer<typeof FocusSchema>;
@@ -333,6 +365,7 @@ export type ToViewer =
   | { t: 'backlog'; producerId: string; sessionId: string; items: Item[]; append?: boolean }
   | { t: 'fwd'; producerId: string; msg: FwdMsg }
   | { t: 'offline'; producerId: string }
+  // Not sent by this relay (it keeps no offline windows); older viewers still handle it.
   | { t: 'removed'; producerId: string }
   | { t: 'cmdResult'; id: string; ok: boolean; error?: string; data?: CmdData };
 

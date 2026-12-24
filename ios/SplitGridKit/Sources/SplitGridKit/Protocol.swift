@@ -497,10 +497,13 @@ public enum FwdMsg: Sendable, Equatable {
     case commands(sessionId: String, commands: [SlashCommand], resumable: [Resumable]?)
     case gone(sessionId: String)
     case control(Bool)
+    /// The window's full state answering the relay's `sync` has been sent (PROTOCOL.md): cached sessions it did not
+    /// send are gone.
+    case synced
 }
 
 /// A window as the relay knows it.
-public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
+public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public var producerId: String
     public var deviceId: String
     public var deviceName: String
@@ -561,6 +564,25 @@ public struct ProducerState: Sendable, Equatable, Decodable, Identifiable {
         resumable = c.lenient([String: [Lossy<Resumable>]].self, .resumable)?.mapValues { $0.compactMap(\.value) }
         files = c.lenient(Bool.self, .files) == true
         uploads = c.lenient(Bool.self, .uploads) == true
+    }
+
+    /// For the phone's cache (ViewCache.swift); reads back with `init(from:)`.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(producerId, forKey: .producerId)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(deviceName, forKey: .deviceName)
+        try c.encode(envId, forKey: .envId)
+        try c.encode(envName, forKey: .envName)
+        try c.encode(online, forKey: .online)
+        try c.encode(control, forKey: .control)
+        try c.encode(workspaces, forKey: .workspaces)
+        try c.encode(sessions, forKey: .sessions)
+        try c.encodeIfPresent(launchers, forKey: .launchers)
+        try c.encodeIfPresent(commands, forKey: .commands)
+        try c.encodeIfPresent(resumable, forKey: .resumable)
+        if files { try c.encode(true, forKey: .files) }
+        if uploads { try c.encode(true, forKey: .uploads) }
     }
 }
 
@@ -646,6 +668,8 @@ extension ToViewer {
                 msg = .gone(sessionId: try c.decode(String.self, forKey: .sessionId))
             case "control":
                 msg = .control(try c.decode(Bool.self, forKey: .control))
+            case "synced":
+                msg = .synced
             default:
                 msg = nil
             }

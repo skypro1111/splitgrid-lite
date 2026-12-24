@@ -88,6 +88,22 @@ public client at `https://api.workos.com/user_management/authenticate`. Tokens a
 only) and are never logged. The access token is refreshed before each connection, and again after a 401 from the
 relay. The relay must accept WorkOS bearer tokens on `/ws/viewer`.
 
+## Cache
+
+The relay keeps no session data (`remote/PROTOCOL.md`), so the app keeps its own copy, to show a Mac that is offline
+with its last state (`SplitGridKit/ViewCache.swift`, `App/ViewCacheStore.swift`):
+- the windows (names, tree, sessions, slash commands, resumable lists) with when each was last online, and the items
+  of the 20 sessions opened most recently, the last 300 each;
+- at most 8 MB (the oldest opened sessions' items go first); a window not seen online for 7 days is dropped;
+- in `Application Support/ViewCache/view-cache.json`, readable once the phone was unlocked after a restart, not
+  backed up, tied to the relay and account; deleted on sign-out;
+- saved 5 s after the last change (at least once a minute while changes keep coming) and when the app goes to the
+  background.
+
+On connect the relay's snapshot lists only online windows, without their state; a window's sessions then arrive
+from Lite and end with `fwd synced`, after which cached sessions the window no longer has are dropped. `open` is
+sent only for an online window; an offline one shows what is cached.
+
 ## Running on a device
 
 With a free Apple ID, sign in to Xcode, select the `SplitGrid` target, and pick your Personal Team under Signing &

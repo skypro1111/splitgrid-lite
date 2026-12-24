@@ -13,6 +13,7 @@
 //! Results come back to the UI thread the way the agent receiver's requests do: one channel, and each event is
 //! routed to the window showing its environment.
 
+pub mod alerts;
 pub mod auth;
 pub mod client;
 pub mod launch;
@@ -737,15 +738,12 @@ impl AppView {
         }
         if let Action::Close { pane_id } = &cmd.action {
             // Only a pane the web is shown (one with an agent session), never any other of the window's.
-            let result = if !control {
-                Err("control_disabled")
-            } else if !self.remote.pane_sessions.contains_key(pane_id) || !self.state.workspaces.iter().any(|w| w.container(pane_id).is_some()) {
-                Err("unknown_pane")
-            } else {
+            let listed = self.remote.pane_sessions.contains_key(pane_id) && self.state.workspaces.iter().any(|w| w.container(pane_id).is_some());
+            let result = messages::gate_close(control, listed);
+            if result.is_ok() {
                 log::info!("[remote] env={}: closing {pane_id}", self.env_id);
                 self.close_pane(pane_id, cx);
-                Ok(())
-            };
+            }
             let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
             self.remote_sync(cx);
             return;

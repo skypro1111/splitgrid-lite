@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import WebSocket from 'ws';
 import { FILE_CHUNK_BYTES, MAX_FILE_BYTES, MAX_UPLOAD_BYTES, UPLOAD_EXT_RE, UPLOAD_ID_RE } from '../lib/protocol';
-import type { DirListing, Item, ItemFile, Launcher, Pending, RelayCmd, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
+import type { DirListing, Item, ItemFile, Launcher, Pending, RelayCmd, RelayToProducer, Resumable, Session, SlashCommand, Task, Workspace } from '../lib/protocol';
 
 if (process.env.NODE_ENV !== 'development') {
   console.error('fake-producer runs only with NODE_ENV=development');
@@ -261,11 +261,12 @@ class FakeWindow {
       const ws = new WebSocket(`${RELAY}/ws/producer`, { headers: { authorization: `Bearer ${TOKEN}` } });
       ws.on('open', () => {
         this.ws = ws;
-        this.sendAll();
+        // As Lite: only the hello; the state goes out when the relay asks (`sync`, a viewer is there).
+        this.sendHello();
         console.log(`[${this.envName}] connected`);
         resolve();
       });
-      ws.on('message', (data) => this.onCmd(JSON.parse(data.toString()) as RelayCmd));
+      ws.on('message', (data) => this.onRelay(JSON.parse(data.toString()) as RelayCmd | RelayToProducer));
       ws.on('close', (code) => {
         console.log(`[${this.envName}] closed ${code}; reconnecting in 2 s`);
         this.ws = null;
@@ -279,12 +280,64 @@ class FakeWindow {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m));
   }
 
-  sendAll() {
-    this.send({ t: 'hello', v: 1, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS, ...(FILES_ON ? { files: true as const } : {}), ...(UPLOADS_ON ? { uploads: true as const } : {}) });
+  sendHello() {
+    this.send({ t: 'hello', v: 2, producerId: this.producerId, deviceId: DEVICE_ID, deviceName: 'Demo MacBook', envId: this.envId, envName: this.envName, control: this.control, launchers: LAUNCHERS, ...(FILES_ON ? { files: true as const } : {}), ...(UPLOADS_ON ? { uploads: true as const } : {}) });
+  }
+
+  /** The answer to the relay's `sync`: the whole state (no items), then `synced`. */
+  sendState() {
     this.send({ t: 'tree', workspaces: this.workspaces });
-    for (const s of this.sessions.values()) this.send({ t: 'session', session: s });
+    const all = [...this.sessions.values()];
+    for (const s of [...all.filter((x) => !x.parentId), ...all.filter((x) => x.parentId)]) this.send({ t: 'session', session: s });
     for (const sid of this.commands.keys()) this.sendCommands(sid);
-    for (const [sid, items] of this.items) this.send({ t: 'items', sessionId: sid, reset: true, items: items.slice(-300) });
+    this.send({ t: 'synced' });
+  }
+
+  /** The answer to the relay's `open`: the session's last 300 items, in frames well under 1 MiB. */
+  sendBacklog(id: string, sessionId: string) {
+    const items = (this.items.get(sessionId) ?? []).slice(-300);
+    let chunk: Item[] = [];
+    let size = 0;
+    for (const it of items) {
+      const n = JSON.stringify(it).length;
+      if (chunk.length && size + n > 512 * 1024) {
+        this.send({ t: 'backlog', id, sessionId, items: chunk, more: true });
+        chunk = [];
+        size = 0;
+      }
+      chunk.push(it);
+      size += n;
+    }
+    this.send({ t: 'backlog', id, sessionId, items: chunk });
+  }
+
+  onRelay(m: RelayCmd | RelayToProducer) {
+    if (m.t === 'sync') return this.sendState();
+    if (m.t === 'open') return this.sendBacklog(m.id, m.sessionId);
+    if (m.t === 'viewers') return;
+    this.onCmd(m);
+  }
+
+  /** As Lite does (src/remote/alerts.rs): a known main session started waiting or finished; sent 2 s later if
+   * it is still so, with the agent's last message. */
+  maybeAlert(prev: Session | undefined, next: Session) {
+    if (!prev || next.parentId) return;
+    const newWait = next.state === 'waiting' && (prev.state !== 'waiting' || (prev.pending?.key ?? null) !== (next.pending?.key ?? null));
+    const finished = next.state === 'done' && prev.state === 'working';
+    if (!newWait && !finished) return;
+    const p = next.pending;
+    const kind = finished ? 'finished' : p?.kind === 'permission' ? 'permission' : p?.kind === 'question' ? 'question' : 'waiting';
+    setTimeout(() => {
+      const now = this.sessions.get(next.id);
+      if (!now || now.state !== next.state || (now.pending?.key ?? null) !== (p?.key ?? null)) return;
+      const last = [...(this.items.get(next.id) ?? [])].reverse().find((i) => i.kind === 'assistant' && i.text?.trim())?.text ?? '';
+      const what = p?.kind === 'permission' ? `${p.tool}: ${p.summary}` : p?.kind === 'question' ? p.questions.map((q) => [q.question, ...q.options.map((o, i) => `${i + 1}. ${o.label}`)].join('\n')).join('\n\n') : last;
+      const label = ({ claude: 'Claude Code', antigravity: 'Antigravity', codex: 'Codex' } as Record<string, string>)[now.agent] ?? 'Agent';
+      const head = { permission: 'Permission needed', question: 'Question', waiting: 'Waiting for you', finished: 'Finished' }[kind];
+      const ws = this.workspaces.find((w) => w.id === now.workspaceId)?.name ?? '';
+      const body = [now.title ?? '', what].filter(Boolean).join('\n').slice(0, 1200) || `${label} session`;
+      this.send({ t: 'alert', sessionId: now.id, workspaceId: now.workspaceId, kind, title: `${label} · ${head}`, subtitle: [this.envName, ws].filter(Boolean).join(' › '), body });
+    }, 2000);
   }
 
   setTree(workspaces: Workspace[]) {
@@ -293,8 +346,10 @@ class FakeWindow {
   }
 
   upsert(s: Session) {
-    const fresh = !this.sessions.has(s.id);
+    const prev = this.sessions.get(s.id);
+    const fresh = !prev;
     this.sessions.set(s.id, s);
+    this.maybeAlert(prev, s);
     if (!this.items.has(s.id)) this.items.set(s.id, []);
     this.send({ t: 'session', session: s });
     // As in Lite: commands after the session's first `session` frame (subagent sessions take none).

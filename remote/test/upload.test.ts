@@ -6,7 +6,9 @@ import { chunkSource, parseUploadRequest, type ChunkSource } from '../lib/upload
 class FakeConn implements Conn {
   sent: unknown[] = [];
   send(data: string) {
-    this.sent.push(JSON.parse(data));
+    const m = JSON.parse(data) as { t?: string };
+    // The relay's viewer count and sync requests are not what these tests look at.
+    if (m.t !== 'viewers' && m.t !== 'sync') this.sent.push(m);
   }
   close() {}
   take<T = unknown>(): T[] {
@@ -20,7 +22,7 @@ type UploadCmd = { t: 'cmd'; id: string; sessionId: string; action: 'upload'; up
 
 const hello = (over: Record<string, unknown> = {}) => ({
   t: 'hello',
-  v: 1,
+  v: 2,
   producerId: 'dev1:env1',
   deviceId: 'dev1',
   deviceName: 'Test Mac',
@@ -224,11 +226,9 @@ describe('pushing an upload', () => {
     expect(empty.result).toEqual({ path: '/p/e.txt', size: 0 });
   });
 
-  it('refuses before sending: unknown or subagent session, no uploads, control off, offline, too many at once', async () => {
+  it('refuses before sending: unknown window, no uploads, control off, offline, too many at once', async () => {
     const cases: [Record<string, unknown>, Record<string, unknown>, number, string][] = [
-      [{}, { sessionId: 'nope' }, 404, 'unknown_session'],
-      [{}, { sessionId: 's1/sub' }, 404, 'unknown_session'],
-      [{}, { producerId: 'x:y' }, 404, 'unknown_session'],
+      [{}, { producerId: 'x:y' }, 503, 'offline'],
       [{ uploads: undefined }, {}, 409, 'uploads_unsupported'],
       [{ control: false }, {}, 403, 'control_off'],
     ];
@@ -239,11 +239,23 @@ describe('pushing an upload', () => {
       expect(sink.failed).toEqual([status, error]);
       expect(conn.take()).toEqual([]);
     }
-    // Another user's window is unknown.
+    // Another user's window is out of reach.
     const other = ready();
     const sink = new Sink();
     other.relay.pushUpload('user_b', req(3), new Body(Buffer.from('abc')), sink);
-    expect(sink.failed).toEqual([404, 'unknown_session']);
+    expect(sink.failed).toEqual([503, 'offline']);
+
+    // Whether the session is a main one of the window is its call; its refusals keep their statuses.
+    for (const [error, status] of [['unknown_session', 404], ['control_off', 403], ['uploads_disabled', 409]] as const) {
+      const w = ready();
+      const s = new Sink();
+      w.relay.pushUpload('user_a', req(3, { sessionId: 's1/sub' }), new Body(Buffer.from('abc')), s);
+      await flush();
+      const [ask] = w.conn.take<UploadCmd>();
+      w.send({ t: 'cmdResult', id: ask.id, ok: false, error });
+      await flush();
+      expect(s.failed).toEqual([status, error]);
+    }
 
     // The latest `control` frame counts, not the hello's.
     const ctl = ready();

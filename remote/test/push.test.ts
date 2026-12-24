@@ -3,73 +3,47 @@ import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { alertText, BODY_MAX, sessionAlert, sessionLink } from '../lib/alerts';
-import type { Session } from '../lib/protocol';
+import { alertText, BODY_MAX, sessionLink } from '../lib/alerts';
+import { parseProducerMsg, type Alert } from '../lib/protocol';
 import { barkInfo, barkRequest, MAX_MUTES, parseBarkConfig, parseBarkKey, PushStore, Pusher } from '../lib/push';
 
-const sess = (over: Partial<Session> = {}): Session => ({
-  id: 's1',
-  paneId: 'p',
-  workspaceId: 'w',
-  agent: 'claude',
-  state: 'working',
-  startedAt: 1,
-  updatedAt: 2,
-  pending: null,
-  ...over,
-});
-const perm = (key: string) => ({ kind: 'permission' as const, key, tool: 'Bash', summary: 'rm -rf build' });
-const question = { kind: 'question' as const, key: 'q', questions: [{ question: 'Which?', header: 'H', options: [], multiSelect: false }] };
 const KEY = 'AbCdEfGhIjKlMnOpQrStUv';
 
-describe('sessionAlert (the same cases as SplitGridKit)', () => {
-  const working = sess();
-  const p = sess({ state: 'waiting', pending: perm('k') });
-  const q = sess({ state: 'waiting', pending: question as Session['pending'] });
-  it('maps the transitions', () => {
-    expect(sessionAlert(working, p)).toEqual({ kind: 'permission', tool: 'Bash', summary: 'rm -rf build' });
-    expect(sessionAlert(working, q)).toEqual({ kind: 'question', question: 'Which?' });
-    expect(sessionAlert(p, p)).toBeNull();
-    expect(sessionAlert(p, q)).toEqual({ kind: 'question', question: 'Which?' });
-    expect(sessionAlert(working, sess({ state: 'waiting' }))).toEqual({ kind: 'waiting' });
-    expect(sessionAlert(working, sess({ state: 'done' }))).toEqual({ kind: 'finished' });
-    expect(sessionAlert(sess({ state: 'ready' }), sess({ state: 'done' }))).toBeNull();
-    expect(sessionAlert(undefined, p)).toBeNull();
-    expect(sessionAlert(working, { ...p, parentId: 'x' })).toBeNull();
-  });
+const alert = (over: Partial<Alert> = {}): Alert => ({
+  t: 'alert',
+  sessionId: 's1',
+  workspaceId: 'w',
+  kind: 'question',
+  title: 'Claude Code · Question',
+  subtitle: 'Main › splitgrid-rs',
+  body: 'Which?',
+  ...over,
 });
 
-const ctx = (over: Partial<Session> = {}, lastText = '') => ({ windowName: 'Main', workspaceName: 'splitgrid-rs', session: sess(over), lastText });
-
 describe('alertText', () => {
-  it('names the agent, the window and the workspace, and says what is asked', () => {
-    const t = alertText({ kind: 'permission', tool: 'Bash', summary: 'rm -rf build' }, ctx({ title: 'Fix CI' }), 'dev:env 1');
+  it('takes the text the window wrote and adds how it is delivered', () => {
+    const t = alertText(alert({ kind: 'permission', title: 'Claude Code · Permission needed', body: 'Fix CI\nBash: rm -rf build' }), 'dev:env 1', 'Main');
     expect(t).toMatchObject({ title: 'Claude Code · Permission needed', subtitle: 'Main › splitgrid-rs', body: 'Fix CI\nBash: rm -rf build', urgent: true, group: 'Main' });
     expect(t.url).toBe('splitgrid://session?producer=dev%3Aenv%201&session=s1');
     expect(t.thread).toMatch(/^[0-9a-f]{32}$/);
+    expect(alertText(alert({ sessionId: 's2' }), 'dev:env 1', 'Main').thread, 'one thread per session').not.toBe(t.thread);
     expect(sessionLink('a&b', 'c')).toBe('splitgrid://session?producer=a%26b&session=c');
   });
 
-  it('shows a question with its options', () => {
-    const pending = { kind: 'question' as const, key: 'q', questions: [{ question: 'Which CSS?', options: [{ label: 'Modules' }, { label: 'Tailwind' }] }] };
-    const t = alertText({ kind: 'question', question: 'Which CSS?' }, ctx({ agent: 'codex', state: 'waiting', pending }), 'p');
-    expect(t.title).toBe('Codex · Question');
-    expect(t.body).toBe('Which CSS?\n1. Modules\n2. Tailwind');
+  it('is urgent only for a permission or a question, and groups by window', () => {
+    expect(alertText(alert({ kind: 'finished' }), 'p', 'Main').urgent).toBe(false);
+    expect(alertText(alert({ kind: 'waiting' }), 'p', 'Main').urgent).toBe(false);
+    expect(alertText(alert(), 'p', '').group).toBe('SplitGrid');
   });
 
-  it('shows the agent\'s last message as plain text when it finishes, clipped', () => {
-    const md = '## Done\n\nFixed **two** tests in `retry.rs`, see [the PR](https://x/1).\n\n```sh\ncargo test\n```';
-    const t = alertText({ kind: 'finished' }, ctx({ title: 'Fix CI' }, md), 'p');
-    expect(t).toMatchObject({ title: 'Claude Code · Finished', urgent: false });
-    expect(t.body).toBe('Fix CI\nDone\n\nFixed two tests in retry.rs, see the PR.\n\ncargo test');
-    const long = alertText({ kind: 'finished' }, ctx({}, 'x'.repeat(5000)), 'p');
-    // A huge reply full of unclosed marks is cut before any of it is parsed.
-    const t0 = performance.now();
-    alertText({ kind: 'finished' }, ctx({}, `${'**['.repeat(200_000)}${' \n'.repeat(100_000)}`), 'p');
-    expect(performance.now() - t0).toBeLessThan(200);
-    expect(long.body.length).toBeLessThanOrEqual(BODY_MAX);
-    const bare = alertText({ kind: 'waiting' }, { ...ctx({ agent: 'antigravity' }), windowName: '', workspaceName: '' }, 'p');
-    expect(bare).toMatchObject({ body: 'Antigravity session', subtitle: '', group: 'SplitGrid' });
+  it('a frame with too long a text is clipped, not refused', () => {
+    const r = parseProducerMsg(JSON.stringify({ ...alert(), body: 'x'.repeat(5000), title: 't'.repeat(300) }));
+    expect(r.ok).toBe(true);
+    const a = (r as { msg: Alert }).msg;
+    expect(a.body.length).toBeLessThanOrEqual(BODY_MAX);
+    expect(a.body.endsWith('…')).toBe(true);
+    expect(a.title.length).toBeLessThanOrEqual(200);
+    expect(parseProducerMsg(JSON.stringify({ ...alert(), kind: 'dance' })).ok).toBe(false);
   });
 });
 
@@ -142,7 +116,7 @@ describe('mutes', () => {
 });
 
 describe('barkRequest', () => {
-  const t = alertText({ kind: 'question', question: 'Which?' }, ctx(), 'dev:env');
+  const t = alertText(alert(), 'dev:env', 'Main');
   it('sends the content in the clear without an encryption key', () => {
     const r = barkRequest({ key: KEY }, t, 'https://relay/notify-icon.png');
     expect(r).toMatchObject({ device_key: KEY, title: 'Claude Code · Question', subtitle: 'Main › splitgrid-rs', group: 'Main', level: 'timeSensitive', icon: 'https://relay/notify-icon.png' });
@@ -163,7 +137,7 @@ describe('barkRequest', () => {
 });
 
 describe('Pusher', () => {
-  const t = alertText({ kind: 'finished' }, ctx(), 'p');
+  const t = alertText(alert({ kind: 'finished', title: 'Claude Code · Finished', body: 'Done' }), 'p', 'Main');
   function pusher(answer: () => Response | Promise<Response>, rateLimit = { count: 2, windowMs: 1000 }) {
     let now = 0;
     const calls: { url: string; body: Record<string, string> }[] = [];
