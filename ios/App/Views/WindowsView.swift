@@ -8,6 +8,11 @@ struct WindowsView: View {
     var body: some View {
         let devices = model.devices
         List {
+            if !model.outdatedDevices.isEmpty {
+                Section {
+                    OutdatedLiteBanner(devices: model.outdatedDevices)
+                }
+            }
             ForEach(devices) { d in
                 Section {
                     ForEach(d.envs) { env in
@@ -69,8 +74,9 @@ struct WindowRow: View {
     @ViewBuilder private var stateTag: some View {
         if !env.producer.online {
             Tag(text: "offline")
-        } else if !env.producer.control {
-            Tag(text: "view only", color: .orange)
+        } else {
+            if env.producer.isOutdated { Tag(text: "update Lite", color: .orange) }
+            if !env.producer.control { Tag(text: "view only", color: .orange) }
         }
     }
 

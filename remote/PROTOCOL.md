@@ -443,6 +443,7 @@ Relay → viewer:
 type Snapshot = { t: "snapshot"; producers: ProducerState[] };   // first frame after connect: the online windows,
                                                                  // with empty workspaces and sessions (see below)
 type ProducerState = { producerId: string; deviceId: string; deviceName: string; envId: string; envName: string;
+                       v?: number /* hello.v: 1 for Lite 0.1.0, 2 for Lite 0.2.0+ */;
                        online: boolean; control: boolean; workspaces: Workspace[]; sessions: Session[];
                        launchers?: Launcher[]; commands?: Record<string, SlashCommand[]> /* by session id */;
                        resumable?: Record<string, Resumable[]> /* by session id, from `commands` frames that had one */;

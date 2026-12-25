@@ -1083,6 +1083,7 @@ function producerState(rec: ProducerRec): ProducerState {
     deviceName: h.deviceName,
     envId: h.envId,
     envName: h.envName,
+    v: h.v,
     online: true,
     control: rec.control,
     // Its state follows as `fwd` frames, once it answers `sync`.

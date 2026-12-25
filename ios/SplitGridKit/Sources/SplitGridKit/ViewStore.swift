@@ -173,7 +173,7 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
         // online window (names, launchers, flags changed) keeps everything.
         var p = ProducerState(
             producerId: pid, deviceId: h.deviceId, deviceName: h.deviceName, envId: h.envId, envName: h.envName, online: true,
-            control: h.control, workspaces: prev?.workspaces ?? [], sessions: prev?.sessions ?? [])
+            control: h.control, workspaces: prev?.workspaces ?? [], sessions: prev?.sessions ?? [], v: h.v ?? (fresh ? nil : prev?.v))
         p.launchers = h.launchers
         p.files = h.files
         p.uploads = h.uploads

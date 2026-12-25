@@ -240,6 +240,8 @@ final class AppModel {
 
     /// Why the last mute didn't take (shown once).
     var muteError: String?
+    /// Whether the user dismissed the "Update SplitGrid Lite" banner on Recent for this app launch.
+    var outdatedBannerDismissed = false
     /// A test push, the way the relay would push an alert now.
     func testPush() async -> String? { await pushCall("POST", test: true) }
 
@@ -636,6 +638,16 @@ final class AppModel {
 
     var devices: [DeviceNode] { buildTree(view.producers) }
     var totalWaiting: Int { devices.reduce(0) { $0 + $1.waiting } }
+    /// Names of Macs that currently have an online window running an older SplitGrid Lite.
+    var outdatedDevices: [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for d in devices where d.envs.contains(where: { $0.producer.isOutdated }) {
+            let name = d.deviceName.isEmpty ? "Mac" : d.deviceName
+            if seen.insert(name).inserted { names.append(name) }
+        }
+        return names
+    }
 
     func env(_ pid: String) -> EnvNode? { devices.lazy.flatMap(\.envs).first { $0.producer.producerId == pid } }
 

@@ -8,6 +8,13 @@ struct HomeView: View {
     var body: some View {
         let recent = recentSessions(model.view.producers)
         List {
+            if !recent.isEmpty && !model.outdatedDevices.isEmpty && !model.outdatedBannerDismissed {
+                Section {
+                    OutdatedLiteBanner(devices: model.outdatedDevices) {
+                        model.outdatedBannerDismissed = true
+                    }
+                }
+            }
             ForEach(recent) { r in
                 NavigationLink(value: Route.session(Selection(producerId: r.producerId, sessionId: r.session.id))) {
                     RecentRow(r: r, now: model.now.timeIntervalSince1970 * 1000, muted: model.isMuted(r.producerId, r.session))

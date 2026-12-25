@@ -471,10 +471,12 @@ public struct Hello: Sendable, Equatable {
     public var files: Bool
     /// The window takes attachments (`POST /api/upload`); false from an older Lite.
     public var uploads: Bool
+    /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when absent.
+    public var v: Int?
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil,
-        files: Bool = false, uploads: Bool = false
+        files: Bool = false, uploads: Bool = false, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -485,6 +487,7 @@ public struct Hello: Sendable, Equatable {
         self.launchers = launchers
         self.files = files
         self.uploads = uploads
+        self.v = v
     }
 }
 
@@ -523,12 +526,20 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public var files: Bool = false
     /// The window takes attachments; the snapshot may leave it out (then the next hello brings it).
     public var uploads: Bool = false
+    /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when unknown (older relay).
+    public var v: Int?
     public var id: String { producerId }
+
+    /// Current producer protocol version this app expects from SplitGrid Lite.
+    public static let currentProtocolV = 2
+
+    /// True when the window is online and reported a protocol version older than `currentProtocolV`.
+    public var isOutdated: Bool { online && v.map { $0 < Self.currentProtocolV } == true }
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, online: Bool = true, control: Bool = true,
         workspaces: [Workspace] = [], sessions: [Session] = [], launchers: [Launcher]? = nil, commands: [String: [SlashCommand]]? = nil,
-        resumable: [String: [Resumable]]? = nil
+        resumable: [String: [Resumable]]? = nil, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -542,10 +553,11 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         self.launchers = launchers
         self.commands = commands
         self.resumable = resumable
+        self.v = v
     }
 
     enum CodingKeys: String, CodingKey {
-        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files, uploads
+        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files, uploads, v
     }
 
     public init(from decoder: Decoder) throws {
@@ -564,6 +576,7 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         resumable = c.lenient([String: [Lossy<Resumable>]].self, .resumable)?.mapValues { $0.compactMap(\.value) }
         files = c.lenient(Bool.self, .files) == true
         uploads = c.lenient(Bool.self, .uploads) == true
+        v = c.lenient(Int.self, .v)
     }
 
     /// For the phone's cache (ViewCache.swift); reads back with `init(from:)`.
@@ -583,6 +596,7 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         try c.encodeIfPresent(resumable, forKey: .resumable)
         if files { try c.encode(true, forKey: .files) }
         if uploads { try c.encode(true, forKey: .uploads) }
+        try c.encodeIfPresent(v, forKey: .v)
     }
 }
 
@@ -651,7 +665,7 @@ extension ToViewer {
                         deviceName: c.lenient(String.self, .deviceName) ?? "", envId: try c.decode(String.self, forKey: .envId),
                         envName: c.lenient(String.self, .envName) ?? "", control: c.lenient(Bool.self, .control) == true,
                         launchers: c.strictListOrNil(Launcher.self, .launchers), files: c.lenient(Bool.self, .files) == true,
-                        uploads: c.lenient(Bool.self, .uploads) == true))
+                        uploads: c.lenient(Bool.self, .uploads) == true, v: c.lenient(Int.self, .v)))
             case "tree":
                 msg = .tree(c.lossyList(Workspace.self, .workspaces))
             case "session":

@@ -344,6 +344,8 @@ export type ProducerState = {
   deviceName: string;
   envId: string;
   envName: string;
+  /** The window's protocol version (`hello.v`: 1 for Lite 0.1.0, 2 for Lite 0.2.0+). */
+  v?: number;
   online: boolean;
   control: boolean;
   workspaces: Workspace[];

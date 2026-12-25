@@ -362,3 +362,45 @@ import Testing
         #expect(d.deadline == 205)
     }
 }
+
+@Suite struct ProtocolVersionTests {
+    @Test func decodesVersionInSnapshotAndHelloAndFlagsOutdatedOnlyWhenOnlineAndBelowCurrent() throws {
+        let snapText = """
+            {"t":"snapshot","producers":[
+              {"producerId":"d1:v1","deviceId":"d1","deviceName":"Old Mac","envId":"v1","envName":"Main","online":true,"control":true,"v":1,"workspaces":[],"sessions":[]},
+              {"producerId":"d1:v2","deviceId":"d1","deviceName":"New Mac","envId":"v2","envName":"Main","online":true,"control":true,"v":2,"workspaces":[],"sessions":[]},
+              {"producerId":"d1:nil","deviceId":"d1","deviceName":"Legacy Relay","envId":"nil","envName":"Main","online":true,"control":true,"workspaces":[],"sessions":[]}
+            ]}
+            """
+        let snap = try #require(ToViewer.decode(snapText))
+        var st = viewReducer(ViewState(), .msg(snap))
+        #expect(st.producers["d1:v1"]?.v == 1)
+        #expect(st.producers["d1:v1"]?.isOutdated == true)
+        #expect(st.producers["d1:v2"]?.v == 2)
+        #expect(st.producers["d1:v2"]?.isOutdated == false)
+        #expect(st.producers["d1:nil"]?.v == nil)
+        #expect(st.producers["d1:nil"]?.isOutdated == false)
+
+        // Going offline clears isOutdated even while keeping v.
+        st = viewReducer(st, .msg(.offline(producerId: "d1:v1")))
+        #expect(st.producers["d1:v1"]?.v == 1)
+        #expect(st.producers["d1:v1"]?.isOutdated == false)
+
+        // A forwarded hello carries v and updates isOutdated.
+        let helloText = """
+            {"t":"fwd","producerId":"d2:e1","msg":{"t":"hello","v":1,"producerId":"d2:e1","deviceId":"d2","deviceName":"Mac","envId":"e1","envName":"Main","control":true}}
+            """
+        let helloMsg = try #require(ToViewer.decode(helloText))
+        st = viewReducer(st, .msg(helloMsg))
+        #expect(st.producers["d2:e1"]?.v == 1)
+        #expect(st.producers["d2:e1"]?.isOutdated == true)
+
+        // Round-trips through ViewCache without losing v (restored producers start offline).
+        let cache = ViewCache.make(view: st, origin: "o", lastOnline: [:], opened: [:], now: 1_000_000)
+        let encoded = try #require(cache.encoded())
+        let decoded = try #require(ViewCache.decode(encoded, origin: "o", now: 1_000_000))
+        let restored = viewReducer(ViewState(), .restore(decoded))
+        #expect(restored.producers["d2:e1"]?.v == 1)
+        #expect(restored.producers["d2:e1"]?.isOutdated == false)
+    }
+}

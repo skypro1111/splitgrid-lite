@@ -62,6 +62,15 @@ struct WindowView: View {
                     .foregroundStyle(.secondary)
                 }
             }
+            if p.isOutdated {
+                Section {
+                    Label(
+                        "This window runs an older SplitGrid Lite. Update and restart Lite on your Mac for full session sync and attachments.",
+                        systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                }
+            }
             if env.sessionCount == 0 {
                 Section { Text("No agent sessions").foregroundStyle(.secondary) }
             }

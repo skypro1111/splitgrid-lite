@@ -128,6 +128,41 @@ struct ConnectionBanner: View {
     }
 }
 
+/// Shown when one or more online Mac windows run an older SplitGrid Lite protocol version.
+struct OutdatedLiteBanner: View {
+    let devices: [String]
+    var onDismiss: (() -> Void)?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text("Update and restart SplitGrid Lite on your Mac for full session sync and attachments.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if let onDismiss {
+                Button("Dismiss", systemImage: "xmark", action: onDismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var title: String {
+        if devices.count == 1, let first = devices.first {
+            return "Update SplitGrid Lite on \(first)"
+        }
+        return "Update SplitGrid Lite on \(devices.count) Macs"
+    }
+}
+
 /// A one-line status under a row or form: progress, or an error that can be dismissed.
 struct StatusLine: View {
     enum Kind { case progress(String), error(String) }

@@ -117,7 +117,7 @@ describe('snapshot and sync', () => {
     const [snap] = v.conn.take();
     if (snap.t !== 'snapshot') throw new Error('snapshot first');
     expect(snap.producers).toEqual([
-      { producerId: 'dev1:env1', deviceId: 'dev1', deviceName: 'Test Mac', envId: 'env1', envName: 'Main', online: true, control: true, workspaces: [], sessions: [] },
+      { producerId: 'dev1:env1', deviceId: 'dev1', deviceName: 'Test Mac', envId: 'env1', envName: 'Main', online: true, control: true, v: 2, workspaces: [], sessions: [] },
     ]);
     expect(JSON.stringify(snap)).not.toContain('msg 1');
     expect(p.relayFrames()).toEqual([{ t: 'viewers', count: 1 }, { t: 'sync' }]);

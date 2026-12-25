@@ -332,6 +332,11 @@ struct ChatHeader: View {
             if let d = session.detail, !d.isEmpty {
                 Text(d).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
+            if producer.isOutdated {
+                Label("Older SplitGrid Lite — update and restart on Mac", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
             if session.parentId != nil {
                 HStack(spacing: 8) {
                     Label("Subagent — read only", systemImage: "person.crop.square")

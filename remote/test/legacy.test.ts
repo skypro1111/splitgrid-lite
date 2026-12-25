@@ -122,7 +122,7 @@ describe('v1 windows', () => {
     const { relay } = streamed();
     const v = viewer(relay);
     const [snap, ...rest] = v.conn.take<{ t: string; msg?: { t: string; session?: Session } }>();
-    expect(snap).toMatchObject({ t: 'snapshot', producers: [{ producerId: 'dev1:env1', online: true, workspaces: [], sessions: [] }] });
+    expect(snap).toMatchObject({ t: 'snapshot', producers: [{ producerId: 'dev1:env1', v: 1, online: true, workspaces: [], sessions: [] }] });
     expect(rest.map((m) => m.msg?.t)).toEqual(['tree', 'session', 'session', 'commands', 'synced']);
     expect(rest.filter((m) => m.msg?.t === 'session').map((m) => m.msg?.session?.id)).toEqual(['s1', 's1/a1']);
     expect(rest[3]).toEqual({
