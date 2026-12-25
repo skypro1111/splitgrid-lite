@@ -488,11 +488,9 @@ itself. Commands are rate limited (10 per 10 s per viewer).
 ## Push
 
 The relay pushes an alert to the person's phone when a session needs them while no app of theirs is in front.
-Natively (APNs) to the phones the app registered, when the relay has an APNs key and the app is signed by a paid
-Apple team; otherwise through Bark (https://bark.day.app), an iOS app that shows pushes sent to
-`https://api.day.app`, for a build that can't get pushes of its own. Never both: once a phone is registered, Bark is
-left alone. Tapping a native push opens its session (`producerId`, `sessionId` in the payload); tapping a Bark push
-opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which only navigates.
+Only natively (APNs), to the phones the app registered, when the relay has an APNs key and the app is signed by a
+paid Apple team; without either there are no pushes. Tapping one opens its session (`producerId`, `sessionId` in
+the payload).
 
 - **When.** Lite decides, and sends `alert`, with the same rules as the app's local notifications: a known main
   session (not one Lite sees for the first time, never a subagent) started waiting for a permission, an answer or
@@ -503,7 +501,7 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
   The relay then holds the push back while any of the user's viewers said `focus active:true` in the last 70 s: the
   app repeats it every 25 s while in front, says `active:false` on leaving, and shows its own notification
   meanwhile (in the background it leaves that to the relay, once `route` is set). At most 30 pushes a minute per
-  user, whichever way.
+  user.
   Lite holds it back while the session is `watched`: set while its window is in front, the session's pane is the focused
   one of the shown workspace and the Mac had keyboard or mouse input in the last 30 s (the same rule keeps the Mac's
   own banner back; an alert from any other pane, or after 30 s away, is shown). The app shows no notification of its
@@ -515,28 +513,24 @@ opens `splitgrid://session?producer=<id>&session=<id>` (percent-encoded), which 
   summary`), the question with its options (`1. label`, a blank line between questions), or (waiting, finished)
   the agent's last message as plain text (no fences, heading or emphasis marks, link targets), up to 1200
   characters with `…`; `<Agent> session` when there is nothing else. The relay cuts a longer text the same way. One thread
-  per session (a newer push replaces the older: APNs `apns-collapse-id`, Bark `id`); a permission or a question
-  is time-sensitive (APNs `interruption-level`, Bark `level`). Bark's `group` is the window name. The app's own
-  notifications are laid out the same way.
+  per session (a newer push replaces the older: `apns-collapse-id`, and `thread-id` groups them); a permission or a
+  question is time-sensitive (`interruption-level`). The app's own notifications are laid out the same way.
 - **Settings** (`/api/push`, native viewers only: a bearer token, as for files). Every answer is
-  `{bark: {keyHint, encrypted} | null, native: {available, devices}, route: "native" | "bark" | null}` (never
-  Bark's keys; `available`: the relay has an APNs key; `devices`: phones registered for this user; `route`: how
-  an alert would go now). `GET` reads it. `PUT {key, encryptionKey?}` sets Bark (the key, or the URL Bark shows;
-  only Bark's own server); `DELETE` removes it. `PUT /api/push/device {token, env}` registers the phone (`token`:
+  `{native: {available, devices}, route: "native" | null, mutes}` (`available`: the relay has an APNs key;
+  `devices`: phones registered for this user; `route`: how an alert would go now). `GET` reads it; `PUT` and
+  `DELETE` on `/api/push` (an older app's Bark settings) answer 410. `PUT /api/push/device {token, env}` registers the phone (`token`:
   the APNs device token in hex; `env`: `production` or `sandbox`, as the app's signing says), and `DELETE
   /api/push/device {token}` removes it (the app signs out). A token belongs to the user who registered it last; up
   to 10 phones per user. `PUT /api/push/mute {kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one (at most 1000 of
   each kind per user, the oldest dropped); every answer carries `mutes: {workspaces: [{producerId, workspaceId}],
-  sessions: [{producerId, sessionId}]}`. `POST /api/push/test {via?}` sends a test push the way alerts would go (or `via`
-  `native` / `bark`): 502 with the refusal if none took it, 409 if nothing is set up. Kept per user in
-  `$DATA_DIR/push.json` (mode 600); without `DATA_DIR`, in memory only.
+  sessions: [{producerId, sessionId}]}`. `POST /api/push/test` sends a test push to the user's phones: 502 with the
+  refusal if none took it, 409 if nothing is set up. Kept per user in `$DATA_DIR/push.json` (mode 600); without
+  `DATA_DIR`, in memory only. A file from a relay that still pushed through Bark has its `users` (the Bark keys)
+  dropped and is written again at start.
 - **APNs.** HTTP/2 to `api.push.apple.com` or `api.sandbox.push.apple.com` with an ES256 provider token from the
   team's `.p8` key (`APNS_KEY_FILE`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`), remade every 50 minutes. On
   `BadDeviceToken` the other environment is tried once and remembered if it takes the push; a token neither knows,
   or one APNs calls `Unregistered` (410), is forgotten. The text goes through Apple's push service in the clear.
-- **Bark encryption.** With `encryptionKey` (32 characters; Bark's AES-256 CBC), everything but the device key, the
-  link and `id` is sent as `ciphertext` with a fresh `iv`, so Bark's server and Apple don't see the text.
-- The icon Bark shows is the relay's `/notify-icon.png` (served without sign-in).
 
 ## Grouping in the UI
 

@@ -200,7 +200,7 @@ export const BacklogSchema = z.object({
   items: z.array(ItemSchema).max(5000),
   more: z.literal(true).optional(),
 });
-/** Most characters of an alert's title, subtitle and body (APNs takes 4 KB; Bark's encrypted form is a third larger). */
+/** Most characters of an alert's title, subtitle and body (APNs takes 4 KB). */
 export const ALERT_MAX = { title: 200, subtitle: 300, body: 1200 } as const;
 // Lite decided a session needs the person (or finished): the relay pushes it unless an app is in front or it is muted.
 // Too long a text is cut, not refused.
