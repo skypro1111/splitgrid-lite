@@ -4,15 +4,6 @@ import Testing
 @testable import SplitGridKit
 
 @Suite struct PushTests {
-    @Test func deepLinksOpenOnlyASession() {
-        let url = URL(string: "splitgrid://session?producer=dev%3Aenv%201&session=s1")!
-        #expect(deepLinkSelection(url) == Selection(producerId: "dev:env 1", sessionId: "s1"))
-        #expect(deepLinkSelection(URL(string: "splitgrid://session?producer=&session=")!) == nil)
-        #expect(deepLinkSelection(URL(string: "splitgrid://session?producer=a")!) == nil)
-        #expect(deepLinkSelection(URL(string: "splitgrid://other?producer=a&session=b")!) == nil)
-        #expect(deepLinkSelection(URL(string: "https://session?producer=a&session=b")!) == nil)
-    }
-
     @Test func pushURLsFollowTheRelay() throws {
         let prod = try relayTarget("https://stream.splitgrid.dev", devMode: false)
         #expect(prod.pushURL()?.absoluteString == "https://stream.splitgrid.dev/api/push")
@@ -23,16 +14,16 @@ import Testing
     }
 
     @Test func nativeAnswersDecode() throws {
-        let json = #"{"bark":null,"native":{"available":true,"devices":1},"route":"native"}"#
+        let json = #"{"native":{"available":true,"devices":1},"route":"native"}"#
         let a = try JSONDecoder().decode(PushAnswer.self, from: Data(json.utf8))
         #expect(a.native == NativePushInfo(available: true, devices: 1) && a.route == .native && a.relayPushes)
-        let none = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null,"native":{"available":false,"devices":0},"route":null}"#.utf8))
+        let none = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"native":{"available":false,"devices":0},"route":null}"#.utf8))
         #expect(none.route == nil && !none.relayPushes)
-        let future = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null,"route":"pigeon","native":{"available":true,"devices":0}}"#.utf8))
+        let future = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"route":"pigeon","native":{"available":true,"devices":0}}"#.utf8))
         #expect(future.route == nil && future.native?.available == true)
-        // A relay from before native pushes: Bark alone says whether it pushes.
-        #expect(try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":{"keyHint":"…x","encrypted":false}}"#.utf8)).relayPushes)
-        #expect(!(try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null}"#.utf8)).relayPushes))
+        // An older relay that still pushed through Bark: that is no route now.
+        let old = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":{"keyHint":"…x","encrypted":false},"route":"bark","native":{"available":false,"devices":0}}"#.utf8))
+        #expect(old.route == nil && !old.relayPushes)
     }
 
     @Test func deviceTokensAreLowercaseHex() {
@@ -54,13 +45,9 @@ import Testing
         #expect(ViewerMsg.open(producerId: "p", sessionId: "s").encodedString() == #"{"producerId":"p","sessionId":"s","t":"open"}"#)
     }
 
-    @Test func pushAnswersDecode() throws {
-        let on = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":{"keyHint":"…StUv","encrypted":true}}"#.utf8))
-        #expect(on.bark == BarkInfo(keyHint: "…StUv", encrypted: true))
-        let off = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"bark":null}"#.utf8))
-        #expect(off.bark == nil && off.error == nil)
-        let bad = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"error":"Paste the key"}"#.utf8))
-        #expect(bad.error == "Paste the key")
+    @Test func errorAnswersDecode() throws {
+        let bad = try JSONDecoder().decode(PushAnswer.self, from: Data(#"{"error":"Pushes are not set up"}"#.utf8))
+        #expect(bad.error == "Pushes are not set up" && !bad.relayPushes)
     }
 }
 

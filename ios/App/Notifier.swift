@@ -16,7 +16,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().delegate = self
     }
 
-    /// Laid out like the relay's Bark pushes: the agent and what happened, then window › workspace, then the
+    /// Laid out like the relay's pushes: the agent and what happened, then window › workspace, then the
     /// session's title and what it is about.
     func post(_ alert: SessionAlert, session: Session, windowName: String, workspaceName: String, selection: Selection) {
         let content = UNMutableNotificationContent()

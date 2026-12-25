@@ -738,7 +738,7 @@ public enum CmdBody: Sendable, Equatable {
 public enum ViewerMsg: Sendable, Equatable {
     case open(producerId: String, sessionId: String)
     case cmd(id: String, producerId: String, sessionId: String, body: CmdBody)
-    /// Whether the app is in front: the relay holds Bark pushes back while it is (PROTOCOL.md, "Push").
+    /// Whether the app is in front: the relay holds pushes back while it is (PROTOCOL.md, "Push").
     case focus(active: Bool)
 
     /// A command; `sessionId` is sent only for session commands (empty otherwise, as the protocol wants).

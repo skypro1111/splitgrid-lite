@@ -88,8 +88,6 @@ final class AppModel {
     @ObservationIgnored var uploadOrigin: String?
     /// Text a paste puts into a composer, or a debug send.
     var composerEvent: ComposerEvent?
-    /// The relay's Bark setting, once asked (Settings).
-    private(set) var bark: BarkInfo?
     /// What the relay says about native pushes, and how it would push an alert now (nil: not at all, or not asked).
     private(set) var nativePush: NativePushInfo?
     private(set) var pushRoute: PushRoute?
@@ -99,7 +97,7 @@ final class AppModel {
     @ObservationIgnored private var registeredToken: String?
     /// Counts connections, so a registration answered after a sign-out or a relay switch is ignored.
     @ObservationIgnored private var connectionGen = 0
-    /// A session a `splitgrid://` link asked for that the relay hasn't shown yet (a cold start), and until when.
+    /// A session a tapped notification asked for that the relay hasn't shown yet (a cold start), and until when.
     @ObservationIgnored private var pendingLink: (sel: Selection, until: Date)?
     @ObservationIgnored private var focusSentAt = Date.distantPast
 
@@ -197,7 +195,6 @@ final class AppModel {
             }
             // Every answer tells the whole state, but a test answer from an older relay is only `{ok}`.
             if let answer, !test || answer.native != nil {
-                bark = answer.bark
                 nativePush = answer.native
                 pushRoute = answer.route
                 settings.relayPushes = answer.relayPushes
@@ -208,7 +205,8 @@ final class AppModel {
         return "Sign in again."
     }
 
-    func loadBark() async -> String? { await pushCall("GET") }
+    /// The relay's push state: native availability, the route, mutes.
+    func loadPush() async -> String? { await pushCall("GET") }
 
     // ── Mutes ───────────────────────────────────────────────────────────────
 
@@ -242,10 +240,6 @@ final class AppModel {
 
     /// Why the last mute didn't take (shown once).
     var muteError: String?
-    func saveBark(key: String, encryptionKey: String) async -> String? {
-        await pushCall("PUT", body: ["key": key, "encryptionKey": encryptionKey])
-    }
-    func removeBark() async -> String? { await pushCall("DELETE") }
     /// A test push, the way the relay would push an alert now.
     func testPush() async -> String? { await pushCall("POST", test: true) }
 
@@ -299,13 +293,7 @@ final class AppModel {
         if relay?.send(.focus(active: appActive)) == true { focusSentAt = Date() }
     }
 
-    /// A `splitgrid://` link (from a Bark push): opens the session, now or once the relay shows it.
-    func openLink(_ url: URL) {
-        guard let sel = deepLinkSelection(url) else { return }
-        open(sel)
-    }
-
-    /// A session from a notification or a link: now, or once the relay shows it (within 30 s).
+    /// A session from a notification: now, or once the relay shows it (within 30 s).
     func open(_ sel: Selection) {
         pendingLink = (sel, Date().addingTimeInterval(30))
         openPendingLink()
@@ -345,7 +333,6 @@ final class AppModel {
         relay?.stop()
         relay = nil
         target = nil
-        bark = nil
         nativePush = nil
         pushRoute = nil
         nativePushProblem = nil
@@ -503,7 +490,7 @@ final class AppModel {
             if st == .open {
                 sendFocus()
                 Task {
-                    _ = await loadBark()
+                    _ = await loadPush()
                     await syncDevice()
                 }
             }
@@ -514,7 +501,7 @@ final class AppModel {
             apply(.msg(m))
             if let a = alerting {
                 let (sel, s, alert, pid) = (a.selection, a.session, a.alert, a.selection.producerId)
-                // In the background the relay's push says it instead, if it pushes (natively or through Bark); and
+                // In the background the relay's push says it instead, if it pushes; and
                 // nothing while the user is looking at that pane on the Mac.
                 if !(appActive && selection == sel) && s.watched != true && !isMuted(pid, s) && settings.notify && (appActive || !settings.relayPushes) {
                     let p = view.producers[pid]
