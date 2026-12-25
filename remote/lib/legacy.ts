@@ -197,15 +197,20 @@ export class LegacyStore {
     while (this.pool.used > this.pool.limit && this.trimLargest([...this.pool.stores], this.pool.used - this.pool.limit));
   }
 
-  /** Drops the oldest items of the largest session among `stores` (at least `over` bytes, or a quarter of it); false:
-   * no items left to drop. */
+  /** Drops the oldest items of the largest session among `stores` (up to a quarter of it, preferring sessions with
+   * multiple items so no session is wiped while others can trim); false: no items left to drop. */
   private trimLargest(stores: LegacyStore[], over: number): boolean {
     let from: LegacyStore | undefined;
     let largest = '';
     let most = 0;
+    let multi = false;
     for (const st of stores) {
       for (const [id, n] of st.bytes) {
-        if (n > most) {
+        const len = st.items.get(id)?.length ?? 0;
+        if (!len) continue;
+        const hasMore = len > 1;
+        if (hasMore !== multi ? hasMore : n > most) {
+          multi = hasMore;
           most = n;
           largest = id;
           from = st;
@@ -216,8 +221,12 @@ export class LegacyStore {
     if (!from || !items?.length) return false;
     const keep = items.slice();
     let freed = 0;
-    const target = Math.max(over, Math.ceil(most / 4));
-    while (keep.length && freed < target) freed += sizeOf(keep.shift()!);
+    if (keep.length === 1) {
+      freed = sizeOf(keep.shift()!);
+    } else {
+      const target = Math.min(over, Math.ceil(most / 4));
+      while (keep.length > 1 && freed < target) freed += sizeOf(keep.shift()!);
+    }
     from.items.set(largest, keep);
     from.setBytes(largest, most - freed);
     return true;

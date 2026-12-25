@@ -397,6 +397,21 @@ describe('the copy', () => {
     st.gone('small');
     expect(st.heldBytes).toBe(0);
   });
+
+  it('spreads trimming across sessions instead of wiping a newly arrived session to empty', () => {
+    const st = new LegacyStore({ items: 300, sessions: 20, bytes: 10_000 });
+    for (let s = 1; s <= 6; s++) {
+      const id = `s${s}`;
+      st.putSession(session(id));
+      st.putItems(id, Array.from({ length: 10 }, (_, i) => item(i + 1, { text: 'x'.repeat(200) })), true);
+    }
+    expect(st.heldBytes).toBeLessThanOrEqual(10_000);
+    for (let s = 1; s <= 6; s++) {
+      const list = st.items.get(`s${s}`)!;
+      expect(list.length).toBeGreaterThan(0);
+      expect(list.at(-1)!.seq).toBe(10);
+    }
+  });
 });
 
 describe('alert rules and text', () => {
