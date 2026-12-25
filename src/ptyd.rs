@@ -250,6 +250,37 @@ fn read_loop(mut conn: Conn, socket: &Path, term: SharedTerm, listener: Listener
 
 // ── Opening a local terminal ─────────────────────────────────────────────────
 
+/// Attach `container_id`'s already-running persistent session, if any; never starts a new daemon.
+/// Removes a stale socket whose daemon has exited.
+pub fn attach_existing(container_id: &str) -> Option<(Terminal, UnboundedReceiver<TermEvent>)> {
+    attach_existing_in(&sessions_dir()?, container_id)
+}
+
+fn attach_existing_in(dir: &Path, container_id: &str) -> Option<(Terminal, UnboundedReceiver<TermEvent>)> {
+    let socket = paths::socket_path(dir, container_id);
+    if !socket.exists() {
+        return None;
+    }
+    let cell = (8., 17.);
+    match Conn::connect(&socket, TIMEOUT) {
+        Ok(conn) => match Terminal::attach_daemon(conn, socket, cell) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("ptyd: attaching {container_id}: {e}");
+                None
+            }
+        },
+        Err(e) if client::is_gone(&e) => {
+            let _ = std::fs::remove_file(&socket);
+            None
+        }
+        Err(e) => {
+            log::warn!("ptyd: the session of {container_id} can't be attached ({e})");
+            None
+        }
+    }
+}
+
 /// Attach `container_id`'s live session, or start one when the option is on.
 /// `None`: use an in-process shell (option off, or the daemon failed).
 pub fn open(container_id: &str, cwd: Option<PathBuf>, env: HashMap<String, String>, meta: Meta) -> Option<(Terminal, UnboundedReceiver<TermEvent>)> {
@@ -890,5 +921,17 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].starts_with("Title"));
         assert!(got[1].starts_with("PtyWrite"));
+    }
+
+    #[test]
+    fn attach_existing_ignores_missing_and_removes_stale_socket() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(attach_existing_in(t.path(), "c-missing").is_none());
+        let stale = paths::socket_path(t.path(), "c-stale");
+        let listener = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+        drop(listener);
+        assert!(stale.exists());
+        assert!(attach_existing_in(t.path(), "c-stale").is_none());
+        assert!(!stale.exists(), "stale socket removed without spawning a daemon");
     }
 }

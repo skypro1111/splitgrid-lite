@@ -191,6 +191,12 @@ impl TerminalView {
         Self::spawn(cwd, env)
     }
 
+    /// Attach container `id`'s already-running persistent session (crate::ptyd), if any; never spawns a shell.
+    pub fn attach_persistent(id: &str) -> Option<Spawned> {
+        let (terminal, events) = crate::ptyd::attach_existing(id)?;
+        Some(Spawned { terminal, events })
+    }
+
     /// The persistent session behind this pane, if it runs in one.
     pub fn daemon_session(&self) -> Option<&crate::ptyd::Session> {
         self.terminal.daemon_session()

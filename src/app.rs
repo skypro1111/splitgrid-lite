@@ -306,6 +306,8 @@ pub struct AppView {
     pub(crate) procs: crate::procs::ui::Procs,
     /// SplitGrid Remote: this window's sign-in and producer (crate::remote).
     pub(crate) remote: crate::remote::WindowRemote,
+    /// The environment whose non-active workspaces' live persistent terminals have been reattached.
+    attached_persistent_env: String,
 }
 
 impl AppView {
@@ -494,6 +496,7 @@ impl AppView {
             debug_layout_seen: None,
             procs: Default::default(),
             remote: Default::default(),
+            attached_persistent_env: String::new(),
         }
     }
 
@@ -1138,6 +1141,38 @@ impl AppView {
                 None => {
                     self.ssh_errors.insert(id, "Saved connection not found. Re-create this terminal.".into());
                 }
+            }
+        }
+        if self.attached_persistent_env != self.env_id {
+            self.attached_persistent_env = self.env_id.clone();
+            self.attach_background_persistent_panes(window, cx);
+        }
+    }
+
+    /// Reattach already-running persistent local terminals in non-active workspaces of this environment,
+    /// without spawning new shells for cold workspaces. Process polling, sidebar indicators and SplitGrid Remote
+    /// then see and control long-running agents across all workspaces immediately after launch.
+    fn attach_background_persistent_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.state.active_workspace_id.as_deref();
+        let mut candidates = Vec::new();
+        for ws in &self.state.workspaces {
+            if Some(ws.id.as_str()) == active_id {
+                continue;
+            }
+            for id in ws.live_ids() {
+                if self.panes.contains_key(&id) {
+                    continue;
+                }
+                if let Some(c) = ws.container(&id)
+                    && c.content.is_local_terminal()
+                {
+                    candidates.push((id, ws.zoom(&c.id)));
+                }
+            }
+        }
+        for (id, zoom) in candidates {
+            if let Some(spawned) = TerminalView::attach_persistent(&id) {
+                self.add_pane(id, spawned, zoom, window, cx);
             }
         }
     }
