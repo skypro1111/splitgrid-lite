@@ -50,11 +50,6 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         # Only HTTPS/TLS (exempt from US export rules): App Store Connect then asks nothing about encryption.
         ITSAppUsesNonExemptEncryption: false
-        # splitgrid://session?producer=…&session=…, the link a Bark push opens (it only navigates).
-        CFBundleURLTypes:
-          - CFBundleURLName: dev.splitgrid.remote
-            CFBundleURLSchemes:
-              - splitgrid
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

@@ -5,7 +5,7 @@
 #   SG_TEAM=<team id> SG_DEVICE=<device udid or name> [SG_PUSH=1] ios/scripts/install-device.sh
 #
 # SG_PUSH=1 keeps the push entitlements (App/SplitGrid.entitlements), which only a paid team can sign; without it
-# the app gets no native pushes and offers Bark instead.
+# the app gets no native pushes.
 # Team ids: Xcode > Settings > Accounts. Devices: `xcrun devicectl list devices`.
 set -eu
 : "${SG_TEAM:?set SG_TEAM to your signing team id}"

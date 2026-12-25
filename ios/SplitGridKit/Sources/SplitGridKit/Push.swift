@@ -1,19 +1,7 @@
 import Foundation
 
-// Pushes (PROTOCOL.md, "Push"): the relay sends one when a session needs the person while the app is not in front,
-// natively (APNs, to the token this app registers) or through Bark. Tapping a native push opens the session from
-// its `producerId`/`sessionId`; a Bark push opens the app's `splitgrid://session?producer=…&session=…` link.
-
-/// The session a `splitgrid://` link opens; nil for anything else (a link only ever navigates).
-public func deepLinkSelection(_ url: URL) -> Selection? {
-    guard url.scheme?.lowercased() == "splitgrid", url.host?.lowercased() == "session",
-        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-    else { return nil }
-    let value = { (name: String) in items.first { $0.name == name }?.value ?? "" }
-    let (pid, sid) = (value("producer"), value("session"))
-    guard !pid.isEmpty, !sid.isEmpty, pid.count <= 512, sid.count <= 512 else { return nil }
-    return Selection(producerId: pid, sessionId: sid)
-}
+// Pushes (PROTOCOL.md, "Push"): the relay sends one natively (APNs, to the token this app registers) when a session
+// needs the person while the app is not in front. Tapping one opens the session from its `producerId`/`sessionId`.
 
 extension RelayTarget {
     /// `/api/push` (or `/api/push/test`, `/api/push/device`, `/api/push/mute`) on the relay, like `fileURL`.
@@ -23,16 +11,6 @@ extension RelayTarget {
         c.path = test ? "/api/push/test" : device ? "/api/push/device" : mute ? "/api/push/mute" : "/api/push"
         c.query = nil
         return c.url
-    }
-}
-
-/// What the relay says about the saved Bark setting (never the keys themselves).
-public struct BarkInfo: Decodable, Equatable, Sendable {
-    public var keyHint: String
-    public var encrypted: Bool
-    public init(keyHint: String, encrypted: Bool) {
-        self.keyHint = keyHint
-        self.encrypted = encrypted
     }
 }
 
@@ -88,13 +66,12 @@ public struct MuteSet: Codable, Equatable, Sendable {
 
 /// How the relay would push an alert now.
 public enum PushRoute: String, Decodable, Sendable {
-    case native, bark
+    case native
 }
 
-/// A `/api/push` answer: `{"bark": …, "native": …, "route": …}` on success, `{"error": "…"}` otherwise. A relay from
-/// before native pushes sends only `bark`.
+/// A `/api/push` answer: `{"native": …, "route": …, "mutes": …}` on success, `{"error": "…"}` otherwise. An older
+/// relay's `bark` (and its `route: "bark"`) reads as no route.
 public struct PushAnswer: Decodable, Sendable {
-    public var bark: BarkInfo?
     public var native: NativePushInfo?
     public var route: PushRoute?
     public var error: String?
@@ -102,10 +79,9 @@ public struct PushAnswer: Decodable, Sendable {
     /// Nil from a relay from before mutes.
     public var mutes: MuteSet?
 
-    private enum CodingKeys: String, CodingKey { case bark, native, route, error, ok, mutes }
+    private enum CodingKeys: String, CodingKey { case native, route, error, ok, mutes }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
-        bark = try c.decodeIfPresent(BarkInfo.self, forKey: .bark)
         native = try c.decodeIfPresent(NativePushInfo.self, forKey: .native)
         // An unknown route from a newer relay reads as none rather than failing the whole answer.
         route = (try? c.decodeIfPresent(String.self, forKey: .route)).flatMap { $0.flatMap(PushRoute.init(rawValue:)) }
@@ -114,9 +90,8 @@ public struct PushAnswer: Decodable, Sendable {
         mutes = (try? c.decodeIfPresent(MuteSet.Wire.self, forKey: .mutes)).flatMap { $0 }.map(MuteSet.init(wire:))
     }
 
-    /// Whether the relay pushes this user's alerts some way (the app then leaves background notifications to it).
-    /// From an older relay: whether Bark is set.
-    public var relayPushes: Bool { route != nil || (native == nil && bark != nil) }
+    /// Whether the relay pushes this user's alerts (the app then leaves background notifications to it).
+    public var relayPushes: Bool { route != nil }
 }
 
 /// The APNs device token as the relay takes it: lowercase hex.

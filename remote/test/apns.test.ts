@@ -21,11 +21,9 @@ const text = (over: Partial<AlertText> = {}): AlertText => ({
   subtitle: 'Main › repo',
   body: 'Fix tests\nBash: rm -rf build',
   urgent: true,
-  url: 'splitgrid://session?producer=p&session=s',
   producerId: 'p',
   sessionId: 's',
   thread: '0123456789abcdef0123456789abcdef',
-  group: 'Main',
   ...over,
 });
 
@@ -199,18 +197,6 @@ describe('http2Transport', () => {
 describe('PushStore devices', () => {
   const file = () => join(mkdtempSync(join(tmpdir(), 'push-')), 'push.json');
 
-  it('reads a file from before native pushes', () => {
-    const f = file();
-    writeFileSync(f, JSON.stringify({ users: { u1: { key: 'AbCdEfGhIjKlMnOpQrStUv' } } }));
-    const s = new PushStore(f);
-    expect(s.get('u1')?.key).toBe('AbCdEfGhIjKlMnOpQrStUv');
-    expect(s.devices('u1')).toEqual([]);
-    s.addDevice('u1', TOKEN, 'sandbox', 5);
-    const saved = JSON.parse(readFileSync(f, 'utf8'));
-    expect(saved).toEqual({ users: { u1: { key: 'AbCdEfGhIjKlMnOpQrStUv' } }, devices: { u1: [{ token: TOKEN, env: 'sandbox', at: 5 }] } });
-    expect(new PushStore(f).devices('u1')).toEqual([{ token: TOKEN, env: 'sandbox', at: 5 }]);
-  });
-
   it('skips broken entries', () => {
     const f = file();
     writeFileSync(f, JSON.stringify({ devices: { u1: [{ token: 'zz', env: 'sandbox', at: 1 }, { token: TOKEN, env: 'prod', at: 1 }], u2: 'x' } }));
@@ -242,30 +228,30 @@ describe('PushStore devices', () => {
 });
 
 describe('Pusher with native devices', () => {
-  const BARK = { key: 'AbCdEfGhIjKlMnOpQrStUv' };
-  const barkFetch = () => {
-    const sent: unknown[] = [];
-    const f = (async (_u: string, init: RequestInit) => {
-      sent.push(JSON.parse(String(init.body)));
-      return new Response('{"code":200}', { status: 200 });
-    }) as unknown as typeof fetch;
-    return { f, sent };
-  };
-
-  it('pushes natively instead of Bark once a phone is registered, and Bark otherwise', async () => {
+  it('pushes natively once a phone is registered, and not at all before', async () => {
     const store = new PushStore(null);
-    store.set('u', BARK);
-    const b = barkFetch();
     const f = fake([{ status: 200 }]);
-    const p = new Pusher(store, { fetch: b.f, apns: new Apns(config(), f.t) });
-    expect(p.route('u')).toBe('bark');
-    await p.notify('u', text());
-    expect(b.sent).toHaveLength(1);
+    const p = new Pusher(store, { apns: new Apns(config(), f.t) });
+    expect(p.route('u')).toBeNull();
+    expect(await p.notify('u', text())).toEqual({ ok: false, error: 'not set up' });
     store.addDevice('u', TOKEN, 'production', 1);
     expect(p.route('u')).toBe('native');
     expect(await p.notify('u', text())).toEqual({ ok: true });
-    expect(b.sent).toHaveLength(1);
     expect(f.calls).toHaveLength(1);
+  });
+
+  it('holds a user to the rate', async () => {
+    let now = 0;
+    const store = new PushStore(null);
+    store.addDevice('u', TOKEN, 'production', 1);
+    const f = fake([{ status: 200 }]);
+    const p = new Pusher(store, { apns: new Apns(config(), f.t), now: () => now, rateLimit: { count: 2, windowMs: 1000 } });
+    await p.notify('u', text());
+    await p.notify('u', text());
+    expect(await p.notify('u', text())).toEqual({ ok: false, error: 'rate limited' });
+    now += 1000;
+    expect((await p.notify('u', text())).ok).toBe(true);
+    expect(f.calls).toHaveLength(3);
   });
 
   it('leaves the phones alone while the relay has no APNs key', async () => {
@@ -291,16 +277,5 @@ describe('Pusher with native devices', () => {
     expect(store.devices('u')).toEqual([{ token: TOKEN2, env: 'sandbox', at: 2 }]);
     expect(logs.join('\n')).toContain('…aaaaaa');
     expect(logs.join('\n')).not.toContain(TOKEN);
-  });
-
-  it('shares the rate limit with Bark', async () => {
-    const store = new PushStore(null);
-    store.addDevice('u', TOKEN, 'production', 1);
-    const f = fake([{ status: 200 }]);
-    const p = new Pusher(store, { apns: new Apns(config(), f.t), rateLimit: { count: 2, windowMs: 60_000 } });
-    await p.notify('u', text());
-    await p.notify('u', text());
-    expect(await p.notify('u', text())).toEqual({ ok: false, error: 'rate limited' });
-    expect(f.calls).toHaveLength(2);
   });
 });

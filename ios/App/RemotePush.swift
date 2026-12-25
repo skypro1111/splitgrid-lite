@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 /// This phone's APNs device token (PROTOCOL.md, "Push"): asked for while the relay can push natively, then sent to
-/// it by `AppModel`. A build without the push entitlement (a free Apple team) fails here and keeps Bark.
+/// it by `AppModel`. A build without the push entitlement (a free Apple team) fails here and gets no pushes.
 @MainActor
 final class RemotePush {
     static let shared = RemotePush()

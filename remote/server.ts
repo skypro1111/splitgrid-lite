@@ -1,5 +1,4 @@
 // SplitGrid Remote: one Node process serving the Next.js UI and both WebSockets (/ws/producer, /ws/viewer).
-import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
@@ -9,9 +8,9 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { AuthError, authenticateProducer, authenticateViewer, createWorkosVerifier, type AuthDeps } from './lib/auth';
 import { loadServerConfig } from './lib/config';
 import { MAX_FRAME_BYTES } from './lib/protocol';
-import { alertText, sessionLink } from './lib/alerts';
+import { alertText } from './lib/alerts';
 import { Apns, loadApnsConfig, TOKEN_RE, type ApnsEnv } from './lib/apns';
-import { barkInfo, parseBarkConfig, PushStore, Pusher } from './lib/push';
+import { PushStore, Pusher } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
 import { chunkSource, parseUploadRequest } from './lib/upload';
 
@@ -34,24 +33,19 @@ let apns: Apns | null = null;
 try {
   const c = loadApnsConfig();
   if (c) apns = new Apns(c);
-  log(c ? `APNs on (topic ${c.topic})` : 'APNs off: no APNS_* settings, pushes go through Bark only');
+  log(c ? `APNs on (topic ${c.topic})` : 'APNs off: no APNS_* settings, so no pushes');
 } catch (e) {
   console.error(`[remote] ${(e as Error).message}`);
   process.exit(1);
 }
-const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), {
-  log,
-  apns,
-  iconUrl: config.publicUrl && `${config.publicUrl}/notify-icon.png`,
-});
+const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), { log, apns });
 const relay = new Relay({
   log,
-  onAlert: (userId, { producerId, windowName, alert }) => {
+  onAlert: (userId, { producerId, alert }) => {
     // Muted in the app (the session or its workspace): it still shows there, only the push is left out.
-    if (!pusher.store.isMuted(userId, producerId, alert.workspaceId, alert.sessionId)) void pusher.notify(userId, alertText(alert, producerId, windowName));
+    if (!pusher.store.isMuted(userId, producerId, alert.workspaceId, alert.sessionId)) void pusher.notify(userId, alertText(alert, producerId));
   },
 });
-const notifyIcon = readFileSync(join(import.meta.dirname, 'assets', 'notify-icon.png'));
 const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };
 
 const app = next({ dev, hostname: config.host, port: config.port });
@@ -179,9 +173,9 @@ async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
 
 /**
  * `/api/push` (PROTOCOL.md, "Push"): the user's push settings, from the iPhone app (a bearer token, like files).
- * GET tells what is set (never Bark's keys), PUT `{key, encryptionKey?}` sets Bark, DELETE removes it.
+ * GET tells what is set. PUT and DELETE (once Bark's settings) answer 410: pushes are native only.
  * PUT `/api/push/device` `{token, env}` registers the phone for native pushes, DELETE `{token}` removes it.
- * POST `/api/push/test` `{via?}` sends a test push now, the way alerts would go (or `via` native or bark).
+ * POST `/api/push/test` sends a test push to the user's phones now.
  * PUT `/api/push/mute` `{kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one.
  */
 async function servePush(req: IncomingMessage, res: ServerResponse, path: string) {
@@ -194,7 +188,6 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
   if (!userId) return;
   const store = pusher.store;
   const state = () => ({
-    bark: barkInfo(store.get(userId)),
     native: { available: !!pusher.apns, devices: store.devices(userId).length },
     route: pusher.route(userId),
     mutes: store.mutes(userId),
@@ -210,28 +203,18 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
   };
   if (path === '/api/push/test') {
     if (req.method !== 'POST') return answer(405, 'POST only');
-    const b = await body();
-    if (!b) return;
-    const via = b.via === 'native' || b.via === 'bark' ? b.via : pusher.route(userId);
     const t = {
       title: 'SplitGrid',
       subtitle: '',
       body: 'Notifications from your windows come here.',
       urgent: false,
-      url: sessionLink('', ''),
       producerId: '',
       sessionId: '',
       thread: 'test',
-      group: 'SplitGrid',
     };
-    let r;
-    if (via === 'native') r = await pusher.sendNative(userId, t);
-    else if (via === 'bark') {
-      const c = store.get(userId);
-      if (!c) return answer(409, 'Bark is not set up');
-      r = await pusher.send(c, t);
-    } else return answer(409, 'Pushes are not set up');
-    return r.ok ? send(200, { ok: true, via, ...state() }) : answer(502, r.error);
+    if (!pusher.route(userId)) return answer(409, 'Pushes are not set up');
+    const r = await pusher.sendNative(userId, t);
+    return r.ok ? send(200, { ok: true, via: 'native', ...state() }) : answer(502, r.error);
   }
   if (path === '/api/push/mute') {
     if (req.method !== 'PUT') return answer(405, 'PUT only');
@@ -259,19 +242,12 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
   switch (req.method) {
     case 'GET':
       return send(200, state());
-    case 'PUT': {
-      const b = await body();
-      if (!b) return;
-      const r = parseBarkConfig(b);
-      if (!r.ok) return answer(400, r.error);
-      store.set(userId, r.config);
-      return send(200, state());
-    }
+    case 'PUT':
     case 'DELETE':
-      store.set(userId, null);
-      return send(200, state());
+      // An older app's Bark settings: Bark is gone, pushes are native only.
+      return answer(410, 'Pushes through Bark are no longer supported: update SplitGrid Remote.');
     default:
-      return answer(405, 'GET, PUT or DELETE');
+      return answer(405, 'GET only');
   }
 }
 
@@ -283,11 +259,6 @@ const server = createServer((req, res) => {
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });
-    return;
-  }
-  if (path === '/notify-icon.png') {
-    res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(notifyIcon.length), 'cache-control': 'public, max-age=86400' });
-    res.end(notifyIcon);
     return;
   }
   if (path === '/api/file') {
