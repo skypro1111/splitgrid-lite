@@ -1036,10 +1036,10 @@ pub fn find_transcript(agent: &str, session_id: &str, home: &std::path::Path) ->
             .flatten()
             .map(|d| d.path().join(format!("{session_id}.jsonl")))
             .find(|p| p.is_file()),
-        "antigravity" => {
-            let logs = home.join(".gemini/antigravity-cli/brain").join(session_id).join(".system_generated/logs");
+        "antigravity" => ["antigravity-cli", "antigravity", "antigravity-ide"].iter().find_map(|app| {
+            let logs = home.join(".gemini").join(app).join("brain").join(session_id).join(".system_generated/logs");
             ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
-        }
+        }),
         _ => None,
     }
 }

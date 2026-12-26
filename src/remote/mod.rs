@@ -311,12 +311,8 @@ impl AppView {
         } else {
             "claude"
         };
-        let transcript_path = transcript.map(PathBuf::from).or_else(|| {
-            if self.remote.transcripts.contains_key(sid) {
-                None
-            } else {
-                std::env::home_dir().and_then(|home| messages::find_transcript(agent, real, &home))
-            }
+        let transcript_path = std::env::home_dir().and_then(|home| {
+            resolve_hook_transcript(transcript, self.remote.transcripts.get(sid).map(PathBuf::as_path), agent, real, &home)
         });
         let r = &mut self.remote;
         if let Some(t) = &transcript_path {
@@ -1045,4 +1041,66 @@ impl AppView {
 fn device_name_cached() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(device_name).clone()
+}
+
+/// Resolve a hook's transcript path: use the hook's `transcript_path` (expanding a leading `~/`) when it is a
+/// readable `.jsonl` under an agent home, else keep the session's cached path while it still exists, else look
+/// it up by agent and real session id ([`messages::find_transcript`]).
+fn resolve_hook_transcript(hook_path: Option<&str>, cached: Option<&Path>, agent: &str, real_session_id: &str, home: &Path) -> Option<PathBuf> {
+    if let Some(raw) = hook_path {
+        let candidate = match raw.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(raw),
+        };
+        if cached.is_some_and(|c| c == candidate) && candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Some(ok) = tail::allowed_transcript(&candidate, home) {
+            return Some(ok);
+        }
+        if cached.is_none() {
+            log::debug!("[remote] hook transcript_path unusable ({raw}); falling back (agent={agent}, id={real_session_id})");
+        }
+    }
+    if let Some(c) = cached.filter(|p| p.is_file()) {
+        return Some(c.to_path_buf());
+    }
+    messages::find_transcript(agent, real_session_id, home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_hook_transcript_falls_back_when_hook_path_is_unusable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let logs = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let real_jsonl = logs.join("transcript_full.jsonl");
+        std::fs::write(&real_jsonl, "{}\n").unwrap();
+        let real_canon = real_jsonl.canonicalize().unwrap();
+
+        // Missing path or non-.jsonl file (e.g. a `.db` / `.pb` / stale path from `agy`) falls back to find_transcript.
+        let db = home.join(".gemini/antigravity-cli/conversations/conv-1.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"sqlite").unwrap();
+        let missing = home.join(".gemini/antigravity-cli/brain/conv-1/transcript.jsonl");
+        let outside = home.join("outside.jsonl");
+        std::fs::write(&outside, "{}\n").unwrap();
+        for bad in [db.to_str().unwrap(), missing.to_str().unwrap(), outside.to_str().unwrap()] {
+            let resolved = resolve_hook_transcript(Some(bad), None, "antigravity", "conv-1", home).unwrap();
+            assert_eq!(resolved.canonicalize().unwrap(), real_canon, "bad={bad}");
+        }
+
+        // An existing cached path is kept without being overwritten by a bad hook path.
+        let kept = resolve_hook_transcript(Some(db.to_str().unwrap()), Some(&real_canon), "antigravity", "conv-1", home).unwrap();
+        assert_eq!(kept, real_canon);
+
+        // Leading `~/` pointing at a valid agent transcript is expanded and accepted.
+        let tilde = "~/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl";
+        let resolved = resolve_hook_transcript(Some(tilde), None, "antigravity", "conv-1", home).unwrap();
+        assert_eq!(resolved, real_canon);
+    }
 }

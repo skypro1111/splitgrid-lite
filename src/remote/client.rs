@@ -617,7 +617,7 @@ impl Producer {
     fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         // The path came from a hook (no token) and what is read leaves the machine.
         let Some(path) = self.allowed_transcript(&path) else {
-            log::debug!("[remote] not reading a transcript outside the agents' folders");
+            log::debug!("[remote] not reading a transcript outside the agents' folders: {} (agent={agent}, id={id})", path.display());
             return Vec::new();
         };
         self.read_allowed(id, agent, path, settle)

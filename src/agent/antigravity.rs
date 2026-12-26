@@ -55,7 +55,7 @@ fn cli_state(payload: &Value, home: &Path) -> Option<(&'static str, Value)> {
     out["hook_event_name"] = "Notification".into();
     out["notification_type"] = "permission_prompt".into();
     out["message"] = "Antigravity needs your permission".into();
-    if let Some((tool, args)) = s("transcript_path").and_then(|t| last_tool_call(Path::new(t), home)) {
+    if let Some((tool, args)) = s("transcript_path").and_then(|t| last_tool_call(Path::new(t), session, home)) {
         out["tool_name"] = tool.into();
         out["tool_input"] = tool_input(&args);
     }
@@ -79,10 +79,13 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
     if root != conversation {
         out.insert("agent_id".into(), conversation.into());
     }
-    for (from, to) in [("cwd", "cwd"), ("transcriptPath", "transcript_path")] {
-        if let Some(v) = s(from) {
-            out.insert(to.into(), v.into());
-        }
+    if let Some(v) = s("cwd") {
+        out.insert("cwd".into(), v.into());
+    }
+    if root == conversation
+        && let Some(v) = s("transcriptPath")
+    {
+        out.insert("transcript_path".into(), v.into());
     }
     let (event, name) = match s("hookEventName")? {
         "SessionStart" => ("session-start", "SessionStart"),
@@ -114,7 +117,7 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
             _ => {
                 if payload.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
                     out.insert("background_tasks".into(), json!([{ "type": "subagent" }]));
-                } else if let Some(reply) = s("transcriptPath").and_then(|t| final_reply(Path::new(t), home)) {
+                } else if let Some(reply) = s("transcriptPath").and_then(|t| final_reply(Path::new(t), conversation, home)) {
                     out.insert("last_assistant_message".into(), reply.into());
                 }
                 ("stop", "Stop")
@@ -128,9 +131,21 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
 
 /// The tail of an Antigravity transcript (JSON lines). Only a `.jsonl` under
 /// `~/.gemini` is read: the path comes from a request that carries no token.
-fn transcript_tail(transcript: &Path, home: &Path) -> Option<String> {
+/// When `agy` reports `~/.gemini/antigravity/brain/…` for a CLI session whose
+/// logs live under `antigravity-cli`, falls back to the session's own log under
+/// `~/.gemini/<app>/brain/<session>/.system_generated/logs/`.
+fn transcript_tail(transcript: &Path, session: &str, home: &Path) -> Option<String> {
     let gemini = home.join(".gemini").canonicalize().ok()?;
-    let path = transcript.canonicalize().ok()?;
+    let path = match transcript.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            let under_gemini = transcript.starts_with(home.join(".gemini")) || transcript.starts_with(&gemini);
+            if !under_gemini || transcript.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                return None;
+            }
+            crate::remote::messages::find_transcript("antigravity", session, home)?.canonicalize().ok()?
+        }
+    };
     if !path.starts_with(&gemini) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
         return None;
     }
@@ -143,13 +158,13 @@ fn transcript_tail(transcript: &Path, home: &Path) -> Option<String> {
 }
 
 /// The last model reply with text in a transcript.
-fn final_reply(transcript: &Path, home: &Path) -> Option<String> {
-    last_reply(&transcript_tail(transcript, home)?)
+fn final_reply(transcript: &Path, session: &str, home: &Path) -> Option<String> {
+    last_reply(&transcript_tail(transcript, session, home)?)
 }
 
 /// The last tool call in a transcript (the one awaiting approval): name and arguments.
-fn last_tool_call(transcript: &Path, home: &Path) -> Option<(String, Value)> {
-    let text = transcript_tail(transcript, home)?;
+fn last_tool_call(transcript: &Path, session: &str, home: &Path) -> Option<(String, Value)> {
+    let text = transcript_tail(transcript, session, home)?;
     text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|step| {
         let call = step.get("tool_calls")?.as_array()?.last()?.clone();
         Some((call.get("name")?.as_str()?.to_owned(), call.get("args").cloned().unwrap_or(Value::Null)))
@@ -347,9 +362,10 @@ mod tests {
 
     #[test]
     fn a_subagent_reports_under_its_root() {
-        let v = json!({ "conversationId": "sub", "rootConversationId": "root", "hookEventName": "PostToolUse" });
+        let v = json!({ "conversationId": "sub", "rootConversationId": "root", "hookEventName": "PostToolUse", "transcriptPath": "/sub/transcript.jsonl" });
         let (_, p) = norm(&v).unwrap();
         assert_eq!((p["session_id"].as_str(), p["agent_id"].as_str()), (Some("root"), Some("sub")));
+        assert!(p.get("transcript_path").is_none(), "a subagent's transcript must not replace its root's");
     }
 
     #[test]
@@ -380,5 +396,17 @@ mod tests {
             let stop = with(stop.clone(), json!({ "transcriptPath": path }));
             assert!(normalize(&stop, home).unwrap().1.get("last_assistant_message").is_none(), "{path:?}");
         }
+
+        // agy's CLI title state sometimes reports `~/.gemini/antigravity/brain/…` when logs live in `antigravity-cli`.
+        let wrong_app = home.join(".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl");
+        let stop_wrong = with(stop, json!({ "transcriptPath": wrong_app }));
+        assert_eq!(normalize(&stop_wrong, home).unwrap().1["last_assistant_message"], "All **green**.");
+        let state_wrong = json!({
+            "agent_state": "tool_use",
+            "conversation_id": "c1",
+            "transcript_path": home.join(".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl"),
+            "tool_confirmation_pending": true,
+        });
+        assert_eq!(normalize(&state_wrong, home).unwrap().1["tool_name"], "run_command");
     }
 }
