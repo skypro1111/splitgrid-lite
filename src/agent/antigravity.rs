@@ -45,6 +45,9 @@ fn cli_state(payload: &Value, home: &Path) -> Option<(&'static str, Value)> {
     if let Some(t) = s("transcript_path") {
         out["transcript_path"] = t.into();
     }
+    if let Some(c) = s("cwd").or_else(|| s("workspace")).filter(|c| !c.is_empty()) {
+        out["cwd"] = c.into();
+    }
     if payload.get("tool_confirmation_pending").and_then(Value::as_bool) != Some(true) {
         out["hook_event_name"] = "PermissionResolved".into();
         return Some(("tool", out));
@@ -318,6 +321,28 @@ mod tests {
         assert!(apply(Some(&w), hook_event(e).unwrap(), &p, 4).is_none());
         // Before a conversation: nothing.
         assert!(normalize(&json!({ "agent_state": "idle", "conversation_id": "" }), home).is_none());
+    }
+
+    #[test]
+    fn cli_state_adopts_and_switches_resumed_conversations_without_a_prompt() {
+        use crate::agent::activity::{State, apply, hook_event};
+        let idle = |cid: &str| json!({ "agent_state": "idle", "conversation_id": cid, "transcript_path": "/nowhere/t.jsonl", "cwd": "/w" });
+
+        // Fresh pane (no prior hook): `/resume c1` reports c1 via title state and adopts it in Ready without emitting.
+        let (e1, p1) = norm(&idle("c1")).unwrap();
+        assert_eq!(p1["cwd"], "/w");
+        let s1 = apply(None, hook_event(e1).unwrap(), &p1, 1).unwrap();
+        assert_eq!((s1.next.session.as_deref(), s1.next.state, s1.emit), (Some("c1"), State::Ready, None));
+
+        // Same conversation still idle: no-op.
+        assert!(apply(Some(&s1.next), hook_event(e1).unwrap(), &p1, 2).is_none());
+
+        // Switching to another conversation (`/resume c2`) from Idle/Done switches the tracked session back to Ready.
+        let done = apply(Some(&s1.next), hook_event("stop").unwrap(), &json!({ "session_id": "c1", "last_assistant_message": "Done" }), 3).unwrap().next;
+        assert_eq!(done.state, State::Idle);
+        let (e2, p2) = norm(&idle("c2")).unwrap();
+        let s2 = apply(Some(&done), hook_event(e2).unwrap(), &p2, 4).unwrap();
+        assert_eq!((s2.next.session.as_deref(), s2.next.state), (Some("c2"), State::Ready));
     }
 
     #[test]

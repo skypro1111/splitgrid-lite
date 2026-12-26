@@ -131,6 +131,27 @@ pub fn apply(prev: Option<&TermActivity>, event: HookEvent, payload: &Value, now
         return Some(to(&cur, now, State::Ready, |a| { a.session = session; clear(a) }, None));
     }
 
+    // Antigravity's CLI title state (`PermissionResolved`) always names the TUI's own current conversation,
+    // including when `/resume` or `agy --conversation` loads one without firing SessionStart.
+    if event == HookEvent::Tool && s(payload, "hook_event_name") == Some("PermissionResolved") {
+        if let Some(sid) = sid
+            && cur.session.as_deref() != Some(sid.as_str())
+        {
+            if cur.state == State::Ready {
+                let mut next = cur;
+                next.session = Some(sid);
+                next.last_event_at = now;
+                return Some(Step { next, emit: None });
+            }
+            return Some(to(&cur, now, State::Ready, |a| { a.session = Some(sid); clear(a) }, None));
+        }
+        let asking = cur.pending.as_ref().is_some_and(|p| p.tool_name == "AskUserQuestion");
+        if cur.state != State::Waiting || asking {
+            return None;
+        }
+        return Some(to(&cur, now, State::Working, |_| {}, None));
+    }
+
     if let (Some(sid), Some(mine)) = (&sid, &cur.session)
         && sid != mine
     {
@@ -168,15 +189,6 @@ pub fn apply(prev: Option<&TermActivity>, event: HookEvent, payload: &Value, now
                 }
             }
             (Some("PostToolUse"), _) => to(&owned, now, State::Working, clear, None),
-            // No approval shows any more (Antigravity's CLI state): a permission wait is over.
-            // Anything else stays as it is, a question waiting on its answer included.
-            (Some("PermissionResolved"), _) => {
-                let asking = owned.pending.as_ref().is_some_and(|p| p.tool_name == "AskUserQuestion");
-                if owned.state != State::Waiting || asking {
-                    return None;
-                }
-                to(&owned, now, State::Working, |_| {}, None)
-            }
             _ => to(&owned, now, State::Working, |a| a.awaiting_background = false, None),
         },
         HookEvent::Stop => {

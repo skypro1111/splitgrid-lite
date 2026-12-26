@@ -311,9 +311,16 @@ impl AppView {
         } else {
             "claude"
         };
+        let transcript_path = transcript.map(PathBuf::from).or_else(|| {
+            if self.remote.transcripts.contains_key(sid) {
+                None
+            } else {
+                std::env::home_dir().and_then(|home| messages::find_transcript(agent, real, &home))
+            }
+        });
         let r = &mut self.remote;
-        if let Some(t) = transcript {
-            r.transcripts.insert(sid.to_owned(), PathBuf::from(t));
+        if let Some(t) = &transcript_path {
+            r.transcripts.insert(sid.to_owned(), t.clone());
         }
         let known = r.sessions.entry(sid.to_owned()).or_insert_with(|| Known { pane: terminal.to_owned(), agent: agent.to_owned(), cwd: None, started_at: now_ms() });
         known.pane = terminal.to_owned();
@@ -329,9 +336,9 @@ impl AppView {
             }
         }
         self.remote_sync(cx);
-        if let (Some(run), Some(path)) = (&self.remote.running, transcript) {
+        if let (Some(run), Some(path)) = (&self.remote.running, transcript_path) {
             let settle = agent == "claude" && messages::stop_without_background(payload);
-            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path: PathBuf::from(path), settle });
+            let _ = run.tx.send(ToProducer::Transcript { session_id: sid.to_owned(), agent: agent.to_owned(), path, settle });
         }
     }
 
