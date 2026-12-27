@@ -1294,12 +1294,20 @@ fn device_name_cached() -> String {
 /// Resolve a hook's transcript path: use the hook's `transcript_path` (expanding a leading `~/`) when it is a
 /// readable `.jsonl` under an agent home, else keep the session's cached path while it still exists, else look
 /// it up by agent and real session id ([`messages::find_transcript`]).
+/// For Antigravity, when a hook points at the compact `transcript.jsonl` (which truncates long replies with
+/// `<truncated N bytes>`), prefer its sibling `transcript_full.jsonl` whenever it exists.
 fn resolve_hook_transcript(hook_path: Option<&str>, cached: Option<&Path>, agent: &str, real_session_id: &str, home: &Path) -> Option<PathBuf> {
     if let Some(raw) = hook_path {
-        let candidate = match raw.strip_prefix("~/") {
+        let mut candidate = match raw.strip_prefix("~/") {
             Some(rest) => home.join(rest),
             None => PathBuf::from(raw),
         };
+        if agent == "antigravity" && candidate.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
+            let full = candidate.with_file_name("transcript_full.jsonl");
+            if full.is_file() {
+                candidate = full;
+            }
+        }
         if cached.is_some_and(|c| c == candidate) && candidate.is_file() {
             return Some(candidate);
         }
@@ -1350,5 +1358,11 @@ mod tests {
         let tilde = "~/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl";
         let resolved = resolve_hook_transcript(Some(tilde), None, "antigravity", "conv-1", home).unwrap();
         assert_eq!(resolved, real_canon);
+
+        // Compact `transcript.jsonl` (which truncates long replies) upgrades to sibling `transcript_full.jsonl`.
+        let compact = logs.join("transcript.jsonl");
+        std::fs::write(&compact, "{\"truncated_fields\":[\"content\"]}\n").unwrap();
+        let upgraded = resolve_hook_transcript(Some(compact.to_str().unwrap()), None, "antigravity", "conv-1", home).unwrap();
+        assert_eq!(upgraded, real_canon);
     }
 }

@@ -136,7 +136,7 @@ pub fn normalize(payload: &Value, home: &Path) -> Option<(&'static str, Value)> 
 /// `~/.gemini/<app>/brain/<session>/.system_generated/logs/`.
 fn transcript_tail(transcript: &Path, session: &str, home: &Path) -> Option<String> {
     let gemini = home.join(".gemini").canonicalize().ok()?;
-    let path = match transcript.canonicalize() {
+    let mut path = match transcript.canonicalize() {
         Ok(p) => p,
         Err(_) => {
             let under_gemini = transcript.starts_with(home.join(".gemini")) || transcript.starts_with(&gemini);
@@ -146,6 +146,12 @@ fn transcript_tail(transcript: &Path, session: &str, home: &Path) -> Option<Stri
             crate::remote::messages::find_transcript("antigravity", session, home)?.canonicalize().ok()?
         }
     };
+    if path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+        && let Ok(full) = path.with_file_name("transcript_full.jsonl").canonicalize()
+        && full.starts_with(&gemini)
+    {
+        path = full;
+    }
     if !path.starts_with(&gemini) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
         return None;
     }
@@ -408,5 +414,11 @@ mod tests {
             "tool_confirmation_pending": true,
         });
         assert_eq!(normalize(&state_wrong, home).unwrap().1["tool_name"], "run_command");
+
+        // Compact `transcript.jsonl` upgrades to sibling `transcript_full.jsonl` when present.
+        let compact = dir.join("transcript.jsonl");
+        std::fs::write(&compact, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"<truncated 99 bytes>\"}\n").unwrap();
+        let stop_compact = with(json!({ "conversationId": "c1", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL" }), json!({ "transcriptPath": compact }));
+        assert_eq!(normalize(&stop_compact, home).unwrap().1["last_assistant_message"], "All **green**.");
     }
 }
