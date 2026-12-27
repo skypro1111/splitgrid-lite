@@ -8,6 +8,15 @@ enum Route: Hashable {
     case window(String)
     case workspace(producerId: String, workspaceId: String)
     case session(Selection)
+    case ssh(producerId: String, paneId: String)
+}
+
+/// Raw VT byte chunk delivered directly to an open SSH terminal view.
+struct TermChunk {
+    let data: Data
+    let reset: Bool
+    let cols: Int?
+    let rows: Int?
 }
 
 /// The tabs at the bottom of the screen.
@@ -60,7 +69,7 @@ final class AppModel {
     /// `.visible` would otherwise win over a pushed chat's `.hidden`.
     var scrollHidesTabBar = false
     var keyboardShown = false
-    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil }
+    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil || activeSsh != nil }
     private(set) var authPhase: AuthPhase = .unknown
     /// Why connecting failed last (nil once connected).
     private(set) var problem: String?
@@ -109,6 +118,7 @@ final class AppModel {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var cmdSeq = 0
     @ObservationIgnored private var appActive = true
+    @ObservationIgnored private var termSinks: [String: (TermChunk) -> Void] = [:]
     @ObservationIgnored var debugScript: DebugScript?
 
     /// The phone's cache (ViewCacheStore.swift): the windows' last state and recently opened sessions' items.
@@ -497,6 +507,10 @@ final class AppModel {
                 }
             }
         case .message(let m):
+            if case .termData(let pid, let paneId, let data, let reset, let cols, let rows) = m {
+                termSinks["\(pid)\n\(paneId)"]?(TermChunk(data: data, reset: reset, cols: cols, rows: rows))
+                return
+            }
             // Judged on the state before the message: never for a session a window re-sends while it syncs (PROTOCOL.md),
             // so neither the cache restored at launch nor a sync's re-broadcast notifies.
             let alerting = viewAlert(before: view, m)
@@ -599,6 +613,53 @@ final class AppModel {
     var selection: Selection? {
         if case .session(let s)? = path.last { return s }
         return nil
+    }
+
+    /// The SSH terminal on screen: the top of the stack.
+    var activeSsh: (producerId: String, paneId: String)? {
+        if case .ssh(let pid, let paneId)? = path.last { return (pid, paneId) }
+        return nil
+    }
+
+    func sshPane(producerId: String, paneId: String) -> SshPane? {
+        view.producers[producerId]?.workspaces.lazy.flatMap(\.sshPanes).first { $0.id == paneId }
+    }
+
+    func openSsh(producerId: String, paneId: String) {
+        let route = Route.ssh(producerId: producerId, paneId: paneId)
+        if path.last != route { path.append(route) }
+        afterChange()
+    }
+
+    func registerTermSink(producerId: String, paneId: String, handler: @escaping (TermChunk) -> Void) {
+        termSinks["\(producerId)\n\(paneId)"] = handler
+    }
+
+    func unregisterTermSink(producerId: String, paneId: String) {
+        termSinks.removeValue(forKey: "\(producerId)\n\(paneId)")
+    }
+
+    func termOpen(producerId: String, paneId: String, cols: Int?, rows: Int?) {
+        relay?.send(.termOpen(producerId: producerId, paneId: paneId, cols: cols, rows: rows))
+    }
+
+    func termClose(producerId: String, paneId: String) {
+        relay?.send(.termClose(producerId: producerId, paneId: paneId))
+    }
+
+    func termInput(producerId: String, paneId: String, data: Data) {
+        guard !data.isEmpty else { return }
+        relay?.send(.termInput(producerId: producerId, paneId: paneId, data: data))
+    }
+
+    func termResize(producerId: String, paneId: String, cols: Int, rows: Int) {
+        relay?.send(.termResize(producerId: producerId, paneId: paneId, cols: cols, rows: rows))
+    }
+
+    func closeSshPane(producerId: String, paneId: String) {
+        guard send(.close(paneId: paneId), producerId: producerId) != nil else { return }
+        let route = Route.ssh(producerId: producerId, paneId: paneId)
+        if let i = path.lastIndex(of: route) { path.removeSubrange(i...) }
     }
 
     /// Opens a session: replaces the chat on top (following a pane), or pushes it.

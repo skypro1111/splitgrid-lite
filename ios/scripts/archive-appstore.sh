@@ -34,7 +34,7 @@ PLIST
 xcodegen generate -q
 echo "archiving build $BUILD"
 xcodebuild -project SplitGrid.xcodeproj -scheme SplitGrid -configuration Release -destination "generic/platform=iOS" -archivePath "$ARCHIVE" \
-  DEVELOPMENT_TEAM="$SG_TEAM" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="$BUILD" -allowProvisioningUpdates -quiet archive
+  DEVELOPMENT_TEAM="$SG_TEAM" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="$BUILD" -allowProvisioningUpdates -skipPackagePluginValidation -quiet archive
 # Xcode packs the .ipa with rsync and fails ("Copy failed") with a newer one (Homebrew's) first on PATH.
 PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$WORK/ExportOptions.plist" -exportPath "$WORK/export" -allowProvisioningUpdates
 if [ "$DESTINATION" = upload ]; then

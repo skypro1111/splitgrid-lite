@@ -96,6 +96,10 @@ pub struct TerminalView {
     last_hover_cell: Option<GridPoint>,
     /// A layout tween is running: don't resize the terminal until it settles.
     resize_hold: bool,
+    /// The Mac pane's own GPUI grid size, remembered while a remote viewer overrides the PTY size.
+    mac_size: Option<GridSize>,
+    /// Active remote viewer PTY size override (Fit phone mode); None uses `mac_size`.
+    remote_size: Option<(u16, u16)>,
     /// The line being typed, for the sidebar's recent-command feed.
     capture: std::cell::RefCell<crate::commands::capture::LineCapture>,
     /// The link under the pointer while ⌘ is held: underlined, and the pointer is a hand.
@@ -253,6 +257,8 @@ impl TerminalView {
             last_mouse_cell: None,
             last_hover_cell: None,
             resize_hold: false,
+            mac_size: None,
+            remote_size: None,
             capture: Default::default(),
             hover_link: None,
             link_cwd: RefCell::new(None),
@@ -264,6 +270,41 @@ impl TerminalView {
     /// bounds tween (layout_anim.rs); released, the next frame resizes once.
     pub fn set_resize_hold(&mut self, hold: bool) {
         self.resize_hold = hold;
+    }
+
+    /// Raw VT output tap for a remote (SSH) terminal.
+    pub fn ssh_tap(&self) -> Option<std::sync::Arc<super::SshTap>> {
+        self.terminal.ssh_tap()
+    }
+
+    /// Active terminal dimensions `(cols, rows)`.
+    pub fn grid_dims(&self) -> (usize, usize) {
+        self.terminal.grid_dims()
+    }
+
+    /// The Mac pane's own layout dimensions `(cols, rows)` (ignoring any remote phone override).
+    pub fn mac_grid_dims(&self) -> (usize, usize) {
+        self.mac_size.map(|g| (g.cols as usize, g.rows as usize)).unwrap_or_else(|| self.terminal.grid_dims())
+    }
+
+    /// Override the PTY dimensions for a remote viewer (`Some((cols, rows))`), or restore the Mac's own size (`None`).
+    pub fn set_remote_size(&mut self, size: Option<(u16, u16)>, cx: &mut Context<Self>) {
+        if self.remote_size == size {
+            return;
+        }
+        self.remote_size = size;
+        match size {
+            Some((cols, rows)) => {
+                let (cw, ch) = self.mac_size.map(|g| (g.cell_width, g.cell_height)).unwrap_or((8., 17.));
+                self.terminal.resize(GridSize { cols: cols.max(10), rows: rows.max(4), cell_width: cw, cell_height: ch });
+            }
+            None => {
+                if let Some(mac) = self.mac_size {
+                    self.terminal.resize(mac);
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub fn font_size(&self) -> f32 {
@@ -1212,7 +1253,8 @@ impl Render for TerminalView {
                 let rows = (inner.height / m.line_height).floor().max(1.) as u16;
                 let grid = GridSize { cols, rows, cell_width: m.cell_width.into(), cell_height: m.line_height.into() };
                 entity.update(cx, |view, _| {
-                    if !view.resize_hold {
+                    view.mac_size = Some(grid);
+                    if !view.resize_hold && view.remote_size.is_none() {
                         view.terminal.resize(grid);
                     }
                     let (term_cols, term_rows) = view.terminal.grid_dims();

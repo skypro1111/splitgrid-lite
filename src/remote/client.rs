@@ -34,6 +34,7 @@ use super::tasks::{Kind, TaskState};
 use super::uploads::Uploads;
 use super::{ConnStatus, Event};
 use crate::secrets::SecretBox;
+use crate::terminal::SshTap;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A socket up this long counts as a good connection: the backoff starts over.
@@ -46,6 +47,10 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENT_LIMIT: Duration = Duration::from_secs(60);
 /// How long a read waits before the thread looks at the window's messages again.
 const TICK: Duration = Duration::from_millis(250);
+/// Shorter read wait while an interactive SSH terminal is open on a viewer, for low-latency typing echo.
+const TICK_TERM: Duration = Duration::from_millis(15);
+/// Largest raw byte batch per live `termData` frame.
+const TERM_CHUNK_MAX: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,6 +74,10 @@ pub enum ToProducer {
     /// A hook came for a session: read what its transcript gained (the path already passed the gate).
     /// `settle`: it was a Stop that reported no background work left, so nothing of the session still runs.
     Transcript { session_id: String, agent: String, path: PathBuf, settle: bool },
+    /// Attach an SSH pane's raw output tap and send its initial snapshot to `viewer_id`.
+    TermAttach { pane_id: String, viewer_id: String, tap: Arc<SshTap>, cols: u16, rows: u16 },
+    /// No viewer has `pane_id` open any more: detach its raw output tap.
+    TermDetach { pane_id: String },
     CmdResult(Value),
 }
 
@@ -108,6 +117,11 @@ pub struct Producer {
     online: bool,
     /// Alerts raised and not yet due ([`ALERT_DELAY`]).
     alerts: Vec<PendingAlert>,
+    /// Live SSH pane taps currently streaming to viewers.
+    term_subs: HashMap<String, Arc<SshTap>>,
+    /// Channel carrying raw VT bytes directly from `ssh` tokio tasks to this producer thread.
+    term_tx: std::sync::mpsc::Sender<(String, Vec<u8>)>,
+    term_rx: Receiver<(String, Vec<u8>)>,
 }
 
 /// An alert waiting for its time, with what the session must still be then.
@@ -224,6 +238,7 @@ impl Producer {
         let resume_cache = resume::Cache::default();
         let agent_roots = None;
         let uploads = Uploads::new(dir.clone());
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
         Producer {
             id,
             env,
@@ -246,7 +261,21 @@ impl Producer {
             viewers: 0,
             online: false,
             alerts: Vec::new(),
+            term_subs: HashMap::new(),
+            term_tx,
+            term_rx,
         }
+    }
+
+    fn detach_all_terms(&mut self) {
+        if self.term_subs.is_empty() {
+            return;
+        }
+        for (_, tap) in self.term_subs.drain() {
+            tap.detach();
+        }
+        while self.term_rx.try_recv().is_ok() {}
+        let _ = self.events.unbounded_send(Event::Term { env: self.env.clone(), req: messages::TermReq::ResetAll });
     }
 
     fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
@@ -296,6 +325,7 @@ impl Producer {
                             let exit = self.connected(ws, token);
                             self.online = false;
                             self.alerts.clear();
+                            self.detach_all_terms();
                             // The relay fails the uploads of a socket that went: their partial files go too.
                             self.uploads.abort_all();
                             // A relay that accepts and then closes at once must not be hammered.
@@ -412,6 +442,17 @@ impl Producer {
                 let mut out = self.read_transcript(session_id, agent, path, settle);
                 out.extend(self.refresh_commands(&id, true));
                 out
+            }
+            ToProducer::TermAttach { pane_id, viewer_id, tap, cols, rows } => {
+                let snap = tap.attach(pane_id.clone(), self.term_tx.clone());
+                self.term_subs.insert(pane_id.clone(), tap);
+                vec![messages::term_data(&pane_id, Some(&viewer_id), true, Some(cols), Some(rows), &snap)]
+            }
+            ToProducer::TermDetach { pane_id } => {
+                if let Some(tap) = self.term_subs.remove(&pane_id) {
+                    tap.detach();
+                }
+                Vec::new()
             }
             ToProducer::CmdResult(v) => vec![v],
         }
@@ -797,6 +838,7 @@ impl Producer {
         let (mut last_ping, mut last_heard) = (Instant::now(), Instant::now());
         let mut next_refresh_try = Instant::now();
         let mut last_poll = Instant::now();
+        let mut fast_tick = false;
         loop {
             // The window's news.
             loop {
@@ -815,6 +857,19 @@ impl Producer {
                         let _ = ws.flush();
                         return Exit::Stop;
                     }
+                }
+            }
+            // Live SSH terminal bytes (coalesced per pane up to TERM_CHUNK_MAX).
+            for frame in self.drain_term_data() {
+                if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                    return Exit::Lost(format!("send: {e}"));
+                }
+            }
+            let want_fast = !self.term_subs.is_empty();
+            if want_fast != fast_tick {
+                fast_tick = want_fast;
+                if let Some(t) = tcp_of(ws.get_ref()) {
+                    let _ = t.set_read_timeout(Some(if fast_tick { TICK_TERM } else { TICK }));
                 }
             }
             // The relay's (waits up to TICK).
@@ -899,8 +954,82 @@ impl Producer {
                 _ => Vec::new(),
             },
             Some("cmd") => self.cmd(&v).into_iter().collect(),
+            Some("termOpen") => {
+                if let (Some(viewer_id), Some(pane_id)) = (s("viewerId"), s("paneId")) {
+                    let cols = v.get("cols").and_then(Value::as_u64).filter(|c| (10..=500).contains(c)).map(|c| c as u16);
+                    let rows = v.get("rows").and_then(Value::as_u64).filter(|r| (4..=200).contains(r)).map(|r| r as u16);
+                    let _ = self.events.unbounded_send(Event::Term {
+                        env: self.env.clone(),
+                        req: messages::TermReq::Open { viewer_id: viewer_id.to_owned(), pane_id: pane_id.to_owned(), cols, rows },
+                    });
+                }
+                Vec::new()
+            }
+            Some("termClose") => {
+                if let (Some(viewer_id), Some(pane_id)) = (s("viewerId"), s("paneId")) {
+                    let _ = self.events.unbounded_send(Event::Term {
+                        env: self.env.clone(),
+                        req: messages::TermReq::Close { viewer_id: viewer_id.to_owned(), pane_id: pane_id.to_owned() },
+                    });
+                }
+                Vec::new()
+            }
+            Some("termInput") => {
+                use base64::Engine as _;
+                if let (Some(pane_id), Some(data)) = (s("paneId"), s("data"))
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                    && !bytes.is_empty()
+                    && bytes.len() <= 16 * 1024
+                {
+                    let _ = self.events.unbounded_send(Event::Term {
+                        env: self.env.clone(),
+                        req: messages::TermReq::Input { pane_id: pane_id.to_owned(), bytes },
+                    });
+                }
+                Vec::new()
+            }
+            Some("termResize") => {
+                if let (Some(viewer_id), Some(pane_id)) = (s("viewerId"), s("paneId"))
+                    && let (Some(cols), Some(rows)) = (v.get("cols").and_then(Value::as_u64), v.get("rows").and_then(Value::as_u64))
+                    && ((cols == 0 && rows == 0) || ((10..=500).contains(&cols) && (4..=200).contains(&rows)))
+                {
+                    let _ = self.events.unbounded_send(Event::Term {
+                        env: self.env.clone(),
+                        req: messages::TermReq::Resize { viewer_id: viewer_id.to_owned(), pane_id: pane_id.to_owned(), cols: cols as u16, rows: rows as u16 },
+                    });
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// Coalesce pending raw SSH bytes per pane into `termData` frames (capped at [`TERM_CHUNK_MAX`] raw bytes).
+    fn drain_term_data(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut cur: Option<(String, Vec<u8>)> = None;
+        let mut drained = 0usize;
+        while drained < 256 {
+            let Ok((pane_id, bytes)) = self.term_rx.try_recv() else { break };
+            drained += 1;
+            if !self.term_subs.contains_key(&pane_id) || bytes.is_empty() {
+                continue;
+            }
+            match &mut cur {
+                Some((p, buf)) if *p == pane_id && buf.len() + bytes.len() <= TERM_CHUNK_MAX => {
+                    buf.extend_from_slice(&bytes);
+                }
+                Some((p, buf)) => {
+                    out.push(messages::term_data(p, None, false, None, None, buf));
+                    cur = Some((pane_id, bytes));
+                }
+                None => cur = Some((pane_id, bytes)),
+            }
+        }
+        if let Some((p, buf)) = cur {
+            out.push(messages::term_data(&p, None, false, None, None, &buf));
+        }
+        out
     }
 
     /// A `cmd`: its `cmdResult` when it is answered here.

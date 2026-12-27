@@ -16,6 +16,9 @@ settings:
 packages:
   SplitGridKit:
     path: SplitGridKit
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    from: "1.13.0"
 targets:
   SplitGrid:
     type: application
@@ -25,6 +28,7 @@ targets:
       - path: App
     dependencies:
       - package: SplitGridKit
+      - package: SwiftTerm
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.splitgrid.remote

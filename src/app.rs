@@ -1426,7 +1426,7 @@ impl AppView {
     }
 
     /// Tell an SSH pane how to word its "paste saved password" hint (if the connection offers one).
-    fn set_password_offer(&self, id: &str, conn: &SavedConnection, cx: &mut Context<Self>) {
+    pub(crate) fn set_password_offer(&self, id: &str, conn: &SavedConnection, cx: &mut Context<Self>) {
         if conn.offer_saved_password != Some(true) {
             return;
         }
@@ -1485,6 +1485,7 @@ impl AppView {
             }
             RemoteStatus::Connecting | RemoteStatus::Closed { clean: true } => {}
         }
+        self.remote_sync(cx);
         cx.notify();
     }
 

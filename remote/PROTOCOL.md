@@ -75,14 +75,21 @@ Names (`envName`, workspace `name`, pane `title`) are display only; group by ids
 type Hello = { t: "hello"; v: 2; producerId: string; deviceId: string; deviceName: string;
                envId: string; envName: string; control: boolean /* window allows commands */;
                launchers?: Launcher[] /* what `spawn` may start; absent: none */;
+               sshConnections?: SshConnection[] /* saved SSH connections `spawnSsh` may open; absent: none */;
                files?: true /* viewers may open the files items list (see Files) */;
-               uploads?: true /* viewers may attach files to prompts (see Attachments); absent: older Lite */ };
+               uploads?: true /* viewers may attach files to prompts (see Attachments); absent: older Lite */;
+               ssh?: true /* window streams interactive SSH terminal panes */ };
 type Launcher = { cmd: string; agent?: "claude" | "antigravity" | "codex" | string };  // e.g. { cmd: "ccc", agent: "claude" }
+type SshConnection = { id: string; label: string; address: string; group?: string };   // display only, never credentials
 
 type Tree = { t: "tree"; workspaces: Workspace[] };          // full snapshot; on connect and on any change
 type Workspace = { id: string; name: string; cwd?: string; panes: Pane[];
+                   sshPanes?: SshPane[] /* SSH terminal panes in this workspace */;
                    active?: true };                            // the one the window shows (every workspace is listed)
 type Pane = { id: string; title: string; sessionIds: string[] /* newest first; only agent sessions */ };
+type SshPane = { id: string; title: string; address?: string; connectionId?: string;
+                 state: "connecting" | "connected" | "failed" | "closed" | "disconnected" | string;
+                 error?: string; cols?: number; rows?: number };
 
 type SessionUp = { t: "session"; session: Session };           // upsert
 type Session = {
@@ -147,8 +154,10 @@ type Alert = { t: "alert"; sessionId: string; workspaceId: string;
                kind: "permission" | "question" | "waiting" | "finished";
                title: string /* ≤200 */; subtitle: string /* ≤300 */; body: string /* ≤1200 */ };  // see Push
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
-                   data?: DirListing | { workspaceId: string } | FileChunk   // listDir's listing; wsCreate's new workspace; a file chunk
-                        | { received: number } | { path: string; size: number } };  // upload: a chunk taken; the last one
+                   data?: DirListing | { workspaceId: string } | { paneId: string } | FileChunk
+                        | { received: number } | { path: string; size: number } };
+type TermData = { t: "termData"; paneId: string; viewerId?: string /* initial snapshot for one viewer */;
+                  reset?: true; cols?: number; rows?: number; data: string /* base64 raw VT bytes */ };
 type FileChunk = { size: number; offset: number; data: string /* base64, ≤256 KiB raw */ };
 type DirListing = { path: string; parent?: string; home: string; dirs: string[] /* names, sorted, ≤1000 */; truncated?: true };
 ```

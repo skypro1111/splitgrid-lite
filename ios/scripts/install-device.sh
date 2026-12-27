@@ -17,7 +17,7 @@ ENTITLEMENTS=scripts/no-push.entitlements
 [ "${SG_PUSH:-0}" = 1 ] && ENTITLEMENTS=App/SplitGrid.entitlements
 xcodegen generate -q
 xcodebuild -project SplitGrid.xcodeproj -scheme SplitGrid -configuration Release -destination "id=$SG_DEVICE" -derivedDataPath "$DD" \
-  DEVELOPMENT_TEAM="$SG_TEAM" CODE_SIGN_STYLE=Automatic CODE_SIGN_ENTITLEMENTS="$ENTITLEMENTS" -allowProvisioningUpdates -allowProvisioningDeviceRegistration -quiet build
+  DEVELOPMENT_TEAM="$SG_TEAM" CODE_SIGN_STYLE=Automatic CODE_SIGN_ENTITLEMENTS="$ENTITLEMENTS" -allowProvisioningUpdates -allowProvisioningDeviceRegistration -skipPackagePluginValidation -quiet build
 xcrun devicectl device install app --device "$SG_DEVICE" "$DD/Build/Products/Release-iphoneos/SplitGrid.app"
 # Fails until the developer is trusted on the phone once: Settings > General > VPN & Device Management.
 xcrun devicectl device process launch --device "$SG_DEVICE" dev.splitgrid.remote || echo "installed; trust the developer on the phone, then open SplitGrid"

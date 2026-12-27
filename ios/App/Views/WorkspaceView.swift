@@ -24,6 +24,7 @@ struct WorkspaceView: View {
         let p = env.producer
         let manage = w.real && p.online && p.control
         let launchers = (p.online && p.control && w.real) ? agentLaunchers(p.launchers ?? [], chosen: model.settings.agentCommands) : []
+        let sshConns = (p.online && p.control && p.ssh && w.real) ? (p.sshConnections ?? []) : []
         let label = w.name.isEmpty ? "Workspace" : w.name
         return List {
             if w.cwd != nil || w.active || tracked != nil || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil {
@@ -38,13 +39,25 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            if w.panes.isEmpty {
+            if w.panes.isEmpty && w.sshPanes.isEmpty {
                 Section {
-                    Text(launchers.isEmpty ? "No agent sessions" : "No agent sessions. Start one with +.").foregroundStyle(.secondary)
+                    Text(launchers.isEmpty && sshConns.isEmpty ? "No agent sessions or SSH" : "No sessions yet. Start an agent or SSH with +.")
+                        .foregroundStyle(.secondary)
                 }
             }
             ForEach(w.panes) { pane in
                 PaneSection(producerId: producerId, pane: pane, now: model.now.timeIntervalSince1970 * 1000)
+            }
+            if !w.sshPanes.isEmpty {
+                Section {
+                    ForEach(w.sshPanes) { ssh in
+                        NavigationLink(value: Route.ssh(producerId: producerId, paneId: ssh.id)) {
+                            SshPaneRow(pane: ssh)
+                        }
+                    }
+                } header: {
+                    Label("SSH", systemImage: "server.rack")
+                }
             }
         }
         .tabBarOnScroll()
@@ -55,22 +68,36 @@ struct WorkspaceView: View {
                 let muted = model.isMuted(workspace: producerId, w.id)
                 MuteButton(muted: muted, what: "workspace") { model.setMuted(workspace: producerId, w.id, !muted) }
             }
-            if !launchers.isEmpty {
+            if !launchers.isEmpty || !sshConns.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Section("New agent in \(label)") {
-                            ForEach(launchers) { l in
-                                Button {
-                                    model.spawn(producerId: producerId, workspaceId: w.id, launcher: l.cmd)
-                                } label: {
-                                    let name = l.agent.map(agentLabel) ?? l.cmd
-                                    if let a = l.agent, agentMarks.contains(a) { Label(name, image: "agent-\(a)") } else { Label(name, systemImage: "terminal") }
-                                    if l.agent != nil { Text(l.cmd) }
+                        if !launchers.isEmpty {
+                            Section("New agent in \(label)") {
+                                ForEach(launchers) { l in
+                                    Button {
+                                        model.spawn(producerId: producerId, workspaceId: w.id, launcher: l.cmd)
+                                    } label: {
+                                        let name = l.agent.map(agentLabel) ?? l.cmd
+                                        if let a = l.agent, agentMarks.contains(a) { Label(name, image: "agent-\(a)") } else { Label(name, systemImage: "terminal") }
+                                        if l.agent != nil { Text(l.cmd) }
+                                    }
+                                }
+                            }
+                        }
+                        if !sshConns.isEmpty {
+                            Section("New SSH in \(label)") {
+                                ForEach(sshConns) { c in
+                                    Button {
+                                        tracked = model.track(.spawnSsh(workspaceId: w.id, connectionId: c.id), producerId: producerId)
+                                    } label: {
+                                        Label(c.label.isEmpty ? c.address : c.label, systemImage: "server.rack")
+                                        Text(c.group.map { "\($0) · \(c.address)" } ?? c.address)
+                                    }
                                 }
                             }
                         }
                     } label: {
-                        Label("New agent", systemImage: "plus")
+                        Label("New", systemImage: "plus")
                     }
                 }
             }
@@ -109,6 +136,12 @@ struct WorkspaceView: View {
                 renaming = false
                 picking = false
                 closing = false
+            }
+        }
+        .onChange(of: model.phase(tracked)) { _, phase in
+            if let t = tracked, t.action == .spawnSsh, case .ok(let data) = phase, let paneId = data?.paneId {
+                tracked = nil
+                model.openSsh(producerId: producerId, paneId: paneId)
             }
         }
         .onChange(of: model.debugPresent) { _, what in
@@ -226,5 +259,51 @@ struct SessionRow: View {
         var t = sub ? "subagent · \(s.state)" : "\(agentLabel(s.agent)) · \(s.state)"
         if !sub, let d = s.detail, !d.isEmpty { t += " · \(d)" }
         return t
+    }
+}
+
+struct SshPaneRow: View {
+    let pane: SshPane
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Circle()
+                .fill(stateColor)
+                .frame(width: 8, height: 8)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            Image(systemName: "terminal.fill")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pane.title.isEmpty ? "SSH" : pane.title)
+                    .font(.body)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+        }
+        .opacity(pane.state == "closed" || pane.state == "disconnected" ? 0.72 : 1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var stateColor: Color {
+        switch pane.state {
+        case "connected": .green
+        case "connecting": .orange
+        case "failed": .red
+        default: .secondary
+        }
+    }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if let addr = pane.address, !addr.isEmpty { parts.append(addr) }
+        parts.append(pane.state)
+        if pane.state == "failed", let err = pane.error, !err.isEmpty { parts.append(err) }
+        return parts.joined(separator: " · ")
     }
 }

@@ -16,11 +16,24 @@ export const PaneSchema = z.object({
   title: name,
   sessionIds: z.array(id).max(1000),
 });
+export const SshPaneSchema = z.object({
+  id,
+  title: name,
+  address: name.optional(),
+  connectionId: id.optional(),
+  state: z.string().max(32), // "connecting" | "connected" | "failed" | "closed" | "disconnected"
+  error: z.string().max(4096).optional(),
+  cols: z.number().int().min(1).max(1000).optional(),
+  rows: z.number().int().min(1).max(500).optional(),
+});
+export const MAX_SSH_PANES = 200;
 export const WorkspaceSchema = z.object({
   id,
   name,
   cwd: z.string().max(4096).optional(),
   panes: z.array(PaneSchema).max(1000),
+  // Open/saved SSH terminal panes in this workspace. Lenient: malformed list dropped, not the tree.
+  sshPanes: z.array(SshPaneSchema).max(MAX_SSH_PANES).optional().catch(undefined),
   // The one the window shows. Lenient: anything but `true` reads as absent, never drops the tree.
   active: z.literal(true).optional().catch(undefined),
 });
@@ -133,6 +146,15 @@ export const LauncherSchema = z.object({
 });
 export const MAX_LAUNCHERS = 50;
 
+// A saved SSH connection Lite can open (`spawnSsh`): display metadata only, never credentials.
+export const SshConnectionSchema = z.object({
+  id,
+  label: name,
+  address: name,
+  group: name.optional(),
+});
+export const MAX_SSH_CONNECTIONS = 200;
+
 export const HelloSchema = z.object({
   t: z.literal('hello'),
   v: z.number().int().min(1),
@@ -157,6 +179,18 @@ export const HelloSchema = z.object({
   files: z.literal(true).optional().catch(undefined),
   // The window takes attachments (`/api/upload`, cmd `upload`). Anything but `true` reads as off (an older Lite).
   uploads: z.literal(true).optional().catch(undefined),
+  // The window streams interactive SSH terminal panes (`termOpen`/`termData`/`spawnSsh`).
+  ssh: z.literal(true).optional().catch(undefined),
+  // Saved SSH connections `spawnSsh` may open. An entry this relay can't take is left out, not the whole list.
+  sshConnections: z
+    .array(z.unknown())
+    .max(MAX_SSH_CONNECTIONS)
+    .transform((a) => a.flatMap((x) => {
+      const r = SshConnectionSchema.safeParse(x);
+      return r.success ? [r.data] : [];
+    }))
+    .optional()
+    .catch(undefined),
 });
 export const TreeSchema = z.object({ t: z.literal('tree'), workspaces: z.array(WorkspaceSchema).max(1000) });
 export const SessionUpSchema = z.object({ t: z.literal('session'), session: SessionSchema });
@@ -242,13 +276,35 @@ export const UPLOAD_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 // Lite's answer to an `upload` chunk: the bytes it has so far, or (the last chunk) where it put the file.
 export const UploadAckSchema = z.object({ received: z.number().int().min(0) });
 export const UploadDoneSchema = z.object({ path: z.string().min(1).max(4096), size: z.number().int().min(0) });
-export const CmdDataSchema = z.union([DirListingSchema, z.object({ workspaceId: id }), FileChunkSchema, UploadDoneSchema, UploadAckSchema]);
+/** Largest base64 payload of a single `termData` frame (≤512 KiB raw) or `termInput` frame (≤16 KiB raw). */
+export const MAX_TERM_DATA_B64 = 700 * 1024;
+export const MAX_TERM_INPUT_B64 = 24 * 1024;
+const termCols = z.number().int().min(10).max(500);
+const termRows = z.number().int().min(4).max(200);
+// Raw VT bytes from an SSH pane: forwarded only to viewers that have it open (or just `viewerId` for initial snapshot).
+export const TermDataSchema = z.object({
+  t: z.literal('termData'),
+  paneId: id,
+  viewerId: id.optional(),
+  reset: z.literal(true).optional(),
+  cols: termCols.optional(),
+  rows: termRows.optional(),
+  data: z.string().max(MAX_TERM_DATA_B64),
+});
+export const CmdDataSchema = z.union([
+  DirListingSchema,
+  z.object({ workspaceId: id }),
+  z.object({ paneId: id }),
+  FileChunkSchema,
+  UploadDoneSchema,
+  UploadAckSchema,
+]);
 export const CmdResultSchema = z.object({
   t: z.literal('cmdResult'),
   id,
   ok: z.boolean(),
   error: z.string().max(4096).optional(),
-  // listDir's listing, wsCreate's new workspace. Malformed data is dropped, not the result (the page would wait).
+  // listDir's listing, wsCreate's new workspace, spawnSsh's new pane. Malformed data is dropped, not the result.
   data: CmdDataSchema.optional().catch(undefined),
 });
 
@@ -264,31 +320,80 @@ const producerSchemas = {
   synced: SyncedSchema,
   backlog: BacklogSchema,
   alert: AlertSchema,
+  termData: TermDataSchema,
 } as const;
 
 export const OpenSchema = z.object({ t: z.literal('open'), producerId: id, sessionId: id });
+export const TermOpenSchema = z.object({
+  t: z.literal('termOpen'),
+  producerId: id,
+  paneId: id,
+  cols: termCols.optional(),
+  rows: termRows.optional(),
+});
+export const TermCloseSchema = z.object({ t: z.literal('termClose'), producerId: id, paneId: id });
+export const TermInputSchema = z.object({
+  t: z.literal('termInput'),
+  producerId: id,
+  paneId: id,
+  data: z.string().min(1).max(MAX_TERM_INPUT_B64),
+});
+// cols=0, rows=0 restores the Mac's own terminal size; otherwise resizes the SSH PTY to cols×rows.
+export const TermResizeSchema = z.object({
+  t: z.literal('termResize'),
+  producerId: id,
+  paneId: id,
+  cols: z.union([z.literal(0), termCols]),
+  rows: z.union([z.literal(0), termRows]),
+}).refine((v) => (v.cols === 0) === (v.rows === 0), 'cols and rows must both be 0 or both positive');
 export const ViewerCmdSchema = z.object({
   t: z.literal('cmd'),
   id: z.string().min(1).max(128),
   producerId: id,
-  sessionId: z.string().max(512), // empty for `spawn`
-  action: z.enum(['prompt', 'interrupt', 'permission', 'answer', 'spawn', 'close', 'wsCreate', 'wsRename', 'wsFolder', 'wsClose', 'wsActivate', 'listDir']),
+  sessionId: z.string().max(512), // empty for `spawn`, `spawnSsh`, `sshReconnect`, `close`, workspace actions
+  action: z.enum([
+    'prompt',
+    'interrupt',
+    'permission',
+    'answer',
+    'spawn',
+    'spawnSsh',
+    'sshReconnect',
+    'close',
+    'wsCreate',
+    'wsRename',
+    'wsFolder',
+    'wsClose',
+    'wsActivate',
+    'listDir',
+  ]),
   text: z.string().max(64 * 1024).optional(),
   key: pendingKey.optional(), // permission, answer
   option: optionNo.optional(), // permission
   answers: z.array(AnswerSchema).max(20).optional(), // answer: one per question, in order
-  workspaceId: id.optional(), // spawn, wsRename, wsFolder, wsClose, wsActivate: a workspace of the window's tree
+  workspaceId: id.optional(), // spawn, spawnSsh, wsRename, wsFolder, wsClose, wsActivate
   launcher: z.string().max(64).optional(), // spawn: a `cmd` of the window's hello.launchers
-  paneId: id.optional(), // close: a pane of the window's tree
+  connectionId: id.optional(), // spawnSsh: an `id` of the window's hello.sshConnections
+  paneId: id.optional(), // close, sshReconnect: a pane of the window's tree
   name: z.string().max(MAX_WS_NAME).optional(), // wsCreate, wsRename
   cwd: fsPath.optional(), // wsCreate, wsFolder: absolute or `~/…`
   path: fsPath.optional(), // listDir: absolute or `~/…`; default the home folder
 });
 // The iPhone app says whether it is in front (and repeats it while it is): pushes wait while it is (see "Push").
 export const FocusSchema = z.object({ t: z.literal('focus'), active: z.boolean() });
-const viewerSchemas = { open: OpenSchema, cmd: ViewerCmdSchema, focus: FocusSchema } as const;
+const viewerSchemas = {
+  open: OpenSchema,
+  termOpen: TermOpenSchema,
+  termClose: TermCloseSchema,
+  termInput: TermInputSchema,
+  termResize: TermResizeSchema,
+  cmd: ViewerCmdSchema,
+  focus: FocusSchema,
+} as const;
 
 export type Pane = z.infer<typeof PaneSchema>;
+export type SshPane = z.infer<typeof SshPaneSchema>;
+export type SshConnection = z.infer<typeof SshConnectionSchema>;
 export type Workspace = z.infer<typeof WorkspaceSchema>;
 export type Pending = z.infer<typeof PendingSchema>;
 export type Answer = z.infer<typeof AnswerSchema>;
@@ -308,19 +413,31 @@ export type Synced = z.infer<typeof SyncedSchema>;
 export type Backlog = z.infer<typeof BacklogSchema>;
 export type Alert = z.infer<typeof AlertSchema>;
 export type Control = z.infer<typeof ControlSchema>;
+export type TermData = z.infer<typeof TermDataSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
 export type DirListing = z.infer<typeof DirListingSchema>;
 export type CmdData = z.infer<typeof CmdDataSchema>;
 export type FileChunk = z.infer<typeof FileChunkSchema>;
 export type ItemFile = z.infer<typeof ItemFileSchema>;
-export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert | TermData;
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | Synced;
 /** The relay's own frames to a producer besides `cmd`. */
-export type RelayToProducer = { t: 'viewers'; count: number } | { t: 'sync' } | { t: 'open'; id: string; sessionId: string };
+export type RelayToProducer =
+  | { t: 'viewers'; count: number }
+  | { t: 'sync' }
+  | { t: 'open'; id: string; sessionId: string }
+  | { t: 'termOpen'; viewerId: string; paneId: string; cols?: number; rows?: number }
+  | { t: 'termClose'; viewerId: string; paneId: string }
+  | { t: 'termInput'; paneId: string; data: string }
+  | { t: 'termResize'; viewerId: string; paneId: string; cols: number; rows: number };
 export type Open = z.infer<typeof OpenSchema>;
+export type TermOpen = z.infer<typeof TermOpenSchema>;
+export type TermClose = z.infer<typeof TermCloseSchema>;
+export type TermInput = z.infer<typeof TermInputSchema>;
+export type TermResize = z.infer<typeof TermResizeSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
 export type Focus = z.infer<typeof FocusSchema>;
-export type ViewerMsg = Open | ViewerCmd | Focus;
+export type ViewerMsg = Open | TermOpen | TermClose | TermInput | TermResize | ViewerCmd | Focus;
 
 export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
@@ -328,6 +445,8 @@ export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'permission'; key: string; option: number }
   | { t: 'cmd'; id: string; sessionId: string; action: 'answer'; key: string; answers: Answer[] }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'spawn'; workspaceId: string; launcher: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'spawnSsh'; workspaceId: string; connectionId: string }
+  | { t: 'cmd'; id: string; sessionId: ''; action: 'sshReconnect'; paneId: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'close'; paneId: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsCreate'; name?: string; cwd?: string }
   | { t: 'cmd'; id: string; sessionId: ''; action: 'wsRename'; workspaceId: string; name: string }
@@ -352,6 +471,8 @@ export type ProducerState = {
   sessions: Session[];
   /** What `spawn` may start; absent: none. */
   launchers?: Launcher[];
+  /** Saved SSH connections `spawnSsh` may open; absent: none. */
+  sshConnections?: SshConnection[];
   /** Slash commands by session id. */
   commands?: Record<string, SlashCommand[]>;
   /** Earlier sessions `/resume` can open, by session id; only for sessions whose `commands` frame carried a list. */
@@ -360,11 +481,14 @@ export type ProducerState = {
   files?: true;
   /** The window takes attachments (`/api/upload`). */
   uploads?: true;
+  /** The window streams interactive SSH terminal panes. */
+  ssh?: true;
 };
 
 export type ToViewer =
   | { t: 'snapshot'; producers: ProducerState[] }
   | { t: 'backlog'; producerId: string; sessionId: string; items: Item[]; append?: boolean }
+  | { t: 'termData'; producerId: string; paneId: string; data: string; reset?: true; cols?: number; rows?: number }
   | { t: 'fwd'; producerId: string; msg: FwdMsg }
   | { t: 'offline'; producerId: string }
   // Not sent by this relay (it keeps no offline windows); older viewers still handle it.

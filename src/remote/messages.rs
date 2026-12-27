@@ -46,6 +46,79 @@ pub fn hello(device_id: &str, device_name: &str, env_id: &str, env_name: &str, c
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SshConnectionInfo {
+    pub id: String,
+    pub label: String,
+    pub address: String,
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SshPaneInfo {
+    pub id: String,
+    pub title: String,
+    pub address: Option<String>,
+    pub connection_id: Option<String>,
+    pub state: &'static str,
+    pub error: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+/// Annotate a `hello` frame with SSH terminal support and saved connections (display info only, never credentials).
+pub fn with_ssh(h: &mut Value, conns: &[SshConnectionInfo]) {
+    h["ssh"] = true.into();
+    if !conns.is_empty() {
+        let list: Vec<Value> = conns
+            .iter()
+            .take(200)
+            .map(|c| {
+                let mut o = json!({ "id": c.id, "label": c.label, "address": c.address });
+                if let Some(g) = c.group.as_deref().filter(|g| !g.is_empty()) {
+                    o["group"] = g.into();
+                }
+                o
+            })
+            .collect();
+        h["sshConnections"] = list.into();
+    }
+}
+
+/// A raw VT byte frame for an SSH terminal pane (`termData`).
+pub fn term_data(pane_id: &str, viewer_id: Option<&str>, reset: bool, cols: Option<u16>, rows: Option<u16>, bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    let mut f = json!({
+        "t": "termData",
+        "paneId": pane_id,
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+    });
+    if let Some(vid) = viewer_id {
+        f["viewerId"] = vid.into();
+    }
+    if reset {
+        f["reset"] = true.into();
+    }
+    if let Some(c) = cols {
+        f["cols"] = c.into();
+    }
+    if let Some(r) = rows {
+        f["rows"] = r.into();
+    }
+    f
+}
+
+/// Interactive terminal frame sent by the relay to the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermReq {
+    Open { viewer_id: String, pane_id: String, cols: Option<u16>, rows: Option<u16> },
+    Close { viewer_id: String, pane_id: String },
+    Input { pane_id: String, bytes: Vec<u8> },
+    Resize { viewer_id: String, pane_id: String, cols: u16, rows: u16 },
+    /// Producer disconnected: detach all remote terminal viewers and restore Mac pane sizes.
+    ResetAll,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaneInfo {
     pub id: String,
     pub title: String,
@@ -59,12 +132,12 @@ pub struct WorkspaceInfo {
     pub name: String,
     pub cwd: Option<String>,
     pub panes: Vec<PaneInfo>,
+    pub ssh_panes: Vec<SshPaneInfo>,
     /// The one the window shows.
     pub active: bool,
 }
 
-/// The full tree: every workspace of the window (`active: true` on the one it shows), only panes with agent
-/// sessions.
+/// The full tree: every workspace of the window (`active: true` on the one it shows), agent panes and SSH panes.
 pub fn tree(workspaces: &[WorkspaceInfo]) -> Value {
     let ws: Vec<Value> = workspaces
         .iter()
@@ -76,6 +149,30 @@ pub fn tree(workspaces: &[WorkspaceInfo]) -> Value {
                 .map(|p| json!({ "id": p.id, "title": p.title, "sessionIds": p.session_ids }))
                 .collect();
             let mut o = json!({ "id": w.id, "name": w.name, "panes": panes });
+            if !w.ssh_panes.is_empty() {
+                let ssh: Vec<Value> = w
+                    .ssh_panes
+                    .iter()
+                    .map(|p| {
+                        let mut sp = json!({ "id": p.id, "title": p.title, "state": p.state });
+                        if let Some(a) = &p.address {
+                            sp["address"] = a.as_str().into();
+                        }
+                        if let Some(cid) = &p.connection_id {
+                            sp["connectionId"] = cid.as_str().into();
+                        }
+                        if let Some(e) = &p.error {
+                            sp["error"] = cut(e, 1024).into();
+                        }
+                        if let (Some(c), Some(r)) = (p.cols, p.rows) {
+                            sp["cols"] = c.into();
+                            sp["rows"] = r.into();
+                        }
+                        sp
+                    })
+                    .collect();
+                o["sshPanes"] = ssh.into();
+            }
             if let Some(cwd) = &w.cwd {
                 o["cwd"] = cwd.as_str().into();
             }
@@ -612,7 +709,11 @@ pub enum Action {
     Answer { key: String, answers: Vec<Answer> },
     /// Open a terminal in a workspace and run one of the window's launchers there (no session).
     Spawn { workspace_id: String, launcher: String },
-    /// Close one of the window's agent panes (its terminal and what runs in it end; no session).
+    /// Open a new SSH terminal pane in a workspace for a saved connection (no session).
+    SpawnSsh { workspace_id: String, connection_id: String },
+    /// Connect or reconnect an SSH terminal pane (no session).
+    SshReconnect { pane_id: String },
+    /// Close one of the window's agent or SSH panes (its terminal and what runs in it end; no session).
     Close { pane_id: String },
     /// A new workspace at the end of the window's list, without switching to it (`cwd` canonical).
     WsCreate { name: Option<String>, cwd: Option<String> },
@@ -641,6 +742,8 @@ impl Action {
             Action::Permission { .. } => "permission",
             Action::Answer { .. } => "answer",
             Action::Spawn { .. } => "spawn",
+            Action::SpawnSsh { .. } => "spawnSsh",
+            Action::SshReconnect { .. } => "sshReconnect",
             Action::Close { .. } => "close",
             Action::WsCreate { .. } => "wsCreate",
             Action::WsRename { .. } => "wsRename",
@@ -685,6 +788,15 @@ pub fn parse_cmd_in(v: &Value, home: &std::path::Path) -> Result<Cmd, (Option<St
         let workspace_id = s("workspaceId").filter(|w| !w.is_empty()).ok_or((Some(id.clone()), "unknown_workspace"))?;
         let launcher = s("launcher").filter(|l| super::launch::valid(l)).ok_or((Some(id.clone()), "unknown_launcher"))?;
         return Ok(Cmd { id, session_id: String::new(), action: Action::Spawn { workspace_id, launcher } });
+    }
+    if s("action").as_deref() == Some("spawnSsh") {
+        let workspace_id = s("workspaceId").filter(|w| !w.is_empty()).ok_or((Some(id.clone()), "unknown_workspace"))?;
+        let connection_id = s("connectionId").filter(|c| !c.is_empty()).ok_or((Some(id.clone()), "unknown_connection"))?;
+        return Ok(Cmd { id, session_id: String::new(), action: Action::SpawnSsh { workspace_id, connection_id } });
+    }
+    if s("action").as_deref() == Some("sshReconnect") {
+        let pane_id = s("paneId").filter(|p| !p.is_empty()).ok_or((Some(id.clone()), "unknown_pane"))?;
+        return Ok(Cmd { id, session_id: String::new(), action: Action::SshReconnect { pane_id } });
     }
     if s("action").as_deref() == Some("close") {
         let pane_id = s("paneId").filter(|p| !p.is_empty()).ok_or((Some(id.clone()), "unknown_pane"))?;

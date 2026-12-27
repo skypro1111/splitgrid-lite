@@ -147,7 +147,7 @@ final class DebugScript {
     private func currentEnv(_ m: AppModel) -> EnvNode? {
         for r in m.path.reversed() {
             switch r {
-            case .window(let pid), .workspace(let pid, _): return m.env(pid)
+            case .window(let pid), .workspace(let pid, _), .ssh(let pid, _): return m.env(pid)
             case .session(let s): return m.env(s.producerId)
             }
         }

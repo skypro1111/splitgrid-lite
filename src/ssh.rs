@@ -216,6 +216,7 @@ async fn run(params: SshParams, check: HostKeyChecker, mut ends: RemoteEnds) -> 
         tokio::select! {
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    ends.tap.push(&data);
                     parser.advance(&mut *ends.term.lock(), &data);
                     if params.offer_password.is_some() {
                         match prompt.feed(&data) {

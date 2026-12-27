@@ -15,9 +15,9 @@ pub mod procinfo;
 pub mod view;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -100,12 +100,84 @@ pub enum RemoteCmd {
     Close,
 }
 
+/// Bounded raw VT byte buffer + live subscriber channel for streaming an SSH
+/// terminal to SplitGrid Remote without hopping through the GPUI UI thread.
+pub const SSH_TAP_CAP: usize = 256 * 1024;
+
+type TapTx = std::sync::mpsc::Sender<(String, Vec<u8>)>;
+
+#[derive(Default)]
+struct SshTapInner {
+    buf: VecDeque<u8>,
+    dropped: bool,
+    sink: Option<(String, TapTx)>,
+}
+
+#[derive(Default)]
+pub struct SshTap(Mutex<SshTapInner>);
+
+impl SshTap {
+    pub fn push(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if data.len() >= SSH_TAP_CAP {
+            inner.buf.clear();
+            inner.buf.extend(&data[data.len() - SSH_TAP_CAP..]);
+            inner.dropped = true;
+        } else {
+            let overflow = (inner.buf.len() + data.len()).saturating_sub(SSH_TAP_CAP);
+            if overflow > 0 {
+                inner.buf.drain(..overflow);
+                inner.dropped = true;
+            }
+            inner.buf.extend(data);
+        }
+        if let Some((pane_id, tx)) = &inner.sink
+            && tx.send((pane_id.clone(), data.to_vec())).is_err()
+        {
+            inner.sink = None;
+        }
+    }
+
+    /// Attach a live subscriber and atomically return the buffered history so no bytes are missed or duplicated.
+    pub fn attach(&self, pane_id: String, tx: std::sync::mpsc::Sender<(String, Vec<u8>)>) -> Vec<u8> {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sink = Some((pane_id, tx));
+        snapshot_of(&inner)
+    }
+
+    pub fn detach(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).sink = None;
+    }
+}
+
+fn snapshot_of(inner: &SshTapInner) -> Vec<u8> {
+    let mut out = Vec::with_capacity(inner.buf.len());
+    let (a, b) = inner.buf.as_slices();
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    if inner.dropped && !out.is_empty() {
+        // Skip a partial leading line/escape sequence when the ring buffer wrapped.
+        if let Some(pos) = out.iter().take(4096).position(|&b| b == b'\n') {
+            out.drain(..=pos);
+        } else {
+            // At least align to a UTF-8 char boundary.
+            let skip = out.iter().take(4).position(|&b| (b & 0xC0) != 0x80).unwrap_or(0);
+            out.drain(..skip);
+        }
+    }
+    out
+}
+
 /// What the SSH task needs to drive a terminal.
 pub struct RemoteEnds {
     pub term: Arc<FairMutex<Term<Listener>>>,
     pub events: Listener,
     pub commands: tokio::sync::mpsc::UnboundedReceiver<RemoteCmd>,
     pub size: GridSize,
+    pub tap: Arc<SshTap>,
 }
 
 enum Io {
@@ -178,6 +250,7 @@ pub struct Terminal {
     pub term: Arc<FairMutex<Term<Listener>>>,
     io: Io,
     size: GridSize,
+    tap: Option<Arc<SshTap>>,
 }
 
 impl Terminal {
@@ -206,7 +279,7 @@ impl Terminal {
         let sender = event_loop.channel();
         event_loop.spawn();
 
-        Ok((Self { term, io: Io::Local { sender, master }, size }, rx))
+        Ok((Self { term, io: Io::Local { sender, master }, size, tap: None }, rx))
     }
 
     /// A terminal whose bytes come from elsewhere (an SSH channel): the caller
@@ -216,8 +289,14 @@ impl Terminal {
         let listener = Listener::new(tx);
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size.term_size(), listener.clone())));
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let ends = RemoteEnds { term: term.clone(), events: listener, commands: cmd_rx, size };
-        (Self { term, io: Io::Remote(cmd_tx), size }, rx, ends)
+        let tap = Arc::new(SshTap::default());
+        let ends = RemoteEnds { term: term.clone(), events: listener, commands: cmd_rx, size, tap: tap.clone() };
+        (Self { term, io: Io::Remote(cmd_tx), size, tap: Some(tap) }, rx, ends)
+    }
+
+    /// Raw VT output tap for a remote (SSH) terminal.
+    pub fn ssh_tap(&self) -> Option<Arc<SshTap>> {
+        self.tap.clone()
     }
 
     /// Ask a remote session to type its saved password (it never leaves the session).
@@ -239,7 +318,7 @@ impl Terminal {
             (term, grid)
         })?;
         let (term, size) = attached;
-        Ok((Self { term, io: Io::Daemon(session), size }, rx))
+        Ok((Self { term, io: Io::Daemon(session), size, tap: None }, rx))
     }
 
     /// The persistent session behind this terminal, if any.

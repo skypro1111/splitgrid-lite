@@ -140,4 +140,24 @@ import Testing
         let perm = try obj(.command(id: "c", producerId: "p", sessionId: "s", body: .permission(key: "k", option: 2)))
         #expect(perm["option"] as? Int == 2)
     }
+
+    @Test func sshFramesEncodeAndDecode() throws {
+        let open = try obj(.termOpen(producerId: "p", paneId: "c-1", cols: 48, rows: 30))
+        #expect(open["t"] as? String == "termOpen" && open["paneId"] as? String == "c-1" && open["cols"] as? Int == 48 && open["rows"] as? Int == 30)
+        let close = try obj(.termClose(producerId: "p", paneId: "c-1"))
+        #expect(close["t"] as? String == "termClose" && close["paneId"] as? String == "c-1")
+        let input = try obj(.termInput(producerId: "p", paneId: "c-1", data: Data("ls\n".utf8)))
+        #expect(input["t"] as? String == "termInput" && input["data"] as? String == "bHMK")
+        let resize = try obj(.termResize(producerId: "p", paneId: "c-1", cols: 0, rows: 0))
+        #expect(resize["t"] as? String == "termResize" && resize["cols"] as? Int == 0 && resize["rows"] as? Int == 0)
+        let spawnSsh = try obj(.command(id: "s1", producerId: "p", sessionId: nil, body: .spawnSsh(workspaceId: "w1", connectionId: "conn-1")))
+        #expect(spawnSsh["action"] as? String == "spawnSsh" && spawnSsh["connectionId"] as? String == "conn-1" && spawnSsh["sessionId"] as? String == "")
+        let recon = try obj(.command(id: "s2", producerId: "p", sessionId: nil, body: .sshReconnect(paneId: "c-1")))
+        #expect(recon["action"] as? String == "sshReconnect" && recon["paneId"] as? String == "c-1")
+
+        let dataFrame = #"{"t":"termData","producerId":"d:e","paneId":"c-1","reset":true,"cols":80,"rows":24,"data":"aGVsbG8="}"#
+        #expect(ToViewer.decode(dataFrame) == .termData(producerId: "d:e", paneId: "c-1", data: Data("hello".utf8), reset: true, cols: 80, rows: 24))
+        let spawned = #"{"t":"cmdResult","id":"s1","ok":true,"data":{"paneId":"c-new"}}"#
+        #expect(ToViewer.decode(spawned) == .cmdResult(id: "s1", ok: true, error: nil, data: .pane(id: "c-new")))
+    }
 }

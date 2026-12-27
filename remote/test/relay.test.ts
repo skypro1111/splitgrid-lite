@@ -1267,3 +1267,70 @@ describe('alerts', () => {
   });
 });
 
+describe('ssh terminals', () => {
+  const PID = 'dev1:env1';
+  const CONNS = [{ id: 'conn-1', label: 'GPU box', address: 'root@gpu.local', group: 'ML' }];
+
+  function ready(control = true) {
+    const env = setup();
+    const p = connectProducer(env.relay);
+    p.send({ ...hello('dev1', 'env1', control), ssh: true, sshConnections: CONNS });
+    const v1 = connectViewer(env.relay);
+    const v2 = connectViewer(env.relay);
+    p.conn.take();
+    v1.conn.take();
+    v2.conn.take();
+    return { ...env, p, v1, v2 };
+  }
+
+  it('routes termOpen, targeted snapshot termData, live termData, termInput, termResize and termClose on disconnect', () => {
+    const { p, v1, v2 } = ready();
+    v1.send({ t: 'termOpen', producerId: PID, paneId: 'c-ssh1', cols: 48, rows: 30 });
+    expect(p.conn.take()).toEqual([{ t: 'termOpen', viewerId: 'v1', paneId: 'c-ssh1', cols: 48, rows: 30 }]);
+
+    // Targeted snapshot reaches only v1 (and strips viewerId).
+    p.send({ t: 'termData', paneId: 'c-ssh1', viewerId: 'v1', reset: true, cols: 48, rows: 30, data: 'aGVsbG8=' });
+    expect(v1.conn.take()).toEqual([{ t: 'termData', producerId: PID, paneId: 'c-ssh1', reset: true, cols: 48, rows: 30, data: 'aGVsbG8=' }]);
+    expect(v2.conn.take()).toEqual([]);
+
+    // Live output reaches only viewers with that pane open.
+    p.send({ t: 'termData', paneId: 'c-ssh1', data: 'd29ybGQ=' });
+    expect(v1.conn.take()).toEqual([{ t: 'termData', producerId: PID, paneId: 'c-ssh1', data: 'd29ybGQ=' }]);
+    expect(v2.conn.take()).toEqual([]);
+
+    // Input and resize (including 0×0 restore) forward while control is on.
+    v1.send({ t: 'termInput', producerId: PID, paneId: 'c-ssh1', data: 'bHMK' });
+    v1.send({ t: 'termResize', producerId: PID, paneId: 'c-ssh1', cols: 0, rows: 0 });
+    expect(p.conn.take()).toEqual([
+      { t: 'termInput', paneId: 'c-ssh1', data: 'bHMK' },
+      { t: 'termResize', viewerId: 'v1', paneId: 'c-ssh1', cols: 0, rows: 0 },
+    ]);
+
+    // Closing viewer socket automatically sends termClose so Lite restores Mac size.
+    v1.link.onClose();
+    expect(p.conn.take()).toContainEqual({ t: 'termClose', viewerId: 'v1', paneId: 'c-ssh1' });
+  });
+
+  it('blocks termInput, termResize and initial cols/rows when control is off', () => {
+    const { p, v1 } = ready(false);
+    v1.send({ t: 'termOpen', producerId: PID, paneId: 'c-ssh1', cols: 48, rows: 30 });
+    v1.send({ t: 'termInput', producerId: PID, paneId: 'c-ssh1', data: 'bHMK' });
+    v1.send({ t: 'termResize', producerId: PID, paneId: 'c-ssh1', cols: 50, rows: 25 });
+    expect(p.conn.take()).toEqual([{ t: 'termOpen', viewerId: 'v1', paneId: 'c-ssh1' }]);
+  });
+
+  it('gates spawnSsh and sshReconnect commands and passes paneId back', () => {
+    const { p, v1 } = ready(true);
+    v1.send({ t: 'cmd', id: 's1', producerId: PID, sessionId: '', action: 'spawnSsh', workspaceId: 'ws1', connectionId: 'conn-1' });
+    v1.send({ t: 'cmd', id: 's2', producerId: PID, sessionId: '', action: 'spawnSsh', workspaceId: 'ws1', connectionId: 'nope' });
+    v1.send({ t: 'cmd', id: 's3', producerId: PID, sessionId: '', action: 'sshReconnect', paneId: 'c-ssh1' });
+    expect(p.conn.take()).toEqual([
+      { t: 'cmd', id: 'r1', sessionId: '', action: 'spawnSsh', workspaceId: 'ws1', connectionId: 'conn-1' },
+      { t: 'cmd', id: 'r3', sessionId: '', action: 'sshReconnect', paneId: 'c-ssh1' },
+    ]);
+    expect(v1.conn.take()).toEqual([{ t: 'cmdResult', id: 's2', ok: false, error: 'unknown_connection' }]);
+    p.send({ t: 'cmdResult', id: 'r1', ok: true, data: { paneId: 'c-new' } });
+    expect(v1.conn.take()).toEqual([{ t: 'cmdResult', id: 's1', ok: true, data: { paneId: 'c-new' } }]);
+  });
+});
+

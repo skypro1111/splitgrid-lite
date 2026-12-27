@@ -28,23 +28,89 @@ public struct Pane: Sendable, Equatable, Codable, Identifiable {
     }
 }
 
+public struct SshPane: Sendable, Equatable, Codable, Identifiable {
+    public var id: String
+    public var title: String
+    public var address: String?
+    public var connectionId: String?
+    /// "connecting" | "connected" | "failed" | "closed" | "disconnected"
+    public var state: String
+    public var error: String?
+    public var cols: Int?
+    public var rows: Int?
+
+    public init(
+        id: String, title: String, address: String? = nil, connectionId: String? = nil, state: String = "disconnected",
+        error: String? = nil, cols: Int? = nil, rows: Int? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.address = address
+        self.connectionId = connectionId
+        self.state = state
+        self.error = error
+        self.cols = cols
+        self.rows = rows
+    }
+
+    enum CodingKeys: String, CodingKey { case id, title, address, connectionId, state, error, cols, rows }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = c.lenient(String.self, .title) ?? ""
+        address = c.lenient(String.self, .address)
+        connectionId = c.lenient(String.self, .connectionId)
+        state = c.lenient(String.self, .state) ?? "disconnected"
+        error = c.lenient(String.self, .error)
+        cols = c.lenient(Int.self, .cols)
+        rows = c.lenient(Int.self, .rows)
+    }
+}
+
+public struct SshConnection: Sendable, Equatable, Codable, Identifiable {
+    public var id: String
+    public var label: String
+    public var address: String
+    public var group: String?
+
+    public init(id: String, label: String, address: String, group: String? = nil) {
+        self.id = id
+        self.label = label
+        self.address = address
+        self.group = group
+    }
+
+    enum CodingKeys: String, CodingKey { case id, label, address, group }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.lenient(String.self, .label) ?? ""
+        address = c.lenient(String.self, .address) ?? ""
+        group = c.lenient(String.self, .group)
+    }
+}
+
 public struct Workspace: Sendable, Equatable, Codable, Identifiable {
     public var id: String
     public var name: String
     public var cwd: String?
     public var panes: [Pane]
+    public var sshPanes: [SshPane]
     /// The one the window shows. Anything but `true` reads as absent.
     public var active: Bool
 
-    public init(id: String, name: String, cwd: String? = nil, panes: [Pane], active: Bool = false) {
+    public init(id: String, name: String, cwd: String? = nil, panes: [Pane], sshPanes: [SshPane] = [], active: Bool = false) {
         self.id = id
         self.name = name
         self.cwd = cwd
         self.panes = panes
+        self.sshPanes = sshPanes
         self.active = active
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, cwd, panes, active }
+    enum CodingKeys: String, CodingKey { case id, name, cwd, panes, sshPanes, active }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -52,6 +118,7 @@ public struct Workspace: Sendable, Equatable, Codable, Identifiable {
         name = c.lenient(String.self, .name) ?? ""
         cwd = c.lenient(String.self, .cwd)
         panes = c.lossyList(Pane.self, .panes)
+        sshPanes = c.lossyList(SshPane.self, .sshPanes)
         active = c.lenient(Bool.self, .active) == true
     }
 
@@ -61,6 +128,7 @@ public struct Workspace: Sendable, Equatable, Codable, Identifiable {
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(cwd, forKey: .cwd)
         try c.encode(panes, forKey: .panes)
+        if !sshPanes.isEmpty { try c.encode(sshPanes, forKey: .sshPanes) }
         if active { try c.encode(true, forKey: .active) }
     }
 }
@@ -441,18 +509,27 @@ public struct DirListing: Sendable, Equatable, Codable {
 public enum CmdData: Sendable, Equatable {
     case listing(DirListing)
     case workspace(id: String)
+    case pane(id: String)
 
     public var listing: DirListing? {
         if case .listing(let l) = self { return l }
+        return nil
+    }
+
+    public var paneId: String? {
+        if case .pane(let id) = self { return id }
         return nil
     }
 }
 
 extension CmdData: Decodable {
     private struct WorkspaceRef: Decodable { let workspaceId: String }
+    private struct PaneRef: Decodable { let paneId: String }
     public init(from decoder: Decoder) throws {
         if let l = try? DirListing(from: decoder) {
             self = .listing(l)
+        } else if let p = try? PaneRef(from: decoder) {
+            self = .pane(id: p.paneId)
         } else {
             self = .workspace(id: try WorkspaceRef(from: decoder).workspaceId)
         }
@@ -467,16 +544,20 @@ public struct Hello: Sendable, Equatable {
     public var envName: String
     public var control: Bool
     public var launchers: [Launcher]?
+    /// Saved SSH connections `spawnSsh` may open.
+    public var sshConnections: [SshConnection]?
     /// The window lets viewers open the files items list.
     public var files: Bool
     /// The window takes attachments (`POST /api/upload`); false from an older Lite.
     public var uploads: Bool
+    /// The window streams interactive SSH terminal panes.
+    public var ssh: Bool
     /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when absent.
     public var v: Int?
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil,
-        files: Bool = false, uploads: Bool = false, v: Int? = nil
+        sshConnections: [SshConnection]? = nil, files: Bool = false, uploads: Bool = false, ssh: Bool = false, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -485,8 +566,10 @@ public struct Hello: Sendable, Equatable {
         self.envName = envName
         self.control = control
         self.launchers = launchers
+        self.sshConnections = sshConnections
         self.files = files
         self.uploads = uploads
+        self.ssh = ssh
         self.v = v
     }
 }
@@ -518,6 +601,8 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public var sessions: [Session]
     /// What `spawn` may start; nil: none.
     public var launchers: [Launcher]?
+    /// Saved SSH connections `spawnSsh` may open; nil: none.
+    public var sshConnections: [SshConnection]?
     /// Slash commands by session id.
     public var commands: [String: [SlashCommand]]?
     /// Earlier sessions `/resume` can open, by session id.
@@ -526,6 +611,8 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public var files: Bool = false
     /// The window takes attachments; the snapshot may leave it out (then the next hello brings it).
     public var uploads: Bool = false
+    /// The window streams interactive SSH terminal panes.
+    public var ssh: Bool = false
     /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when unknown (older relay).
     public var v: Int?
     public var id: String { producerId }
@@ -538,8 +625,8 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, online: Bool = true, control: Bool = true,
-        workspaces: [Workspace] = [], sessions: [Session] = [], launchers: [Launcher]? = nil, commands: [String: [SlashCommand]]? = nil,
-        resumable: [String: [Resumable]]? = nil, v: Int? = nil
+        workspaces: [Workspace] = [], sessions: [Session] = [], launchers: [Launcher]? = nil, sshConnections: [SshConnection]? = nil,
+        commands: [String: [SlashCommand]]? = nil, resumable: [String: [Resumable]]? = nil, ssh: Bool = false, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -551,13 +638,15 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         self.workspaces = workspaces
         self.sessions = sessions
         self.launchers = launchers
+        self.sshConnections = sshConnections
         self.commands = commands
         self.resumable = resumable
+        self.ssh = ssh
         self.v = v
     }
 
     enum CodingKeys: String, CodingKey {
-        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, commands, resumable, files, uploads, v
+        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, sshConnections, commands, resumable, files, uploads, ssh, v
     }
 
     public init(from decoder: Decoder) throws {
@@ -572,10 +661,12 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         workspaces = c.lossyList(Workspace.self, .workspaces)
         sessions = c.lossyList(Session.self, .sessions)
         launchers = c.lenient([Lossy<Launcher>].self, .launchers).map { $0.compactMap(\.value) }
+        sshConnections = c.lenient([Lossy<SshConnection>].self, .sshConnections).map { $0.compactMap(\.value) }
         commands = c.lenient([String: [Lossy<SlashCommand>]].self, .commands)?.mapValues { $0.compactMap(\.value) }
         resumable = c.lenient([String: [Lossy<Resumable>]].self, .resumable)?.mapValues { $0.compactMap(\.value) }
         files = c.lenient(Bool.self, .files) == true
         uploads = c.lenient(Bool.self, .uploads) == true
+        ssh = c.lenient(Bool.self, .ssh) == true
         v = c.lenient(Int.self, .v)
     }
 
@@ -592,10 +683,12 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         try c.encode(workspaces, forKey: .workspaces)
         try c.encode(sessions, forKey: .sessions)
         try c.encodeIfPresent(launchers, forKey: .launchers)
+        try c.encodeIfPresent(sshConnections, forKey: .sshConnections)
         try c.encodeIfPresent(commands, forKey: .commands)
         try c.encodeIfPresent(resumable, forKey: .resumable)
         if files { try c.encode(true, forKey: .files) }
         if uploads { try c.encode(true, forKey: .uploads) }
+        if ssh { try c.encode(true, forKey: .ssh) }
         try c.encodeIfPresent(v, forKey: .v)
     }
 }
@@ -605,6 +698,8 @@ public enum ToViewer: Sendable, Equatable {
     case snapshot([ProducerState])
     /// `append`: a big backlog is split; the first frame replaces, later ones append.
     case backlog(producerId: String, sessionId: String, items: [Item], append: Bool)
+    /// Raw VT bytes from an interactive SSH pane (`reset`: initial snapshot on `termOpen`).
+    case termData(producerId: String, paneId: String, data: Data, reset: Bool, cols: Int?, rows: Int?)
     case fwd(producerId: String, msg: FwdMsg)
     case offline(producerId: String)
     case removed(producerId: String)
@@ -613,8 +708,8 @@ public enum ToViewer: Sendable, Equatable {
 
 extension ToViewer {
     private enum K: String, CodingKey {
-        case t, producers, producerId, sessionId, items, append, msg, id, ok, error, data
-        case v, deviceId, deviceName, envId, envName, control, launchers, workspaces, session, reset, commands, resumable, files, uploads
+        case t, producers, producerId, sessionId, paneId, items, append, msg, id, ok, error, data, cols, rows
+        case v, deviceId, deviceName, envId, envName, control, launchers, sshConnections, workspaces, session, reset, commands, resumable, files, uploads, ssh
     }
 
     /// One frame from the relay; nil for an unknown `t`, an unknown forwarded message or a malformed frame.
@@ -635,6 +730,17 @@ extension ToViewer {
                 value = .backlog(
                     producerId: try c.decode(String.self, forKey: .producerId), sessionId: try c.decode(String.self, forKey: .sessionId),
                     items: c.lossyList(Item.self, .items), append: c.lenient(Bool.self, .append) == true)
+            case "termData":
+                let pid = try c.decode(String.self, forKey: .producerId)
+                let pane = try c.decode(String.self, forKey: .paneId)
+                let b64 = try c.decode(String.self, forKey: .data)
+                if let raw = Data(base64Encoded: b64) {
+                    value = .termData(
+                        producerId: pid, paneId: pane, data: raw, reset: c.lenient(Bool.self, .reset) == true,
+                        cols: c.lenient(Int.self, .cols), rows: c.lenient(Int.self, .rows))
+                } else {
+                    value = nil
+                }
             case "fwd":
                 let pid = try c.decode(String.self, forKey: .producerId)
                 value = try c.decode(FwdFrame.self, forKey: .msg).msg.map { .fwd(producerId: pid, msg: $0) }
@@ -664,8 +770,10 @@ extension ToViewer {
                         producerId: pid, deviceId: try c.decode(String.self, forKey: .deviceId),
                         deviceName: c.lenient(String.self, .deviceName) ?? "", envId: try c.decode(String.self, forKey: .envId),
                         envName: c.lenient(String.self, .envName) ?? "", control: c.lenient(Bool.self, .control) == true,
-                        launchers: c.strictListOrNil(Launcher.self, .launchers), files: c.lenient(Bool.self, .files) == true,
-                        uploads: c.lenient(Bool.self, .uploads) == true, v: c.lenient(Int.self, .v)))
+                        launchers: c.strictListOrNil(Launcher.self, .launchers),
+                        sshConnections: c.lenient([Lossy<SshConnection>].self, .sshConnections).map { $0.compactMap(\.value) },
+                        files: c.lenient(Bool.self, .files) == true, uploads: c.lenient(Bool.self, .uploads) == true,
+                        ssh: c.lenient(Bool.self, .ssh) == true, v: c.lenient(Int.self, .v)))
             case "tree":
                 msg = .tree(c.lossyList(Workspace.self, .workspaces))
             case "session":
@@ -704,7 +812,7 @@ public struct Answer: Sendable, Equatable, Codable {
 }
 
 public enum CmdAction: String, Sendable, Equatable, Codable, CaseIterable {
-    case prompt, interrupt, permission, answer, spawn, close, wsCreate, wsRename, wsFolder, wsClose, wsActivate, listDir
+    case prompt, interrupt, permission, answer, spawn, spawnSsh, sshReconnect, close, wsCreate, wsRename, wsFolder, wsClose, wsActivate, listDir
 }
 
 /// A command's body, without the ids.
@@ -714,6 +822,8 @@ public enum CmdBody: Sendable, Equatable {
     case permission(key: String, option: Int)
     case answer(key: String, answers: [Answer])
     case spawn(workspaceId: String, launcher: String)
+    case spawnSsh(workspaceId: String, connectionId: String)
+    case sshReconnect(paneId: String)
     case close(paneId: String)
     case wsCreate(name: String?, cwd: String?)
     case wsRename(workspaceId: String, name: String)
@@ -729,6 +839,8 @@ public enum CmdBody: Sendable, Equatable {
         case .permission: .permission
         case .answer: .answer
         case .spawn: .spawn
+        case .spawnSsh: .spawnSsh
+        case .sshReconnect: .sshReconnect
         case .close: .close
         case .wsCreate: .wsCreate
         case .wsRename: .wsRename
@@ -751,6 +863,10 @@ public enum CmdBody: Sendable, Equatable {
 /// Viewer → relay.
 public enum ViewerMsg: Sendable, Equatable {
     case open(producerId: String, sessionId: String)
+    case termOpen(producerId: String, paneId: String, cols: Int?, rows: Int?)
+    case termClose(producerId: String, paneId: String)
+    case termInput(producerId: String, paneId: String, data: Data)
+    case termResize(producerId: String, paneId: String, cols: Int, rows: Int)
     case cmd(id: String, producerId: String, sessionId: String, body: CmdBody)
     /// Whether the app is in front: the relay holds pushes back while it is (PROTOCOL.md, "Push").
     case focus(active: Bool)
@@ -773,10 +889,14 @@ public enum ViewerMsg: Sendable, Equatable {
         var answers: [Answer]?
         var workspaceId: String?
         var launcher: String?
+        var connectionId: String?
         var paneId: String?
         var name: String?
         var cwd: String?
         var path: String?
+        var data: String?
+        var cols: Int?
+        var rows: Int?
     }
 
     public func encoded() -> Data {
@@ -784,6 +904,14 @@ public enum ViewerMsg: Sendable, Equatable {
         switch self {
         case .open(let pid, let sid):
             wire = Wire(t: "open", producerId: pid, sessionId: sid)
+        case .termOpen(let pid, let pane, let cols, let rows):
+            wire = Wire(t: "termOpen", producerId: pid, paneId: pane, cols: cols, rows: rows)
+        case .termClose(let pid, let pane):
+            wire = Wire(t: "termClose", producerId: pid, paneId: pane)
+        case .termInput(let pid, let pane, let data):
+            wire = Wire(t: "termInput", producerId: pid, paneId: pane, data: data.base64EncodedString())
+        case .termResize(let pid, let pane, let cols, let rows):
+            wire = Wire(t: "termResize", producerId: pid, paneId: pane, cols: cols, rows: rows)
         case .focus(let active):
             wire = Wire(t: "focus", active: active)
         case .cmd(let id, let pid, let sid, let body):
@@ -800,6 +928,10 @@ public enum ViewerMsg: Sendable, Equatable {
             case .spawn(let ws, let launcher):
                 w.workspaceId = ws
                 w.launcher = launcher
+            case .spawnSsh(let ws, let conn):
+                w.workspaceId = ws
+                w.connectionId = conn
+            case .sshReconnect(let pane): w.paneId = pane
             case .close(let pane): w.paneId = pane
             case .wsCreate(let name, let cwd):
                 w.name = name

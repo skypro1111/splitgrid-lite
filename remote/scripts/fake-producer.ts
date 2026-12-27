@@ -314,7 +314,7 @@ class FakeWindow {
   onRelay(m: RelayCmd | RelayToProducer) {
     if (m.t === 'sync') return this.sendState();
     if (m.t === 'open') return this.sendBacklog(m.id, m.sessionId);
-    if (m.t === 'viewers') return;
+    if (m.t !== 'cmd') return;
     this.onCmd(m);
   }
 
@@ -577,6 +577,7 @@ class FakeWindow {
       this.onAnswered.get(s.id)?.(cmd);
       return;
     }
+    if (cmd.action !== 'prompt') return;
     const resume = /^\/resume\s+(\S+)\s*$/.exec(cmd.text);
     if (resume && this.resumable.has(s.id)) return void this.resume(s.id, cmd.text, resume[1]);
     // Claude Code's `/model <name>`: the command shows as a prompt and the session reports the new model.

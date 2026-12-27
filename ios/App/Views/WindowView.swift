@@ -3,11 +3,12 @@ import SwiftUI
 
 let pendingWord: [CmdAction: String] = [
     .wsCreate: "Creating…", .wsRename: "Renaming…", .wsFolder: "Setting the folder…", .wsClose: "Closing…",
-    .wsActivate: "Switching…", .listDir: "Listing…",
+    .wsActivate: "Switching…", .listDir: "Listing…", .spawnSsh: "Opening SSH…", .sshReconnect: "Reconnecting…",
 ]
 let failWord: [CmdAction: String] = [
     .wsCreate: "Couldn't create the workspace", .wsRename: "Couldn't rename", .wsFolder: "Couldn't set the folder",
     .wsClose: "Couldn't close the workspace", .wsActivate: "Couldn't switch to it", .listDir: "Couldn't list the folder",
+    .spawnSsh: "Couldn't open SSH", .sshReconnect: "Couldn't reconnect SSH",
 ]
 
 /// A workspace command's progress or error. Success shows as the tree changing.
@@ -50,7 +51,7 @@ struct WindowView: View {
         let manage = p.online && p.control
         let launchers = manage ? (p.launchers ?? []) : []
         let shown = env.workspaces.filter { w in
-            !w.panes.isEmpty || (w.real && (manage || !launchers.isEmpty)) || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil
+            !w.panes.isEmpty || !w.sshPanes.isEmpty || (w.real && (manage || !launchers.isEmpty)) || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil
         }
         return List {
             if !p.online || !p.control {
@@ -170,7 +171,7 @@ struct WorkspaceRow: View {
                 if let cwd = w.cwd {
                     Text(cwd).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                 }
-                Text(w.sessionCount == 0 ? "No agent sessions" : "\(w.sessionCount) \(w.sessionCount == 1 ? "session" : "sessions")")
+                Text(workspaceSummary(w))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -178,6 +179,13 @@ struct WorkspaceRow: View {
             WaitingBadge(n: w.waiting)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func workspaceSummary(_ w: WorkspaceNode) -> String {
+        var parts: [String] = []
+        if w.sessionCount > 0 { parts.append("\(w.sessionCount) \(w.sessionCount == 1 ? "session" : "sessions")") }
+        if !w.sshPanes.isEmpty { parts.append("\(w.sshPanes.count) SSH") }
+        return parts.isEmpty ? "No sessions or SSH" : parts.joined(separator: " · ")
     }
 }
 

@@ -42,7 +42,7 @@ use crate::model::store::RemoteSettings;
 use crate::secrets::SecretBox;
 use auth::AuthUser;
 use client::ToProducer;
-use messages::{Action, Cmd, PaneInfo, SessionInfo, WorkspaceInfo};
+use messages::{Action, Cmd, PaneInfo, SessionInfo, SshConnectionInfo, SshPaneInfo, TermReq, WorkspaceInfo};
 
 /// A container's content key: started from the web for an agent, so it closes when that agent exits.
 const CLOSE_WITH_AGENT: &str = "remoteCloseWithAgent";
@@ -77,6 +77,7 @@ pub enum Event {
     SignedOut { env: String },
     LoginFailed { env: String, error: String },
     Cmd { env: String, cmd: Cmd },
+    Term { env: String, req: TermReq },
 }
 
 impl Event {
@@ -87,7 +88,8 @@ impl Event {
             | Event::SignedIn { env, .. }
             | Event::SignedOut { env }
             | Event::LoginFailed { env, .. }
-            | Event::Cmd { env, .. } => env,
+            | Event::Cmd { env, .. }
+            | Event::Term { env, .. } => env,
         }
     }
 }
@@ -268,6 +270,8 @@ pub struct WindowRemote {
     typed: HashMap<String, String>,
     /// This Mac's id, read when streaming starts.
     device: String,
+    /// Open remote SSH terminal viewers: paneId → (viewerId → requested (cols, rows) or None for Mac width).
+    term_viewers: HashMap<String, HashMap<String, Option<(u16, u16)>>>,
     running: Option<Running>,
 }
 
@@ -379,6 +383,7 @@ impl AppView {
         let env_name = self.envs.iter().find(|e| e.id == self.env_id).map(|e| e.name.clone()).unwrap_or_else(|| self.env_id.clone());
         let control = self.remote.cfg.env(&self.env_id).control;
         let mut hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
+        messages::with_ssh(&mut hello, &self.remote_ssh_connections());
         if self.remote.cfg.env(&self.env_id).files {
             // The phone may open the media files the agents named (super::media); the producer checks it per chunk.
             hello["files"] = true.into();
@@ -546,8 +551,19 @@ impl AppView {
         }
     }
 
-    /// Every workspace of the window with its agent panes (newest session first), the shown one `active`.
-    fn remote_workspaces(&self, _cx: &Context<Self>) -> Vec<WorkspaceInfo> {
+    /// Saved SSH connections (display info only, never credentials) for `hello.sshConnections`.
+    fn remote_ssh_connections(&self) -> Vec<SshConnectionInfo> {
+        let store = self.connections.lock().unwrap();
+        store
+            .connections
+            .iter()
+            .map(|c| SshConnectionInfo { id: c.id.clone(), label: c.label.clone(), address: c.address(), group: c.group.clone() })
+            .collect()
+    }
+
+    /// Every workspace of the window with its agent panes (newest session first) and SSH panes, the shown one `active`.
+    fn remote_workspaces(&self, cx: &Context<Self>) -> Vec<WorkspaceInfo> {
+        let store = self.connections.lock().unwrap();
         self.state
             .workspaces
             .iter()
@@ -562,6 +578,56 @@ impl AppView {
                     .filter_map(|c| {
                         let ids = self.remote.pane_sessions.get(&c.id)?;
                         Some(PaneInfo { id: c.id.clone(), title: crate::agent::terminal_cmd::label_of(c, self.process_name(&c.id)), session_ids: ids.clone() })
+                    })
+                    .collect(),
+                ssh_panes: ws
+                    .containers
+                    .iter()
+                    .filter(|c| c.content.is_ssh_terminal())
+                    .map(|c| {
+                        let saved = c
+                            .content
+                            .connection_id
+                            .as_deref()
+                            .and_then(|cid| store.get(cid))
+                            .or_else(|| c.content.label.as_deref().and_then(|l| store.connections.iter().find(|s| s.label == l)));
+                        let title = c
+                            .content
+                            .custom_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .or_else(|| c.content.label.as_deref().map(str::trim).filter(|n| !n.is_empty()))
+                            .or_else(|| saved.map(|s| s.label.as_str()))
+                            .unwrap_or("SSH")
+                            .to_owned();
+                        let address = saved.map(|s| s.address());
+                        let (state, error, cols, rows) = if let Some(pane) = self.panes.get(&c.id) {
+                            let view = pane.view.read(cx);
+                            let (mc, mr) = view.mac_grid_dims();
+                            let (st, err) = match view.remote_status() {
+                                Some(crate::terminal::RemoteStatus::Connecting) => ("connecting", None),
+                                Some(crate::terminal::RemoteStatus::Connected) => ("connected", None),
+                                Some(crate::terminal::RemoteStatus::Failed(e)) => ("failed", Some(e.clone())),
+                                Some(crate::terminal::RemoteStatus::Closed { .. }) => ("closed", None),
+                                None => ("disconnected", None),
+                            };
+                            (st, err, Some(mc.clamp(10, 500) as u16), Some(mr.clamp(4, 200) as u16))
+                        } else if let Some(err) = self.ssh_errors.get(&c.id) {
+                            ("failed", Some(err.clone()), None, None)
+                        } else {
+                            ("disconnected", None, None, None)
+                        };
+                        SshPaneInfo {
+                            id: c.id.clone(),
+                            title,
+                            address,
+                            connection_id: c.content.connection_id.clone().or_else(|| saved.map(|s| s.id.clone())),
+                            state,
+                            error,
+                            cols,
+                            rows,
+                        }
                     })
                     .collect(),
             })
@@ -691,6 +757,7 @@ impl AppView {
         if self.remote.running.take().is_some() {
             log::info!("[remote] env={}: stopped streaming", self.remote.env);
         }
+        self.remote.term_viewers.clear();
         self.remote.status = ConnStatus::Off;
     }
 
@@ -722,9 +789,141 @@ impl AppView {
                 self.remote.login_error = Some(error);
             }
             Event::Cmd { cmd, .. } => self.remote_cmd(cmd, window, cx),
+            Event::Term { req, .. } => self.remote_term(req, window, cx),
         }
         self.remote_sync(cx);
         cx.notify();
+    }
+
+    /// Connect (or reconnect) an existing SSH container by id; returns Err when the container or its saved
+    /// connection cannot be found. Re-attaches any active remote viewers to the new tap.
+    fn connect_ssh_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let found = self
+            .state
+            .workspaces
+            .iter()
+            .find_map(|w| w.container(pane_id).filter(|c| c.content.is_ssh_terminal()).map(|c| (c.content.connection_id.clone(), c.content.label.clone(), w.zoom(pane_id))));
+        let Some((connection_id, label, zoom)) = found else {
+            return Err("unknown_pane");
+        };
+        let conn = {
+            let store = self.connections.lock().unwrap();
+            connection_id
+                .as_deref()
+                .and_then(|cid| store.get(cid).cloned())
+                .or_else(|| label.as_deref().and_then(|l| store.connections.iter().find(|c| c.label == l).cloned()))
+        };
+        let Some(conn) = conn else {
+            return Err("unknown_connection");
+        };
+        self.ssh_errors.remove(pane_id);
+        let spawned = crate::terminal::view::TerminalView::connect_ssh(self.ssh_params(&conn), self.host_key_checker_for(&conn));
+        self.add_pane(pane_id.to_owned(), spawned, zoom, window, cx);
+        self.set_password_offer(pane_id, &conn, cx);
+        // If remote viewers already have this pane open, attach them to the fresh tap and re-apply size override.
+        if let Some(viewers) = self.remote.term_viewers.get(pane_id).cloned()
+            && !viewers.is_empty()
+        {
+            self.apply_remote_term_size(pane_id, cx);
+            if let (Some(run), Some(pane)) = (&self.remote.running, self.panes.get(pane_id))
+                && let Some(tap) = pane.view.read(cx).ssh_tap()
+            {
+                let (c, r) = pane.view.read(cx).grid_dims();
+                for viewer_id in viewers.keys() {
+                    let _ = run.tx.send(ToProducer::TermAttach {
+                        pane_id: pane_id.to_owned(),
+                        viewer_id: viewer_id.clone(),
+                        tap: tap.clone(),
+                        cols: c.clamp(10, 500) as u16,
+                        rows: r.clamp(4, 200) as u16,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recompute and apply the effective remote PTY size override for `pane_id` (None restores Mac size).
+    fn apply_remote_term_size(&self, pane_id: &str, cx: &mut Context<Self>) {
+        let wanted = self.remote.term_viewers.get(pane_id).and_then(|vs| vs.values().flatten().copied().next());
+        if let Some(pane) = self.panes.get(pane_id) {
+            pane.view.update(cx, |v, cx| v.set_remote_size(wanted, cx));
+        }
+    }
+
+    /// Interactive SSH terminal stream control from the relay.
+    fn remote_term(&mut self, req: TermReq, window: &mut Window, cx: &mut Context<Self>) {
+        let control = self.remote.cfg.env(&self.env_id).control;
+        let is_ssh = |this: &Self, pane_id: &str| {
+            this.state.workspaces.iter().any(|w| w.container(pane_id).is_some_and(|c| c.content.is_ssh_terminal()))
+        };
+        match req {
+            TermReq::Open { viewer_id, pane_id, cols, rows } => {
+                if !is_ssh(self, &pane_id) {
+                    return;
+                }
+                // Lazily connect an SSH pane from an unvisited workspace when opened from the phone.
+                if !self.panes.contains_key(&pane_id) && !self.ssh_errors.contains_key(&pane_id) {
+                    let _ = self.connect_ssh_pane(&pane_id, window, cx);
+                }
+                let size = if control { cols.zip(rows) } else { None };
+                self.remote.term_viewers.entry(pane_id.clone()).or_default().insert(viewer_id.clone(), size);
+                self.apply_remote_term_size(&pane_id, cx);
+                if let (Some(run), Some(pane)) = (&self.remote.running, self.panes.get(&pane_id))
+                    && let Some(tap) = pane.view.read(cx).ssh_tap()
+                {
+                    let (c, r) = pane.view.read(cx).grid_dims();
+                    let _ = run.tx.send(ToProducer::TermAttach {
+                        pane_id,
+                        viewer_id,
+                        tap,
+                        cols: c.clamp(10, 500) as u16,
+                        rows: r.clamp(4, 200) as u16,
+                    });
+                }
+            }
+            TermReq::Close { viewer_id, pane_id } => {
+                let empty = if let Some(vs) = self.remote.term_viewers.get_mut(&pane_id) {
+                    vs.remove(&viewer_id);
+                    vs.is_empty()
+                } else {
+                    true
+                };
+                if empty {
+                    self.remote.term_viewers.remove(&pane_id);
+                    if let Some(run) = &self.remote.running {
+                        let _ = run.tx.send(ToProducer::TermDetach { pane_id: pane_id.clone() });
+                    }
+                }
+                self.apply_remote_term_size(&pane_id, cx);
+            }
+            TermReq::Input { pane_id, bytes } => {
+                if !control || !is_ssh(self, &pane_id) {
+                    return;
+                }
+                if let Some(pane) = self.panes.get(&pane_id) {
+                    pane.view.update(cx, |v, _| v.write_input(bytes));
+                }
+            }
+            TermReq::Resize { viewer_id, pane_id, cols, rows } => {
+                if !control || !is_ssh(self, &pane_id) {
+                    return;
+                }
+                let size = if cols == 0 || rows == 0 { None } else { Some((cols, rows)) };
+                if let Some(vs) = self.remote.term_viewers.get_mut(&pane_id) {
+                    vs.insert(viewer_id, size);
+                }
+                self.apply_remote_term_size(&pane_id, cx);
+            }
+            TermReq::ResetAll => {
+                let panes: Vec<String> = self.remote.term_viewers.drain().map(|(p, _)| p).collect();
+                for p in panes {
+                    if let Some(pane) = self.panes.get(&p) {
+                        pane.view.update(cx, |v, cx| v.set_remote_size(None, cx));
+                    }
+                }
+            }
+        }
     }
 
     /// A command from the web: gated, then typed into the session's pane; always answered. A `permission` or
@@ -739,12 +938,28 @@ impl AppView {
             let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
             return;
         }
+        if let Action::SpawnSsh { workspace_id, connection_id } = &cmd.action {
+            let result = self.remote_spawn_ssh(control, workspace_id, connection_id, window, cx);
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result_data(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
+        if let Action::SshReconnect { pane_id } = &cmd.action {
+            let result = if !control { Err("control_disabled") } else { self.connect_ssh_pane(pane_id, window, cx) };
+            let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
+            self.remote_sync(cx);
+            return;
+        }
         if let Action::Close { pane_id } = &cmd.action {
-            // Only a pane the web is shown (one with an agent session), never any other of the window's.
-            let listed = self.remote.pane_sessions.contains_key(pane_id) && self.state.workspaces.iter().any(|w| w.container(pane_id).is_some());
+            // Only a pane the phone is shown (an agent pane or an SSH pane), never any other of the window's.
+            let is_ssh = self.state.workspaces.iter().any(|w| w.container(pane_id).is_some_and(|c| c.content.is_ssh_terminal()));
+            let listed = (self.remote.pane_sessions.contains_key(pane_id) || is_ssh)
+                && self.state.workspaces.iter().any(|w| w.container(pane_id).is_some());
             let result = messages::gate_close(control, listed);
             if result.is_ok() {
                 log::info!("[remote] env={}: closing {pane_id}", self.env_id);
+                self.remote.term_viewers.remove(pane_id);
+                let _ = tx.send(ToProducer::TermDetach { pane_id: pane_id.clone() });
                 self.close_pane(pane_id, cx);
             }
             let _ = tx.send(ToProducer::CmdResult(messages::cmd_result(&cmd.id, result)));
@@ -780,6 +995,8 @@ impl AppView {
                 }
             }
             Action::Spawn { .. }
+            | Action::SpawnSsh { .. }
+            | Action::SshReconnect { .. }
             | Action::Close { .. }
             | Action::WsCreate { .. }
             | Action::WsRename { .. }
@@ -933,6 +1150,37 @@ impl AppView {
         log::info!("[remote] env={}: spawn {launcher} in {id} (workspace {workspace_id})", self.env_id);
         self.remote_type_launcher(id, launcher.to_owned(), cx);
         Ok(())
+    }
+
+    /// `spawnSsh`: open a new SSH terminal pane in `workspace_id` for saved connection `connection_id`,
+    /// connect immediately, and return `{ "paneId": id }`.
+    fn remote_spawn_ssh(&mut self, control: bool, workspace_id: &str, connection_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, &'static str> {
+        if !control {
+            return Err("control_disabled");
+        }
+        let Some(ws_ix) = self.state.workspaces.iter().position(|w| w.id == workspace_id) else {
+            return Err("unknown_workspace");
+        };
+        let Some(conn) = self.connections.lock().unwrap().get(connection_id).cloned() else {
+            return Err("unknown_connection");
+        };
+        let id = crate::model::workspace::new_id("c");
+        let content = crate::model::workspace::ContainerContent::ssh_terminal(&conn.id, &conn.label);
+        let bounds = self.pane_bounds.borrow();
+        let direction = |target: &str| match bounds.get(target) {
+            Some(b) if b.size.height > b.size.width => crate::model::layout::Direction::Vertical,
+            _ => crate::model::layout::Direction::Horizontal,
+        };
+        let ws = &mut self.state.workspaces[ws_ix];
+        ws.add_beside_focused(crate::model::workspace::Container { id: id.clone(), content }, direction);
+        ws.record_connection_use(&conn.id);
+        drop(bounds);
+        let spawned = crate::terminal::view::TerminalView::connect_ssh(self.ssh_params(&conn), self.host_key_checker_for(&conn));
+        self.add_pane(id.clone(), spawned, None, window, cx);
+        self.set_password_offer(&id, &conn, cx);
+        self.changed(cx);
+        log::info!("[remote] env={}: spawnSsh {} in {id} (workspace {workspace_id})", self.env_id, conn.label);
+        Ok(serde_json::json!({ "paneId": id }))
     }
 
     /// Type `launcher` and Enter into a new pane once its shell is ready: its screen shows something (the prompt)

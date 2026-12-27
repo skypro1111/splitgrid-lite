@@ -37,9 +37,10 @@ fn hello_tree_and_session_shapes() {
                 PaneInfo { id: "c1".into(), title: "claude".into(), session_ids: vec!["s2".into(), "s1".into()] },
                 PaneInfo { id: "c2".into(), title: "zsh".into(), session_ids: vec![] },
             ],
+            ssh_panes: vec![],
             active: false,
         },
-        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![], active: true },
+        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![], ssh_panes: vec![], active: true },
     ];
     assert_eq!(
         tree(&ws),
@@ -572,7 +573,7 @@ fn canon(p: &std::path::Path) -> String {
 
 #[test]
 fn tree_marks_only_the_active_workspace() {
-    let w = |id: &str, active| WorkspaceInfo { id: id.into(), name: id.into(), cwd: None, panes: vec![], active };
+    let w = |id: &str, active| WorkspaceInfo { id: id.into(), name: id.into(), cwd: None, panes: vec![], ssh_panes: vec![], active };
     let t = tree(&[w("a", false), w("b", true)]);
     assert!(t["workspaces"][0].get("active").is_none(), "left out when false");
     assert_eq!(t["workspaces"][1]["active"], true);
@@ -746,4 +747,55 @@ fn upload_chunks_are_checked_before_they_are_stored() {
     let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
     assert_eq!(parse_upload(&chunk("up-12345", "bin", UPLOAD_MAX, 0, &b64(UPLOAD_CHUNK_MAX))).unwrap().data.len(), UPLOAD_CHUNK_MAX);
     assert_eq!(parse_upload(&chunk("up-12345", "bin", UPLOAD_MAX, 0, &b64(UPLOAD_CHUNK_MAX + 1))), Err("bad_upload"), "over a chunk");
+}
+
+#[test]
+fn ssh_hello_tree_and_commands() {
+    let mut h = hello("d", "Mac", "e", "Main", true, &[]);
+    with_ssh(
+        &mut h,
+        &[SshConnectionInfo { id: "conn-1".into(), label: "GPU".into(), address: "root@gpu:2222".into(), group: Some("ML".into()) }],
+    );
+    assert_eq!(h["ssh"], true);
+    assert_eq!(h["sshConnections"], json!([{ "id": "conn-1", "label": "GPU", "address": "root@gpu:2222", "group": "ML" }]));
+
+    let ws = vec![WorkspaceInfo {
+        id: "w1".into(),
+        name: "Train".into(),
+        cwd: None,
+        panes: vec![],
+        ssh_panes: vec![SshPaneInfo {
+            id: "c-ssh".into(),
+            title: "GPU".into(),
+            address: Some("root@gpu:2222".into()),
+            connection_id: Some("conn-1".into()),
+            state: "connected",
+            error: None,
+            cols: Some(120),
+            rows: Some(40),
+        }],
+        active: true,
+    }];
+    let t = tree(&ws);
+    assert_eq!(t["workspaces"][0]["sshPanes"][0]["id"], "c-ssh");
+    assert_eq!(t["workspaces"][0]["sshPanes"][0]["cols"], 120);
+
+    let spawn = parse_cmd_in(&json!({ "id": "1", "sessionId": "", "action": "spawnSsh", "workspaceId": "w1", "connectionId": "conn-1" }), std::path::Path::new("/h")).unwrap();
+    assert_eq!(spawn.action, Action::SpawnSsh { workspace_id: "w1".into(), connection_id: "conn-1".into() });
+    let recon = parse_cmd_in(&json!({ "id": "2", "sessionId": "", "action": "sshReconnect", "paneId": "c-ssh" }), std::path::Path::new("/h")).unwrap();
+    assert_eq!(recon.action, Action::SshReconnect { pane_id: "c-ssh".into() });
+}
+
+#[test]
+fn ssh_tap_buffers_and_streams_without_gaps() {
+    let tap = crate::terminal::SshTap::default();
+    tap.push(b"hello\r\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let snap = tap.attach("c-ssh".into(), tx);
+    assert_eq!(snap, b"hello\r\n");
+    tap.push(b"world");
+    assert_eq!(rx.try_recv().unwrap(), ("c-ssh".into(), b"world".to_vec()));
+    tap.detach();
+    tap.push(b"ignored");
+    assert!(rx.try_recv().is_err());
 }

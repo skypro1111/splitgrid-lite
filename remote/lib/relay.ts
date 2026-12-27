@@ -234,6 +234,9 @@ export class ViewerLink {
   closed = false;
   readonly cmdTimes: number[] = [];
   readonly listDirTimes: number[] = [];
+  readonly termInputTimes: number[] = [];
+  /** SSH panes this viewer currently has open (`producerId\npaneId`). */
+  readonly openTerms = new Set<string>();
   /** Until when the app said it is in front (0: it isn't, or never said). */
   focusUntil = 0;
   /** When it opened sessions of v1 windows, for their rate limit. */
@@ -244,6 +247,7 @@ export class ViewerLink {
     private readonly relay: Relay,
     readonly room: Room,
     readonly conn: Conn,
+    readonly id: string,
   ) {}
   onMessage(raw: string) {
     if (!this.closed) this.relay.viewerMessage(this, raw);
@@ -279,6 +283,7 @@ export class Relay {
   private readonly legacyWindows: number;
   private readonly legacyOpenRate: { count: number; windowMs: number };
   private readonly maxViewerBuffered: number;
+  private nextViewerSeq = 0;
 
   constructor(opts: RelayOptions = {}) {
     this.now = opts.now ?? Date.now;
@@ -321,7 +326,7 @@ export class Relay {
 
   connectViewer(userId: string, conn: Conn): ViewerLink {
     const room = this.room(userId);
-    const v = new ViewerLink(this, room, conn);
+    const v = new ViewerLink(this, room, conn, `v${++this.nextViewerSeq}`);
     room.viewers.add(v);
     // The online windows only, without their state: each sends it again for this viewer (`sync`), as `fwd` frames.
     this.sendTo(v, { t: 'snapshot', producers: [...room.producers.values()].map(producerState) });
@@ -431,6 +436,8 @@ export class Relay {
         return this.fwd(room, pid, msg);
       case 'backlog':
         return this.backlogFrame(room, pid, msg);
+      case 'termData':
+        return this.termDataFrame(room, pid, msg);
       case 'alert':
         return this.maybeAlert(room, rec, msg);
       case 'cmdResult':
@@ -545,6 +552,22 @@ export class Relay {
     }
   }
 
+  /** A frame of raw VT bytes from an SSH pane: forwarded only to viewers that currently have it open. */
+  private termDataFrame(room: Room, producerId: string, msg: import('./protocol').TermData) {
+    const key = `${producerId}\n${msg.paneId}`;
+    const out: ToViewer = { t: 'termData', producerId, paneId: msg.paneId, data: msg.data };
+    if (msg.reset) out.reset = true;
+    if (msg.cols !== undefined) out.cols = msg.cols;
+    if (msg.rows !== undefined) out.rows = msg.rows;
+    const raw = JSON.stringify(out);
+    for (const v of room.viewers) {
+      if (msg.viewerId !== undefined && v.id !== msg.viewerId) continue;
+      if (!v.openTerms.has(key)) continue;
+      if (!msg.reset && (v.conn.buffered?.() ?? 0) > this.maxViewerBuffered) continue;
+      this.sendRaw(v, raw);
+    }
+  }
+
   /** A frame of the window's answer to an `open`: to the viewer that asked, re-split to the viewer's frame budget. */
   private backlogFrame(room: Room, producerId: string, msg: Backlog) {
     const o = room.opens.get(msg.id);
@@ -638,6 +661,10 @@ export class Relay {
     for (const pull of room.activePulls) if (pull.producerId === producerId) this.endPull(room, pull, 503, error);
     for (const up of room.activeUploads) if (up.producerId === producerId) this.endUpload(room, up, 503, 'offline');
     for (const [oid, o] of room.opens) if (o.producerId === producerId) room.opens.delete(oid);
+    const termPrefix = `${producerId}\n`;
+    for (const v of room.viewers) {
+      for (const k of [...v.openTerms]) if (k.startsWith(termPrefix)) v.openTerms.delete(k);
+    }
     for (const [cid, p] of room.pending) {
       if (p.producerId !== producerId) continue;
       room.pending.delete(cid);
@@ -675,6 +702,43 @@ export class Relay {
       const id = this.newId();
       room.opens.set(id, { viewer: v, producerId: msg.producerId, sessionId: msg.sessionId, first: true, deadline: this.now() + this.cmdTimeoutMs });
       this.toProducer(rec.link, { t: 'open', id, sessionId: msg.sessionId });
+      return;
+    }
+    if (msg.t === 'termOpen') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.ssh !== true) return;
+      v.openTerms.add(`${msg.producerId}\n${msg.paneId}`);
+      const out: RelayToProducer = { t: 'termOpen', viewerId: v.id, paneId: msg.paneId };
+      if (rec.control && msg.cols !== undefined && msg.rows !== undefined) {
+        out.cols = msg.cols;
+        out.rows = msg.rows;
+      }
+      this.toProducer(rec.link, out);
+      return;
+    }
+    if (msg.t === 'termClose') {
+      const key = `${msg.producerId}\n${msg.paneId}`;
+      v.openTerms.delete(key);
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.ssh !== true) return;
+      this.toProducer(rec.link, { t: 'termClose', viewerId: v.id, paneId: msg.paneId });
+      return;
+    }
+    if (msg.t === 'termInput') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.ssh !== true || !rec.control) return;
+      const now = this.now();
+      while (v.termInputTimes.length && now - v.termInputTimes[0] >= 10_000) v.termInputTimes.shift();
+      if (v.termInputTimes.length >= 600) return;
+      v.termInputTimes.push(now);
+      this.toProducer(rec.link, { t: 'termInput', paneId: msg.paneId, data: msg.data });
+      return;
+    }
+    if (msg.t === 'termResize') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.ssh !== true || !rec.control) return;
+      if (!v.openTerms.has(`${msg.producerId}\n${msg.paneId}`)) return;
+      this.toProducer(rec.link, { t: 'termResize', viewerId: v.id, paneId: msg.paneId, cols: msg.cols, rows: msg.rows });
       return;
     }
     this.viewerCmd(v, msg);
@@ -728,10 +792,24 @@ export class Relay {
       if (!workspaceId || (st && !st.workspaces.some((w) => w.id === workspaceId))) return fail('unknown_workspace');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawn', workspaceId, launcher });
     }
-    if (msg.action === 'close') {
-      // Not tied to a session: only a pane of the window's tree (one with agent sessions), which Lite checks.
+    if (msg.action === 'spawnSsh') {
+      if (rec.hello.ssh !== true) return fail('ssh_unsupported');
+      const connectionId = msg.connectionId ?? '';
+      if (!rec.hello.sshConnections?.some((c) => c.id === connectionId)) return fail('unknown_connection');
+      const workspaceId = msg.workspaceId ?? '';
+      if (!workspaceId || (st && !st.workspaces.some((w) => w.id === workspaceId))) return fail('unknown_workspace');
+      return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'spawnSsh', workspaceId, connectionId });
+    }
+    if (msg.action === 'sshReconnect') {
+      if (rec.hello.ssh !== true) return fail('ssh_unsupported');
       const paneId = msg.paneId ?? '';
-      if (!paneId || (st && !st.workspaces.some((w) => w.panes.some((p) => p.id === paneId)))) return fail('unknown_pane');
+      if (!paneId) return fail('unknown_pane');
+      return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'sshReconnect', paneId });
+    }
+    if (msg.action === 'close') {
+      // Not tied to a session: only a pane of the window's tree (agent or SSH), which Lite checks.
+      const paneId = msg.paneId ?? '';
+      if (!paneId || (st && !st.workspaces.some((w) => w.panes.some((p) => p.id === paneId) || w.sshPanes?.some((p) => p.id === paneId)))) return fail('unknown_pane');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
     }
     // Workspace management and folder listing: not tied to a session either. Only the fields of the action go on;
@@ -828,6 +906,17 @@ export class Relay {
     room.viewers.delete(v);
     for (const [cid, p] of room.pending) if (p.viewer === v) room.pending.delete(cid);
     for (const [oid, o] of room.opens) if (o.viewer === v) room.opens.delete(oid);
+    for (const key of v.openTerms) {
+      const nl = key.indexOf('\n');
+      if (nl === -1) continue;
+      const pid = key.slice(0, nl);
+      const paneId = key.slice(nl + 1);
+      const rec = room.producers.get(pid);
+      if (rec && !rec.legacy && rec.hello.ssh === true) {
+        this.toProducer(rec.link, { t: 'termClose', viewerId: v.id, paneId });
+      }
+    }
+    v.openTerms.clear();
     this.viewersChanged(room, false);
   }
 
@@ -1091,7 +1180,9 @@ function producerState(rec: ProducerRec): ProducerState {
     sessions: [],
   };
   if (h.launchers) out.launchers = h.launchers;
+  if (h.sshConnections) out.sshConnections = h.sshConnections;
   if (h.files) out.files = true;
   if (h.uploads) out.uploads = true;
+  if (h.ssh) out.ssh = true;
   return out;
 }
