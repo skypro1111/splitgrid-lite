@@ -36,6 +36,11 @@ struct MarkdownText: View {
                 Text(t).font(.callout.monospaced()).padding(10)
             }
             .background(.background.tertiary, in: RoundedRectangle(cornerRadius: 8))
+        case .math(let t):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(t).font(.callout.monospaced()).padding(.horizontal, 12).padding(.vertical, 8)
+            }
+            .background(.background.tertiary, in: RoundedRectangle(cornerRadius: 8))
         case .table(let rows):
             ScrollView(.horizontal, showsIndicators: false) {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {

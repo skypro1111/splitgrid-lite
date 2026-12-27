@@ -12,6 +12,8 @@ public enum MDBlock: Sendable, Equatable {
     case listItem(marker: String, text: String, depth: Int)
     case quote(String)
     case code(lang: String?, text: String)
+    /// Display LaTeX math (`$$...$$` or `\[...\]`), rendered to Unicode math.
+    case math(String)
     /// A GFM table, its cells by row (the separator row dropped).
     case table([[String]])
     case rule
@@ -54,6 +56,60 @@ public enum Markdown {
                 }
                 out.append(.code(lang: lang.isEmpty ? nil : lang, text: body.joined(separator: "\n")))
                 i += 1
+                continue
+            }
+            // Display math block: `$$...$$` (single or multi-line) or `\[...\]`.
+            if trimmed.hasPrefix("$$") {
+                flushPara()
+                flushQuote()
+                let rest = String(trimmed.dropFirst(2))
+                if rest.hasSuffix("$$") && rest.count >= 2 {
+                    let expr = String(rest.dropLast(2))
+                    out.append(.math(MathText.render(expr)))
+                    i += 1
+                    continue
+                }
+                var body: [String] = []
+                if !rest.isEmpty { body.append(rest) }
+                i += 1
+                while i < lines.count {
+                    let cur = lines[i].trimmingCharacters(in: .whitespaces)
+                    if cur.hasSuffix("$$") {
+                        let before = String(cur.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !before.isEmpty { body.append(before) }
+                        i += 1
+                        break
+                    }
+                    body.append(lines[i])
+                    i += 1
+                }
+                out.append(.math(MathText.render(body.joined(separator: "\n"))))
+                continue
+            }
+            if trimmed.hasPrefix("\\[") {
+                flushPara()
+                flushQuote()
+                let rest = String(trimmed.dropFirst(2))
+                if rest.hasSuffix("\\]") && rest.count >= 2 {
+                    out.append(.math(MathText.render(String(rest.dropLast(2)))))
+                    i += 1
+                    continue
+                }
+                var body: [String] = []
+                if !rest.isEmpty { body.append(rest) }
+                i += 1
+                while i < lines.count {
+                    let cur = lines[i].trimmingCharacters(in: .whitespaces)
+                    if cur.hasSuffix("\\]") {
+                        let before = String(cur.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !before.isEmpty { body.append(before) }
+                        i += 1
+                        break
+                    }
+                    body.append(lines[i])
+                    i += 1
+                }
+                out.append(.math(MathText.render(body.joined(separator: "\n"))))
                 continue
             }
             if trimmed.isEmpty {
@@ -171,9 +227,9 @@ public enum Markdown {
         return r.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    /// Inline markdown (emphasis, code, links) as an attributed string; whitespace and line breaks kept.
+    /// Inline markdown (emphasis, code, links, inline LaTeX math) as an attributed string; whitespace and line breaks kept.
     public static func inline(_ text: String) -> AttributedString {
-        let source = imagesAsLinks(text)
+        let source = MathText.replaceInlineForMarkdown(imagesAsLinks(text))
         let opts = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)
         var s = (try? AttributedString(markdown: source, options: opts)) ?? AttributedString(text)

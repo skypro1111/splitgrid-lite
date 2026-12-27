@@ -84,4 +84,17 @@ import Testing
     @Test func rawHtmlStaysText() {
         #expect(String(Markdown.inline("<b>hi</b>").characters) == "<b>hi</b>")
     }
+
+    @Test func latexMathRendersCleanlyWithoutTouchingCurrencyOrCode() {
+        #expect(String(Markdown.inline("вектор ($\\Delta h_L$) і топ-$k$ та $\\Delta W$").characters) == "вектор (Δh_L) і топ-k та ΔW")
+        #expect(String(Markdown.inline("формула $\\alpha \\cdot x^2 + \\beta_i \\approx \\frac{a}{b}$").characters) == "формула α · x² + βᵢ ≈ a/b")
+        #expect(String(Markdown.inline("простір $\\mathbb{R}^{d \\times k}$ і $\\|x\\|_2$").characters) == "простір ℝ^(d × k) і ‖x‖₂")
+        #expect(String(Markdown.inline("inline \\(\\nabla L\\) too").characters) == "inline ∇L too")
+        // Currency and code spans stay untouched.
+        #expect(String(Markdown.inline("Costs $5 to $10 per month").characters) == "Costs $5 to $10 per month")
+        #expect(String(Markdown.inline("run `$PATH` and `$HOME`").characters) == "run $PATH and $HOME")
+        // Display math block.
+        #expect(Markdown.blocks("$$\n\\Delta W = A \\cdot B^T\n$$") == [.math("ΔW = A · Bᵀ")])
+        #expect(Markdown.blocks("$$\\sum_{i=1}^{n} x_i$$") == [.math("∑ᵢ₌₁ⁿ xᵢ")])
+    }
 }
