@@ -455,6 +455,7 @@ fn run_timer(shared: &Shared) {
 }
 
 /// Blocks until the process has exited, without reaping it, so a concurrent kill can never hit a recycled pid.
+#[cfg(unix)]
 fn wait_for_exit(pid: u32) -> io::Result<()> {
     loop {
         // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
@@ -467,6 +468,37 @@ fn wait_for_exit(pid: u32) -> io::Result<()> {
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
+        }
+    }
+}
+
+/// Blocks until the Windows process has exited without closing `Child`'s handle.
+#[cfg(windows)]
+fn wait_for_exit(pid: u32) -> io::Result<()> {
+    use std::ffi::c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    // SAFETY: standard Win32 process synchronization wait on our child PID; handle is always closed.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = WaitForSingleObject(handle, INFINITE);
+        let err = if rc == WAIT_FAILED { Some(io::Error::last_os_error()) } else { None };
+        CloseHandle(handle);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 }

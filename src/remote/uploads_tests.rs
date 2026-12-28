@@ -1,5 +1,6 @@
 // Uploads stored in a temp data dir. Synthetic data only.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -10,6 +11,7 @@ fn up(id: &str, ext: &str, size: u64, offset: u64, data: &[u8]) -> Upload {
     Upload { upload_id: id.into(), ext: ext.into(), size, offset, data: data.to_vec() }
 }
 
+#[cfg(unix)]
 fn mode(p: &Path) -> u32 {
     std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
 }
@@ -37,6 +39,7 @@ fn an_upload_is_stored_chunk_by_chunk() {
     let b = name.as_bytes();
     assert!(b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit) && b[8] == b'-' && b[15] == b'-', "{name}");
     assert!(name.ends_with(".png"));
+    #[cfg(unix)]
     assert_eq!((mode(&path), mode(path.parent().unwrap()), mode(&data.path().join("remote-uploads"))), (0o600, 0o700, 0o700));
 
     // An empty file is one empty chunk; a second upload in the same second gets its own name.
@@ -46,6 +49,7 @@ fn an_upload_is_stored_chunk_by_chunk() {
     assert_eq!(std::fs::read(empty["path"].as_str().unwrap()).unwrap(), b"");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_left_loose_is_tightened() {
     let data = tempfile::tempdir().unwrap();
@@ -102,6 +106,7 @@ fn a_session_id_must_be_a_plain_name() {
     assert!(!data.path().join("remote-uploads").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn links_in_the_folder_are_never_followed() {
     let data = tempfile::tempdir().unwrap();
@@ -205,6 +210,7 @@ fn old_files_are_pruned() {
     std::fs::write(root.join("s1/new.png"), b"new").unwrap();
     std::fs::write(root.join("s2/old.png"), b"old").unwrap();
     std::fs::write(outside.path().join("keep.png"), b"not ours").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
     age(&root.join("s1/old.png"), old);
     age(&root.join("s2/old.png"), old);

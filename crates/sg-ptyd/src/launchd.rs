@@ -10,6 +10,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -27,9 +28,15 @@ pub fn jobs_dir(data_dir: &Path) -> PathBuf {
     crate::paths::root(data_dir).join("jobs")
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: getuid cannot fail.
     unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn uid() -> u32 {
+    0
 }
 
 pub fn domain() -> String {
@@ -57,8 +64,14 @@ pub fn plist(label: &str, args: &[String], workdir: &Path) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
 fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
     Command::new("/bin/launchctl").args(args).stdin(Stdio::null()).output()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launchctl(_args: &[&str]) -> io::Result<std::process::Output> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "launchd is macOS-only"))
 }
 
 /// Whether `label` is loaded in the GUI domain.
@@ -74,12 +87,15 @@ pub fn remove(label: &str) {
 
 /// Unload `label` without waiting: for a job removing itself as it exits.
 pub fn remove_detached(label: &str) {
+    #[cfg(target_os = "macos")]
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("{}/{label}", domain())])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    #[cfg(not(target_os = "macos"))]
+    let _ = label;
 }
 
 /// How long to wait for a replaced job's old process to be gone, and how often to look.

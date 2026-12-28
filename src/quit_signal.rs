@@ -11,17 +11,24 @@
 //! every shell, the PTY daemon and plugins would start with SIGINT and SIGTERM blocked; caught
 //! signals go back to their default on exec. Both pipe ends are close-on-exec.
 
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{self, Read as _};
+#[cfg(unix)]
 use std::os::fd::FromRawFd as _;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 
+#[cfg(unix)]
 use futures::StreamExt as _;
 use gpui_kit::App;
 
 /// The pipe's write end, for the handler (-1: not installed).
+#[cfg(unix)]
 static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     let fd = WRITE_FD.load(Ordering::Relaxed);
     if fd < 0 {
@@ -39,6 +46,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 }
 
 /// Catch `signals` into a new pipe; returns its read end, one byte (the signal number) per signal.
+#[cfg(unix)]
 fn install(signals: &[libc::c_int]) -> io::Result<File> {
     let mut fds = [0; 2];
     // SAFETY: plain libc calls on descriptors this function owns.
@@ -76,7 +84,14 @@ fn action(n: usize) -> Action {
     if n <= 1 { Action::Quit } else { Action::Die }
 }
 
+/// Quit gracefully on SIGTERM/SIGINT (macOS) or console ctrl events (Windows).
+#[cfg(windows)]
+pub fn listen(cx: &mut App) {
+    crate::platform::listen_quit_signal(cx);
+}
+
 /// Quit gracefully on SIGTERM and SIGINT (call once, from the gpui app's startup).
+#[cfg(unix)]
 pub fn listen(cx: &mut App) {
     let mut pipe = match install(&[libc::SIGTERM, libc::SIGINT]) {
         Ok(p) => p,
@@ -117,8 +132,7 @@ pub fn listen(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, action, install};
-    use std::io::Read as _;
+    use super::{Action, action};
 
     #[test]
     fn second_signal_dies() {
@@ -127,8 +141,11 @@ mod tests {
         assert_eq!(action(5), Action::Die);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_caught_signal_arrives_on_the_pipe() {
+        use super::install;
+        use std::io::Read as _;
         // SIGUSR2, not SIGTERM: the test harness's own process must not be told to quit.
         let mut pipe = install(&[libc::SIGUSR2]).expect("install");
         // SAFETY: raising a signal this process now catches.

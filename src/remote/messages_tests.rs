@@ -649,6 +649,7 @@ fn parses_workspace_commands() {
     assert_eq!(parse_cmd_in(&json!({ "id": "k", "action": "wsClose", "workspaceId": "w" }), h).unwrap().session_id, "");
 }
 
+#[cfg(unix)]
 #[test]
 fn list_dir_lists_visible_subdirectories() {
     let tmp = tempfile::tempdir().unwrap();

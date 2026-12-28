@@ -15,6 +15,8 @@
 
 pub mod client;
 pub mod daemon;
+#[cfg(windows)]
+mod daemon_win;
 pub mod launchd;
 pub mod lock;
 pub mod meta;

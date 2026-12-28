@@ -1,10 +1,12 @@
-//! Which program runs in a terminal right now, and where (macOS).
+//! Which program runs in a terminal right now, and where.
 //!
-//! The PTY's foreground process group is the job the user sees (`claude`,
-//! `vim`, or the shell itself at its prompt); its leader's name and working
-//! directory label the pane, as the Electron app's pane headers do.
+//! On macOS, the PTY's foreground process group is queried via `tcgetpgrp` +
+//! `sysctl(KERN_PROCARGS2)` + `proc_pidinfo`. On Windows, Toolhelp32 walks the
+//! process tree under the ConPTY shell PID (skipping `conhost`/`OpenConsole`).
 
+#[cfg(unix)]
 use std::ffi::CStr;
+#[cfg(unix)]
 use std::os::fd::RawFd;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +29,8 @@ pub struct TreeEntry {
     pub rss_bytes: u64,
 }
 
-/// The shell `root` and everything below it, depth-first, from `ps`.
+/// The shell `root` and everything below it, depth-first.
+#[cfg(unix)]
 pub fn tree(root: i32) -> Vec<TreeEntry> {
     let Ok(out) = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,%cpu=,rss=,command="]).output() else {
         return Vec::new();
@@ -35,6 +38,25 @@ pub fn tree(root: i32) -> Vec<TreeEntry> {
     tree_from_ps(&String::from_utf8_lossy(&out.stdout), root)
 }
 
+#[cfg(windows)]
+pub fn tree(root: i32) -> Vec<TreeEntry> {
+    let rows: Vec<TreeEntry> = crate::platform::snapshot_processes()
+        .into_iter()
+        .map(|r| TreeEntry { pid: r.pid, ppid: r.ppid, depth: 0, command: r.image_path, cpu_percent: 0., rss_bytes: r.rss_bytes })
+        .collect();
+    fn walk(rows: &[TreeEntry], pid: i32, depth: usize, out: &mut Vec<TreeEntry>) {
+        let Some(me) = rows.iter().find(|r| r.pid == pid) else { return };
+        out.push(TreeEntry { depth, ..me.clone() });
+        for child in rows.iter().filter(|r| r.ppid == pid && r.pid != pid) {
+            walk(rows, child.pid, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&rows, root, 0, &mut out);
+    out
+}
+
+#[cfg(any(unix, test))]
 fn tree_from_ps(ps: &str, root: i32) -> Vec<TreeEntry> {
     let rows: Vec<TreeEntry> = ps
         .lines()
@@ -60,6 +82,7 @@ fn tree_from_ps(ps: &str, root: i32) -> Vec<TreeEntry> {
     out
 }
 
+#[cfg(unix)]
 pub fn foreground(master: RawFd) -> Option<Process> {
     // SAFETY: plain syscalls on an fd we own; buffers sized as the API asks.
     let pgid = unsafe { libc::tcgetpgrp(master) };
@@ -68,6 +91,34 @@ pub fn foreground(master: RawFd) -> Option<Process> {
     }
     let name = argv(pgid).map(|a| label(&a)).filter(|n| !n.is_empty()).or_else(|| name(pgid))?;
     Some(Process { pid: pgid, name, cwd: cwd(pgid) })
+}
+
+#[cfg(windows)]
+pub fn foreground_pid(shell_pid: i32) -> Option<Process> {
+    if shell_pid <= 0 {
+        return None;
+    }
+    let rows = crate::platform::snapshot_processes();
+    fn walk(rows: &[crate::platform::WinProcRow], pid: i32, depth: usize, best: &mut Option<(usize, i32, String)>) {
+        if let Some(me) = rows.iter().find(|r| r.pid == pid) {
+            let lower = me.exe.to_ascii_lowercase();
+            let helper = matches!(lower.as_str(), "conhost.exe" | "openconsole.exe");
+            if !helper && best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
+                *best = Some((depth, me.pid, me.image_path.clone()));
+            }
+        }
+        for child in rows.iter().filter(|r| r.ppid == pid && r.pid != pid) {
+            walk(rows, child.pid, depth + 1, best);
+        }
+    }
+    let mut best = None;
+    walk(&rows, shell_pid, 0, &mut best);
+    let (_, pid, image) = best?;
+    let name = label(std::slice::from_ref(&image));
+    if name.is_empty() {
+        return None;
+    }
+    Some(Process { pid, name, cwd: None })
 }
 
 /// Agent CLIs recognised anywhere in the command line (SplitGrid's AGENT_COMMANDS).
@@ -84,13 +135,14 @@ pub fn label(argv: &[String]) -> String {
     }
     let base = |p: &str| -> String {
         let p = p.trim_start_matches('-');
-        p.rsplit('/').next().unwrap_or(p).trim_end_matches(':').to_owned()
+        let b = p.rsplit(['/', '\\']).next().unwrap_or(p).trim_end_matches(':');
+        b.strip_suffix(".exe").or_else(|| b.strip_suffix(".EXE")).unwrap_or(b).to_owned()
     };
     let Some(first) = argv.first() else { return String::new() };
     let exe = base(first);
     if INTERPRETERS.iter().any(|i| i.eq_ignore_ascii_case(&exe))
         && let Some(script) = argv[1..].iter().find(|a| !a.starts_with('-')) {
-            let b = script.rsplit('/').next().unwrap_or(script);
+            let b = script.rsplit(['/', '\\']).next().unwrap_or(script);
             let b = [".js", ".mjs", ".cjs", ".ts", ".py", ".rb"].iter().fold(b, |b, ext| b.strip_suffix(ext).unwrap_or(b));
             if !b.is_empty() {
                 return b.to_owned();
@@ -101,6 +153,7 @@ pub fn label(argv: &[String]) -> String {
 
 /// The process's argv, from `sysctl(KERN_PROCARGS2)`: argc, the exec path,
 /// padding, then the arguments, NUL-separated.
+#[cfg(unix)]
 fn argv(pid: i32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
@@ -116,6 +169,7 @@ fn argv(pid: i32) -> Option<Vec<String>> {
     parse_procargs(&buf)
 }
 
+#[cfg(any(unix, test))]
 fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
     let rest = &buf[4..];
@@ -132,12 +186,14 @@ fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     (!args.is_empty()).then_some(args)
 }
 
+#[cfg(unix)]
 fn name(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
 }
 
+#[cfg(unix)]
 fn cwd(pid: i32) -> Option<String> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
@@ -184,6 +240,7 @@ mod tests {
         assert_eq!(parse_procargs(&buf), Some(v(&["-zsh", "-l"])));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_our_own_process() {
         let me = std::process::id() as i32;

@@ -1339,6 +1339,7 @@ impl SftpPane {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_table_row(&self, kind: SideKind, ix: usize, show_size: bool, show_mod: bool, show_mode: bool, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let side = self.side_ref(kind);
         let Some(e) = side.entries.get(ix) else {

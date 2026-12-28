@@ -50,6 +50,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -249,6 +250,7 @@ fn read_stdin(input: File, tx: Sender<HostMsg>, host: Host) {
 }
 
 /// Private duplicates of fds 0 and 1 (close-on-exec), then fd 1 → stderr and fd 0 → /dev/null.
+#[cfg(unix)]
 fn take_stdio() -> io::Result<(File, File)> {
     io::stdout().lock().flush()?;
     let out = io::stdout().as_fd().try_clone_to_owned()?;
@@ -259,6 +261,7 @@ fn take_stdio() -> io::Result<(File, File)> {
     Ok((File::from(input), File::from(out)))
 }
 
+#[cfg(unix)]
 fn redirect(from: RawFd, to: RawFd) -> io::Result<()> {
     loop {
         // SAFETY: dup2 on descriptors we own (0, 1, 2 and an open /dev/null); no Rust object owns `to` exclusively.
@@ -270,4 +273,72 @@ fn redirect(from: RawFd, to: RawFd) -> io::Result<()> {
             return Err(err);
         }
     }
+}
+
+/// Windows equivalent: duplicate STD_INPUT_HANDLE and STD_OUTPUT_HANDLE into private non-inheritable handles,
+/// then redirect STD_OUTPUT_HANDLE → STD_ERROR_HANDLE and STD_INPUT_HANDLE → NUL.
+#[cfg(windows)]
+fn take_stdio() -> io::Result<(File, File)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+        fn DuplicateHandle(
+            src_proc: *mut c_void,
+            src: *mut c_void,
+            dst_proc: *mut c_void,
+            dst: *mut *mut c_void,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+    }
+
+    fn dup_private(src: *mut c_void) -> io::Result<OwnedHandle> {
+        if src.is_null() || src == INVALID_HANDLE_VALUE {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "invalid standard handle"));
+        }
+        let mut out: *mut c_void = std::ptr::null_mut();
+        // SAFETY: duplicating a valid std handle into our own process as a private non-inheritable handle.
+        let ok = unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, src, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `out` is a freshly duplicated handle owned by us.
+        Ok(unsafe { OwnedHandle::from_raw_handle(out) })
+    }
+
+    io::stdout().lock().flush()?;
+    // SAFETY: GetStdHandle only reads the process's current std handles.
+    let (raw_in, raw_out, raw_err) = unsafe { (GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)) };
+    let input = dup_private(raw_in)?;
+    let out = dup_private(raw_out)?;
+    if !raw_err.is_null() && raw_err != INVALID_HANDLE_VALUE {
+        // SAFETY: redirect process stdout handle to stderr so stray writes don't corrupt the protocol.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, raw_err);
+        }
+    }
+    if let Ok(null) = File::open("NUL") {
+        let null_dup = dup_private(null.as_raw_handle())?;
+        // SAFETY: redirect process stdin handle to NUL (leaking the handle intentionally for process lifetime).
+        unsafe {
+            SetStdHandle(STD_INPUT_HANDLE, null_dup.as_raw_handle());
+        }
+        std::mem::forget(null_dup);
+    }
+    Ok((File::from(input), File::from(out)))
 }

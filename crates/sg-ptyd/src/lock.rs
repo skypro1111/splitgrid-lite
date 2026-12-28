@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
 
@@ -16,10 +17,27 @@ pub fn try_lock(path: &Path) -> io::Result<Option<InstanceLock>> {
         std::fs::create_dir_all(dir)?;
     }
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    // SAFETY: flock on an fd we own.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = io::Error::last_os_error();
-        return if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(e) };
+    #[cfg(unix)]
+    {
+        // SAFETY: flock on an fd we own.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(e) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+        use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+        use windows::Win32::System::IO::OVERLAPPED;
+        let mut ov = OVERLAPPED::default();
+        // SAFETY: LockFileEx on the file handle we own.
+        let res = unsafe { LockFileEx(HANDLE(file.as_raw_handle()), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, Some(0), u32::MAX, u32::MAX, &mut ov) };
+        if res.is_err() {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION.0 as i32) { Ok(None) } else { Err(e) };
+        }
     }
     Ok(Some(InstanceLock { _file: file }))
 }

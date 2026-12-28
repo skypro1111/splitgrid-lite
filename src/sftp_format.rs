@@ -32,13 +32,10 @@ pub fn mtime(mtime_secs: u64, now_secs: u64) -> String {
 }
 
 fn local_date(secs: u64) -> String {
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r fills `tm` from a valid time_t.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return String::new();
-    }
-    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+    use chrono::{DateTime, Local};
+    DateTime::from_timestamp(secs as i64, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
 
 /// "drwxr-xr-x": 'l' for a symlink, 'd' for a directory, then the low nine bits.

@@ -101,6 +101,7 @@ pub fn resolve(color: Color, colors: &Colors) -> Rgb {
 
 /// The colour to paint, theme alpha included. `bold` brightens the eight
 /// normal colours, as xterm's `drawBoldTextInBrightColors` does.
+#[cfg(test)]
 pub fn paint(color: Color, colors: &Colors, bold: bool) -> Hsla {
     let color = match color {
         Color::Named(n) if bold && (n as usize) < 8 => Color::Indexed(n as u8 + 8),

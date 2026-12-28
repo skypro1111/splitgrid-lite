@@ -14,7 +14,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, Weak};
+#[cfg(unix)]
+use std::sync::Once;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::HISTORY_EMBED_DIM;
-use crate::util::{CancelToken, Cancelled, lower_priority, path_str, signal, write_atomic};
+#[cfg(unix)]
+use crate::util::kill_pid;
+use crate::util::{CancelToken, Cancelled, lower_priority, path_str, terminate_pid, write_atomic};
 
 // ─── Pinned manifest ─────────────────────────────────────────────────────────
 // llama.cpp b11960 (commit 8642541b2), validated by the embeddinggemma-2 spike.
@@ -670,20 +674,24 @@ fn random_hex(bytes: usize) -> String {
 /// app never leaves a 300 MB orphan behind.
 static LIVE_PIDS: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(Default::default);
 
+#[cfg(unix)]
 extern "C" fn kill_live_servers() {
     if let Ok(pids) = LIVE_PIDS.try_lock() {
         for &pid in pids.iter() {
-            signal(pid, libc::SIGKILL);
+            kill_pid(pid);
         }
     }
 }
 
 fn track_pid(pid: u32) {
-    static ONCE: Once = Once::new();
-    // SAFETY: registering a plain extern "C" fn with no captured state.
-    ONCE.call_once(|| unsafe {
-        libc::atexit(kill_live_servers);
-    });
+    #[cfg(unix)]
+    {
+        static ONCE: Once = Once::new();
+        // SAFETY: registering a plain extern "C" fn with no captured state.
+        ONCE.call_once(|| unsafe {
+            libc::atexit(kill_live_servers);
+        });
+    }
     LIVE_PIDS.lock().unwrap().push(pid);
 }
 
@@ -695,6 +703,7 @@ fn untrack_pid(pid: u32) {
 /// quit), and macOS has no parent-death signal: a tiny shell watchdog kills
 /// the server once this process is gone, and leaves on its own when the
 /// server stops first. Costs one sleeping `sh` per running server.
+#[cfg(unix)]
 fn watch_parent(server: u32) {
     let script = r#"while kill -0 "$1" 2>/dev/null; do kill -0 "$2" 2>/dev/null || exit 0; sleep 1; done; kill -9 "$2" 2>/dev/null"#;
     let spawned = Command::new("/bin/sh")
@@ -711,11 +720,14 @@ fn watch_parent(server: u32) {
     }
 }
 
+#[cfg(not(unix))]
+fn watch_parent(_server: u32) {}
+
 /// SIGTERM, then SIGKILL after 3 s.
 fn kill_child(mut child: Child) {
     let pid = child.id();
     if !matches!(child.try_wait(), Ok(Some(_))) {
-        signal(pid, libc::SIGTERM);
+        terminate_pid(pid);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match child.try_wait() {
@@ -1084,6 +1096,7 @@ impl EmbeddingRuntime {
                 bail!("{lib} missing from {archive_name}");
             }
         }
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&server_src, std::fs::Permissions::from_mode(0o755))?;

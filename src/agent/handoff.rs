@@ -150,21 +150,11 @@ fn write_handoff(
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    crate::platform::create_private_dir(dir)
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+    crate::platform::write_private_in_place(path, text.as_bytes()).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 impl crate::app::AppView {
@@ -270,6 +260,7 @@ mod tests {
 
     const CONV: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
 
+    #[cfg(unix)]
     fn fake_claude(dir: &Path, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("claude");
@@ -278,6 +269,7 @@ mod tests {
         exe
     }
 
+    #[cfg(unix)]
     fn transcript(home: &Path, lines: &[serde_json::Value]) {
         let logs = home.join(".gemini/antigravity-cli/brain").join(CONV).join(".system_generated/logs");
         std::fs::create_dir_all(&logs).unwrap();
@@ -285,6 +277,7 @@ mod tests {
         std::fs::write(logs.join("transcript_full.jsonl"), text).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_writes_the_log_and_the_hand_over_privately() {
         use std::os::unix::fs::PermissionsExt;
@@ -310,6 +303,7 @@ mod tests {
         assert_eq!((mode(&dir), mode(&handoff), mode(&dir.join("transcript.md"))), (0o700, 0o600, 0o600));
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_explains_what_is_missing() {
         let home = tempfile::tempdir().unwrap();
@@ -341,6 +335,7 @@ mod tests {
         assert!(line.starts_with("ggg -i 'We are continuing work started in a Claude Code session. Read the hand-over /d/handoff.md"), "{line}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_from_claude_reads_the_session_transcript() {
         let projects = tempfile::tempdir().unwrap();

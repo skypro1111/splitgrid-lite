@@ -11,6 +11,7 @@
 //! macOS and `~/Library/Application Support/SplitGrid/…` already uses half.
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -46,23 +47,47 @@ pub fn socket_path(sessions_dir: &Path, container_id: &str) -> PathBuf {
     sessions_dir.join(socket_name(container_id))
 }
 
+/// The Windows Named Pipe path for a session marker file (`\\.\pipe\splitgrid-ptyd-<hash>`).
+pub fn pipe_name(socket: &Path) -> String {
+    let stem = socket.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "default".into());
+    format!(r"\\.\pipe\splitgrid-ptyd-{stem}")
+}
+
 pub fn check_len(socket: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     if socket.as_os_str().len() > SUN_PATH_MAX {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("socket path too long ({} bytes): {}", socket.as_os_str().len(), socket.display())));
+    }
+    #[cfg(not(unix))]
+    {
+        let pipe = pipe_name(socket);
+        if pipe.len() > 256 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("pipe name too long ({} bytes): {pipe}", pipe.len())));
+        }
     }
     Ok(())
 }
 
 /// Create `dir` (and parents) and make it 0700 and ours; refuse a directory
-/// another user owns.
+/// another user owns (or a symlink on Windows).
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let meta = std::fs::metadata(dir)?;
-    if meta.uid() != crate::sys::euid() {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is owned by uid {}", dir.display(), meta.uid())));
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(dir)?;
+        if meta.uid() != crate::sys::euid() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is owned by uid {}", dir.display(), meta.uid())));
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a real directory", dir.display())));
+        }
     }
     Ok(())
 }
@@ -93,13 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn pipe_names_use_session_hash() {
+        let p = socket_path(Path::new("/tmp/s"), "container-1");
+        let pipe = pipe_name(&p);
+        assert!(pipe.starts_with(r"\\.\pipe\splitgrid-ptyd-"));
+        assert_eq!(pipe.len(), r"\\.\pipe\splitgrid-ptyd-".len() + 16);
+    }
+
+    #[test]
     fn private_dir_is_0700() {
         let t = tempfile::tempdir().unwrap();
         let d = t.path().join("a/b");
         ensure_private_dir(&d).unwrap();
-        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ensure_private_dir(&d).unwrap();
-        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_private_dir(&d).unwrap();
+            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        }
     }
 }

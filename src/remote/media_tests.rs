@@ -62,9 +62,12 @@ fn resolves_only_existing_allowed_files() {
     assert_eq!(resolve("dir.png", Some(&cwd), &home), None, "a folder");
     assert_eq!(resolve("missing.png", Some(&cwd), &home), None);
     // A link with an allowed name to a file of another kind is judged by where it leads.
-    let secret = touch(&cwd.join("secret.txt"), b"key");
-    std::os::unix::fs::symlink(&secret, cwd.join("innocent.png")).unwrap();
-    assert_eq!(resolve("innocent.png", Some(&cwd), &home), None);
+    #[cfg(unix)]
+    {
+        let secret = touch(&cwd.join("secret.txt"), b"key");
+        std::os::unix::fs::symlink(&secret, cwd.join("innocent.png")).unwrap();
+        assert_eq!(resolve("innocent.png", Some(&cwd), &home), None);
+    }
 }
 
 #[test]
@@ -109,9 +112,12 @@ fn chunks_of_listed_files_only() {
     assert_eq!(read_chunk(&other.to_string_lossy(), 0, &known), Err("unknown_file"));
 
     // Swapped for a link after it was listed: refused.
-    std::fs::remove_file(&file).unwrap();
-    std::os::unix::fs::symlink(&other, &file).unwrap();
-    assert_eq!(read_chunk(&path, 0, &known), Err("unknown_file"));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        assert_eq!(read_chunk(&path, 0, &known), Err("unknown_file"));
+    }
 }
 
 #[test]

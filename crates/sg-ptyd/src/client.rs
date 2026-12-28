@@ -1,13 +1,28 @@
 //! A blocking client for one session daemon.
 
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::meta::{Meta, SessionInfo};
 use crate::proto::{self, Decoder, Size, kind};
+
+#[cfg(unix)]
+pub type Stream = UnixStream;
+#[cfg(windows)]
+pub type Stream = crate::sys::PipeStream;
+
+#[cfg(unix)]
+pub type MasterHandle = OwnedFd;
+#[cfg(windows)]
+pub type MasterHandle = ();
+
+/// POSIX SIGINT number (also handled on Windows by writing Ctrl-C `0x03` to ConPTY).
+const SIGINT_NUM: i32 = 2;
 
 /// The daemon answered the hello with an error (an incompatible protocol).
 pub fn is_incompatible(e: &io::Error) -> bool {
@@ -20,11 +35,13 @@ pub fn is_gone(e: &io::Error) -> bool {
 }
 
 pub struct Conn {
-    stream: UnixStream,
+    stream: Stream,
     dec: Decoder,
     read_buf: Vec<u8>,
     /// True until `attach()` receives the PTY master fd; afterwards plain `read(2)` suffices.
+    #[cfg(unix)]
     expect_fds: bool,
+    #[cfg(unix)]
     fds: Vec<OwnedFd>,
     /// The agreed protocol version.
     pub version: u16,
@@ -36,12 +53,13 @@ pub struct Conn {
 pub struct Attached {
     pub size: Size,
     pub pid: i32,
-    /// A dup of the PTY master: for tcgetpgrp/tcgetsid only, never read.
-    pub master: Option<OwnedFd>,
+    /// A dup of the PTY master on Unix (for tcgetpgrp/tcgetsid only, never read); `None` on Windows.
+    pub master: Option<MasterHandle>,
 }
 
 /// Open a raw connection to `socket` and check the daemon runs as us.
-fn open(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+#[cfg(unix)]
+fn open(socket: &Path, timeout: Duration) -> io::Result<Stream> {
     let stream = UnixStream::connect(socket)?;
     let uid = crate::sys::peer_uid(stream.as_raw_fd())?;
     if uid != crate::sys::euid() {
@@ -51,6 +69,11 @@ fn open(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
+}
+
+#[cfg(windows)]
+fn open(socket: &Path, timeout: Duration) -> io::Result<Stream> {
+    crate::sys::PipeStream::connect(socket, timeout)
 }
 
 impl Conn {
@@ -63,7 +86,17 @@ impl Conn {
     pub fn connect_with(socket: &Path, timeout: Duration, versions: (u16, u16)) -> io::Result<Self> {
         let mut stream = open(socket, timeout)?;
         stream.write_all(&proto::hello(versions.0, versions.1))?;
-        let mut conn = Self { stream, dec: Decoder::default(), read_buf: vec![0u8; 64 * 1024], expect_fds: true, fds: Vec::new(), version: 0, pid: 0 };
+        let mut conn = Self {
+            stream,
+            dec: Decoder::default(),
+            read_buf: vec![0u8; 64 * 1024],
+            #[cfg(unix)]
+            expect_fds: true,
+            #[cfg(unix)]
+            fds: Vec::new(),
+            version: 0,
+            pid: 0,
+        };
         match conn.recv()? {
             Some((kind::HELLO_OK, p)) => {
                 let (version, pid) = proto::parse_hello_ok(&p)?;
@@ -84,8 +117,8 @@ impl Conn {
         self.stream.set_write_timeout(timeout)
     }
 
-    /// Another handle on the socket, for a writer thread.
-    pub fn writer(&self) -> io::Result<UnixStream> {
+    /// Another handle on the transport, for a writer thread.
+    pub fn writer(&self) -> io::Result<Stream> {
         self.stream.try_clone()
     }
 
@@ -99,6 +132,7 @@ impl Conn {
             if let Some(f) = self.dec.next_frame()? {
                 return Ok(Some(f));
             }
+            #[cfg(unix)]
             let n = if self.expect_fds {
                 let (n, fds) = crate::sys::recv_with_fds(self.stream.as_raw_fd(), &mut self.read_buf)?;
                 self.fds.extend(fds);
@@ -106,6 +140,8 @@ impl Conn {
             } else {
                 self.stream.read(&mut self.read_buf)?
             };
+            #[cfg(windows)]
+            let n = self.stream.read(&mut self.read_buf)?;
             if n == 0 {
                 return Ok(None);
             }
@@ -143,9 +179,15 @@ impl Conn {
         self.send(kind::ATTACH, &[])?;
         let p = self.expect(kind::ATTACHED)?;
         let (size, pid) = proto::parse_attached(&p)?;
-        let master = self.fds.pop();
-        self.fds.clear();
-        self.expect_fds = false;
+        #[cfg(unix)]
+        let master = {
+            let m = self.fds.pop();
+            self.fds.clear();
+            self.expect_fds = false;
+            m
+        };
+        #[cfg(windows)]
+        let master = None;
         Ok(Attached { size, pid, master })
     }
 
@@ -225,7 +267,7 @@ pub fn terminate(socket: &Path, timeout: Duration) -> io::Result<()> {
 /// `INFO` round trip after the reply-less `SIGNAL` proves that).
 pub fn interrupt(socket: &Path, timeout: Duration) -> io::Result<()> {
     let mut c = Conn::connect(socket, timeout)?;
-    c.signal(proto::SIGNAL_FOREGROUND, libc::SIGINT)?;
+    c.signal(proto::SIGNAL_FOREGROUND, SIGINT_NUM)?;
     c.info().map(|_| ())
 }
 

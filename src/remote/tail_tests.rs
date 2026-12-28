@@ -105,9 +105,12 @@ fn only_transcripts_under_the_agents_folders_are_read() {
     assert!(allowed_transcript(&outside, h).is_none());
     assert!(allowed_transcript(&claude.join("../../../s1.jsonl"), h).is_none(), "no way out through ..");
     // A link inside ~/.claude to a file outside it.
-    let link = claude.join("link.jsonl");
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
-    assert!(allowed_transcript(&link, h).is_none());
+    #[cfg(unix)]
+    {
+        let link = claude.join("link.jsonl");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(allowed_transcript(&link, h).is_none());
+    }
     assert!(allowed_transcript(&claude.join("missing.jsonl"), h).is_none());
 }
 

@@ -131,6 +131,7 @@ pub enum Badge {
     Running,
 }
 
+#[cfg(test)]
 pub fn badge(sync: Option<&SyncConfig>, running: bool) -> Badge {
     let Some(sync) = sync.filter(|s| s.enabled) else {
         return Badge::Off;
@@ -192,14 +193,12 @@ pub fn badge_from_value(sync: Option<&serde_json::Value>, running: bool) -> Badg
 
 /// Local wall-clock time of a ms timestamp: "14:03" or "14:03:22".
 fn clock(ms: i64, seconds: bool) -> String {
-    let t = (ms / 1000) as libc::time_t;
-    // SAFETY: an all-zero tm is a valid value for localtime_r to fill.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r only writes the struct we own.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+    use chrono::{DateTime, Local};
+    let Some(dt) = DateTime::from_timestamp(ms.div_euclid(1000), 0) else {
         return String::new();
-    }
-    if seconds { format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec) } else { format!("{:02}:{:02}", tm.tm_hour, tm.tm_min) }
+    };
+    let local = dt.with_timezone(&Local);
+    if seconds { local.format("%H:%M:%S").to_string() } else { local.format("%H:%M").to_string() }
 }
 
 /// The settings card's line under Sync now, from the run it started (Electron's syncNowStatus).

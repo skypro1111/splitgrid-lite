@@ -31,10 +31,13 @@ pub const MAX_COMMAND_LEN: usize = 800;
 /// "PIN:", etc., anchored to the end of the visible prompt line.
 static SECRET_PROMPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(password|passphrase|passcode|secret|pin)[^\n]{0,60}:\s*$").unwrap());
 /// OSC … BEL/ST.
+#[cfg(test)]
 static OSC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap());
 /// CSI / other escapes.
+#[cfg(test)]
 static ESC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b[\[0-9;?]*[ -/]*[@-~]").unwrap());
 /// Other control bytes (keeps \t, \n, \r).
+#[cfg(test)]
 static CTRL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f]").unwrap());
 
 /// One terminal's line being typed.
@@ -55,6 +58,7 @@ pub struct LineCapture {
 
 impl LineCapture {
     /// Feed terminal output so a secret prompt arms suppression.
+    #[cfg(test)]
     pub fn note_output(&mut self, data: &str) {
         let cleaned = OSC.replace_all(data, "");
         let cleaned = ESC.replace_all(&cleaned, "");
@@ -127,16 +131,14 @@ impl LineCapture {
                 // completion: the resulting line can't be reconstructed. So with
                 // Ctrl-R / Ctrl-S search, whose query is what was typed.
                 '\x1b' | '\t' | '\x12' | '\x13' => self.dirty = true,
-                c if (c as u32) >= 0x20 => {
-                    if !self.dirty {
-                        if self.buf.len() >= MAX_COMMAND_LEN * 4 {
-                            // Already guaranteed longer than MAX_COMMAND_LEN UTF-16 units
-                            // (e.g. a multi-MB paste): stop buffering until Enter/reset.
-                            self.dirty = true;
-                            self.buf.clear();
-                        } else {
-                            self.buf.push(c);
-                        }
+                c if (c as u32) >= 0x20 && !self.dirty => {
+                    if self.buf.len() >= MAX_COMMAND_LEN * 4 {
+                        // Already guaranteed longer than MAX_COMMAND_LEN UTF-16 units
+                        // (e.g. a multi-MB paste): stop buffering until Enter/reset.
+                        self.dirty = true;
+                        self.buf.clear();
+                    } else {
+                        self.buf.push(c);
                     }
                 }
                 // Other control characters are ignored.

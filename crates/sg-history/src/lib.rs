@@ -295,12 +295,22 @@ pub struct HistoryWhyEntry {
     pub edits: Vec<WhyEdit>,
 }
 
-/// `~/Library/Application Support/SplitGrid/history`: the folder the Electron
-/// app uses too (its `userData` is `…/Application Support/SplitGrid`), so the
-/// runtime and the per-workspace DBs are shared. None when $HOME is unset.
+/// `~/Library/Application Support/SplitGrid/history` on macOS, `%APPDATA%\SplitGrid\history` on Windows:
+/// the folder the Electron app uses too, so the runtime and per-workspace DBs are shared.
 pub fn default_root_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join("Library/Application Support/SplitGrid/history"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(appdata).join("SplitGrid").join("history"));
+        }
+        let home = std::env::home_dir()?;
+        Some(home.join("AppData").join("Roaming").join("SplitGrid").join("history"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+        Some(PathBuf::from(home).join("Library/Application Support/SplitGrid/history"))
+    }
 }
 
 /// `$CLAUDE_CONFIG_DIR/projects` when the variable is set (and not blank),
@@ -311,8 +321,11 @@ pub fn default_projects_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(dir).join("projects"));
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".claude").join("projects"))
+    #[cfg(not(target_os = "windows"))]
+    let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
+    #[cfg(target_os = "windows")]
+    let home = std::env::home_dir()?;
+    Some(home.join(".claude").join("projects"))
 }
 
 /// The facade over the whole feature (Electron's WorkspaceHistoryService).

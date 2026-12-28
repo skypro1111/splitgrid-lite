@@ -60,7 +60,7 @@ pub fn add_env(cfg: &AgentConfig, env: &mut HashMap<String, String>) {
         return;
     }
     env.insert("SPLITGRID_HISTORY_ENDPOINT".into(), format!("http://127.0.0.1:{}/history", cfg.port));
-    env.insert("SPLITGRID_HISTORY_CLI".into(), cfg.helpers.join("splitgrid-history.sh").to_string_lossy().into_owned());
+    env.insert("SPLITGRID_HISTORY_CLI".into(), cfg.helpers.join(crate::platform::helper_script_name("splitgrid-history")).to_string_lossy().into_owned());
     env.insert("SPLITGRID_HISTORY_TOKEN".into(), cfg.token.clone());
 }
 
@@ -120,24 +120,16 @@ fn now_ms() -> i64 {
     crate::model::workspace::now_ms()
 }
 
-fn libc_tm(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> libc::tm {
-    // SAFETY: an all-zero tm is a valid value to fill in.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = y - 1900;
-    tm.tm_mon = mo as i32 - 1;
-    tm.tm_mday = d as i32;
-    tm.tm_hour = h as i32;
-    tm.tm_min = mi as i32;
-    tm.tm_sec = s as i32;
-    tm.tm_isdst = -1;
-    tm
+/// Milliseconds of a local wall-clock time (JS `new Date(y, mo - 1, d, h, mi)`).
+#[cfg(test)]
+pub fn local_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+    local_hms_ms(y, mo, d, h, mi, 0).unwrap_or(0)
 }
 
-/// Milliseconds of a local wall-clock time (JS `new Date(y, mo - 1, d, h, mi)`).
-pub fn local_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
-    let mut tm = libc_tm(y, mo, d, h, mi, 0);
-    // SAFETY: mktime only reads and normalises the struct we own.
-    (unsafe { libc::mktime(&mut tm) }) as i64 * 1000
+fn local_hms_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
+    use chrono::{Local, NaiveDate, TimeZone as _};
+    let naive = NaiveDate::from_ymd_opt(y, mo, d)?.and_hms_opt(h, mi, s)?;
+    Local.from_local_datetime(&naive).earliest().or_else(|| Local.from_local_datetime(&naive).latest()).map(|dt| dt.timestamp_millis())
 }
 
 /// `YYYY-MM-DD HH:MM` in local time: short, sortable, and what the user sees.
@@ -145,14 +137,11 @@ pub fn fmt_ts(ts: i64) -> Value {
     if ts == 0 {
         return Value::Null;
     }
-    let t = ts.div_euclid(1000) as libc::time_t;
-    // SAFETY: an all-zero tm is a valid value for localtime_r to fill.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r fills `tm` from a valid time_t.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return Value::Null;
+    use chrono::{DateTime, Local};
+    match DateTime::from_timestamp(ts.div_euclid(1000), 0) {
+        Some(dt) => dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string().into(),
+        None => Value::Null,
     }
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min).into()
 }
 
 fn all_digits(s: &str) -> bool {
@@ -205,16 +194,20 @@ pub fn parse_since(raw: &str, now: i64) -> Option<i64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&day) {
         return None;
     }
-    let Some(time) = time else { return Some(local_ms(y, mo, day, 0, 0)) };
+    let Some(time) = time else { return local_hms_ms(y, mo, day, 0, 0, 0) };
     let (clock, utc) = match time.strip_suffix('Z') {
         Some(c) => (c, true),
         None => (time, false),
     };
     let (h, m, sec, ms) = parse_clock(clock)?;
-    let mut tm = libc_tm(y, mo, day, h, m, sec);
-    // SAFETY: timegm/mktime only read and normalise the struct we own.
-    let secs = if utc { unsafe { libc::timegm(&mut tm) } } else { unsafe { libc::mktime(&mut tm) } };
-    Some(secs as i64 * 1000 + ms as i64)
+    let base_ms = if utc {
+        use chrono::{NaiveDate, TimeZone as _, Utc};
+        let naive = NaiveDate::from_ymd_opt(y, mo, day)?.and_hms_opt(h, m, sec)?;
+        Utc.from_utc_datetime(&naive).timestamp_millis()
+    } else {
+        local_hms_ms(y, mo, day, h, m, sec)?
+    };
+    Some(base_ms + ms as i64)
 }
 
 fn clamp_limit(raw: Option<&String>, default: usize, max: usize) -> Option<usize> {

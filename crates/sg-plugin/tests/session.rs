@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end tests: the host `Session` driving the `sg-plugin-demo` binary (and a few shell-script impostors).
 
 use std::fs;

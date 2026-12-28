@@ -54,6 +54,37 @@ pub struct NativeSettings {
     /// SplitGrid Remote (crate::remote): the relay, this Mac's id and each environment's switches.
     #[serde(default, skip_serializing_if = "RemoteSettings::is_empty")]
     pub remote: RemoteSettings,
+    /// Windows only: default shell for new local terminals (PowerShell, CMD, or WSL bash).
+    #[serde(default, skip_serializing_if = "WindowsTerminalShell::is_default")]
+    pub windows_terminal_shell: WindowsTerminalShell,
+    /// Windows only: selected WSL distro name when `windows_terminal_shell == Wsl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_wsl_distro: Option<String>,
+}
+
+/// Which shell local terminals spawn on Windows (stored in `native-settings.json` only when non-default).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowsTerminalShell {
+    #[default]
+    #[serde(rename = "powershell")]
+    PowerShell,
+    Cmd,
+    Wsl,
+}
+
+impl WindowsTerminalShell {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::PowerShell)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "CMD",
+            Self::Wsl => "WSL (bash)",
+        }
+    }
 }
 
 /// `remote` in native-settings.json. Sign-in tokens are not here: they are sealed in their own file.
@@ -151,6 +182,8 @@ impl Default for NativeSettings {
             enabled_plugins: Vec::new(),
             open_windows: Vec::new(),
             remote: RemoteSettings::default(),
+            windows_terminal_shell: WindowsTerminalShell::default(),
+            windows_wsl_distro: None,
         }
     }
 }
@@ -160,9 +193,9 @@ pub struct Store {
     dir: PathBuf,
 }
 
-/// `~/Library/Application Support/<name>` on macOS.
+/// `~/Library/Application Support/<name>` on macOS, `%APPDATA%\<name>` on Windows.
 pub fn app_support_dir(name: &str) -> PathBuf {
-    std::env::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Library/Application Support").join(name)
+    crate::platform::app_support_dir(name)
 }
 
 /// Single ordered background writer for routine persistence so `write_atomic`
@@ -374,6 +407,14 @@ impl Store {
     pub fn save_enabled_plugins(&self, ids: &[String]) -> Result<()> {
         let mut s = self.settings();
         s.enabled_plugins = ids.to_vec();
+        self.save_settings(&s)
+    }
+
+    /// Persist the Windows default terminal shell and optional WSL distro (read-modify-write).
+    pub fn save_windows_terminal_shell(&self, shell: WindowsTerminalShell, distro: Option<String>) -> Result<()> {
+        let mut s = self.settings();
+        s.windows_terminal_shell = shell;
+        s.windows_wsl_distro = distro.filter(|d| !d.trim().is_empty());
         self.save_settings(&s)
     }
 

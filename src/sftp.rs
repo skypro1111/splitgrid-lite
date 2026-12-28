@@ -275,7 +275,7 @@ impl SftpClient {
         }
         let started = AtomicUsize::new(0);
         let transferred = AtomicUsize::new(0);
-        futures::stream::iter(files.into_iter())
+        futures::stream::iter(files)
             .take_while(|_| futures::future::ready(!cancel.load(Ordering::Relaxed)))
             .for_each_concurrent(8, |(local, remote)| {
                 let (started, transferred, errors) = (&started, &transferred, &errors);
@@ -348,7 +348,7 @@ impl SftpClient {
         }
         let started = AtomicUsize::new(0);
         let transferred = AtomicUsize::new(0);
-        futures::stream::iter(files.into_iter())
+        futures::stream::iter(files)
             .take_while(|_| futures::future::ready(!cancel.load(Ordering::Relaxed)))
             .for_each_concurrent(8, |(remote, local)| {
                 let (started, transferred, errors, local_dir) = (&started, &transferred, &errors, &local_dir);
@@ -389,14 +389,13 @@ pub fn list_local(dir: &Path) -> Result<Vec<Entry>> {
         let e = e?;
         let link = e.file_type()?.is_symlink();
         let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata())?;
-        use std::os::unix::fs::PermissionsExt as _;
         out.push(Entry {
             name: e.file_name().to_string_lossy().into_owned(),
             is_dir: meta.is_dir(),
             is_symlink: link,
             size: meta.len(),
             modified: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d: Duration| d.as_secs()),
-            mode: Some(meta.permissions().mode()),
+            mode: crate::platform::file_mode(&meta),
         });
     }
     sort_entries(&mut out);

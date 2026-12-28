@@ -84,8 +84,11 @@ fn tokens_are_sealed_per_env_and_survive_a_reopen() {
     store(dir.path(), &keys, "env-a", Some(&auth)).unwrap();
     let raw = std::fs::read_to_string(token_path(dir.path())).unwrap();
     assert!(!raw.contains("SECRET") && !raw.contains("ada@"), "sealed at rest");
-    use std::os::unix::fs::PermissionsExt as _;
-    assert_eq!(std::fs::metadata(token_path(dir.path())).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(token_path(dir.path())).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     let again = SecretBox::open(dir.path()).unwrap();
     assert_eq!(load(dir.path(), &again, "env-a"), Some(auth.clone()));

@@ -284,8 +284,7 @@ pub fn store(dir: &Path, keys: &SecretBox, env: &str, auth: Option<&StoredAuth>)
     }
     let path = token_path(dir);
     crate::model::store::write_atomic(&path, &serde_json::to_vec_pretty(&file)?)?;
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    crate::platform::restrict_file_private(&path)?;
     Ok(())
 }
 

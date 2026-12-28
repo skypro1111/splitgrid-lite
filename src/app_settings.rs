@@ -5,7 +5,6 @@
 //! terminal-mouse-config.ts), since both apps read and write the same file.
 
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -29,8 +28,7 @@ struct CachedSettings {
 static SETTINGS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSettings>>> = LazyLock::new(Default::default);
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len(), meta.ino()))
+    crate::platform::file_stamp(path)
 }
 
 /// Read and parse `app-settings.json`, caching the parsed map in memory keyed by
@@ -143,11 +141,7 @@ pub fn default_volume(s: &Settings) -> f32 {
 /// The bundled mp3s: in the app bundle's Resources, else (a dev build) this
 /// repo's resources/sounds.
 fn sounds_dir() -> PathBuf {
-    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/sounds")));
-    match bundled {
-        Some(dir) if dir.join(format!("{DEFAULT_SOUND_ID}.mp3")).is_file() => dir,
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/sounds")),
-    }
+    crate::platform::sounds_dir()
 }
 
 /// Play a sound by id at a volume 0–1; silent and unknown ids play nothing.
@@ -156,12 +150,7 @@ pub fn play(id: &str, volume: f32) {
         return;
     }
     let file = sounds_dir().join(format!("{id}.mp3"));
-    let volume = format!("{:.2}", volume.clamp(0., 1.));
-    std::thread::spawn(move || {
-        if let Err(e) = std::process::Command::new("/usr/bin/afplay").arg("-v").arg(volume).arg(&file).output() {
-            log::warn!("playing {}: {e}", file.display());
-        }
-    });
+    crate::platform::play_sound(file, volume);
 }
 
 /// The sound for an agent that needs the user: the workspace's own choice

@@ -12,26 +12,48 @@
 //! - Quits by itself once no session is left, or when the user turns the icon
 //!   off in Lite's Settings.
 
+#[cfg(target_os = "macos")]
 mod actions;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod model;
+#[cfg(target_os = "macos")]
 mod popover;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scan;
+#[cfg(target_os = "macos")]
 mod status_item;
+#[cfg(target_os = "macos")]
 mod ui;
+#[cfg(target_os = "macos")]
 mod view_window;
 
+#[cfg(target_os = "macos")]
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSTimer;
+#[cfg(target_os = "macos")]
 use sg_ptyd::paths;
 
 /// Quit after this many one-second ticks with no session.
+#[cfg(target_os = "macos")]
 const EMPTY_TICKS_TO_QUIT: u32 = 5;
 
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn main() {
+    eprintln!("splitgrid-sessions menu-bar helper is only available on macOS");
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut data_dir: Option<PathBuf> = None;
@@ -84,6 +106,7 @@ fn main() {
     drop(controller);
 }
 
+#[cfg(target_os = "macos")]
 fn icon_turned_off(settings: &Path) -> bool {
     use std::cell::RefCell;
     use std::os::unix::fs::MetadataExt as _;

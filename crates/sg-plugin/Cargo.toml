@@ -20,6 +20,8 @@ path = "src/bin/sg-plugin-demo.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
 # dup2 (SDK: protect fd 1) and waitid/kill (host: reap and kill the child without a pid race).
 libc = "0.2"
 

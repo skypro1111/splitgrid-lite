@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +89,7 @@ enum Cmd {
 pub struct Session {
     tx: mpsc::Sender<Cmd>,
     detaching: Arc<AtomicBool>,
+    #[cfg(unix)]
     master: Option<OwnedFd>,
     pid: i32,
     meta_sent: RefCell<Option<Meta>>,
@@ -127,18 +129,29 @@ impl Session {
             }
             // The Session was dropped: detach and let the reader see the end.
             let _ = writer.write_all(&proto::frame(kind::DETACH, &[]));
+            #[cfg(unix)]
             let _ = writer.shutdown(std::net::Shutdown::Both);
+            #[cfg(windows)]
+            let _ = writer.shutdown();
         })?;
 
         let reader_term = term.clone();
         let done = detaching.clone();
         std::thread::Builder::new().name("ptyd-reader".into()).spawn(move || read_loop(conn, &socket, reader_term, listener, replaying, done))?;
 
-        let session = Self { tx, detaching, master: attached.master, pid: attached.pid, meta_sent: RefCell::new(None) };
+        let session = Self {
+            tx,
+            detaching,
+            #[cfg(unix)]
+            master: attached.master,
+            pid: attached.pid,
+            meta_sent: RefCell::new(None),
+        };
         Ok((session, (term, grid)))
     }
 
     /// The PTY master the daemon passed: for tcgetpgrp/tcgetsid only.
+    #[cfg(unix)]
     pub fn master(&self) -> Option<RawFd> {
         self.master.as_ref().map(|f| f.as_raw_fd())
     }
@@ -338,22 +351,24 @@ fn spawn_daemon(socket: &Path, cwd: Option<PathBuf>, mut env: HashMap<String, St
     }
     // The same additions Terminal::spawn makes for an in-process shell.
     crate::terminal::add_shell_env(&mut env);
+    let working_directory = cwd.filter(|p| p.is_dir()).or_else(std::env::home_dir);
+    let shell = crate::terminal::shell::configured_shell(working_directory.as_deref()).map(crate::terminal::shell::ShellCommand::into_argv);
     let spec = SpawnSpec {
         socket: socket.to_path_buf(),
-        cwd: cwd.filter(|p| p.is_dir()).or_else(std::env::home_dir),
+        cwd: working_directory,
         cols: 80,
         rows: 24,
         cell_width: 8,
         cell_height: 17,
         env: env.into_iter().collect(),
+        shell,
         meta,
         ..Default::default()
     };
-    // A launchd job of its own, so it outlives Lite (sg_ptyd::launchd). If
-    // launchd refuses, a plain child still works while Lite runs from a shell.
+    // Detached job (launchd on macOS, DETACHED_PROCESS on Windows) so it outlives Lite.
     match spawn_job(&bin, socket, &spec) {
         Ok(()) => return Ok(()),
-        Err(e) => log::warn!("ptyd: launchd job for {}: {e}; starting it as a child", socket.display()),
+        Err(e) => log::warn!("ptyd: detached job for {}: {e}; starting it as a child", socket.display()),
     }
     let mut child = Command::new(&bin)
         .arg("serve")
@@ -369,8 +384,8 @@ fn spawn_daemon(socket: &Path, cwd: Option<PathBuf>, mut env: HashMap<String, St
     if line.starts_with("ok ") { Ok(()) } else { Err(io::Error::other(format!("splitgrid-ptyd: {line}"))) }
 }
 
-/// Start the daemon as a launchd job: the spec (env with agent tokens) in a
-/// 0600 file the daemon deletes at once, readiness through a file it writes.
+/// Start the daemon as a detached job (launchd on macOS, DETACHED_PROCESS on Windows).
+#[cfg(target_os = "macos")]
 fn spawn_job(bin: &Path, socket: &Path, spec: &SpawnSpec) -> io::Result<()> {
     use sg_ptyd::launchd;
     let data = data_dir().ok_or_else(|| io::Error::other("no data dir"))?;
@@ -408,6 +423,40 @@ fn spawn_job(bin: &Path, socket: &Path, spec: &SpawnSpec) -> io::Result<()> {
     }
 }
 
+/// Start the Windows daemon completely detached (`DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`).
+#[cfg(target_os = "windows")]
+fn spawn_job(bin: &Path, socket: &Path, spec: &SpawnSpec) -> io::Result<()> {
+    let spec_file = socket.with_extension("spec");
+    let ready = socket.with_extension("ready");
+    let _ = std::fs::remove_file(&ready);
+    write_private(&spec_file, &serde_json::to_string(spec).map_err(io::Error::other)?)?;
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let args = vec!["job".into(), "--spec-file".into(), s(&spec_file), "--ready-file".into(), s(&ready)];
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    if let Err(e) = sg_ptyd::sys::spawn_detached(bin, &args, &home) {
+        let _ = std::fs::remove_file(&spec_file);
+        return Err(e);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(line) = std::fs::read_to_string(&ready)
+            && line.ends_with('\n')
+        {
+            let _ = std::fs::remove_file(&ready);
+            let line = line.trim();
+            if line.starts_with("ok ") {
+                return Ok(());
+            }
+            return Err(io::Error::other(format!("splitgrid-ptyd: {line}")));
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = std::fs::remove_file(&spec_file);
+            return Err(io::Error::other("splitgrid-ptyd: no answer from the detached daemon"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// End a container's session, if it has one (its pane, workspace or
 /// environment was closed). Off the UI thread.
 pub fn end_session(container_id: &str) {
@@ -433,29 +482,30 @@ pub struct Installed {
 static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
 
 /// Where a helper binary ships: next to the main executable (the bundle's
-/// Contents/MacOS), else — a dev build — cargo's target dir.
+/// Contents/MacOS or Windows install dir), else — a dev build — cargo's target dir.
 fn bundled(name: &str) -> Option<PathBuf> {
+    let filename = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let mut candidates = vec![exe_dir.join(name)];
+    let mut candidates = vec![exe_dir.join(&filename)];
     for profile in ["debug", "release"] {
-        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(profile).join(name));
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(profile).join(&filename));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Copy `src` to `bin_dir/<name>-<version>-<hash>` (temp + rename; never over
+/// Copy `src` to `bin_dir/<name>-<version>-<hash>[.exe]` (temp + rename; never over
 /// a binary a running session uses), and remove older copies of `name`.
 fn install_one(name: &str, src: &Path, bin_dir: &Path) -> io::Result<PathBuf> {
     use sha2::{Digest as _, Sha256};
-    use std::os::unix::fs::PermissionsExt as _;
     let bytes = std::fs::read(src)?;
     let hash: String = Sha256::digest(&bytes).iter().take(6).map(|b| format!("{b:02x}")).collect();
-    let file = format!("{name}-{}-{hash}", sg_ptyd::VERSION);
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let file = format!("{name}-{}-{hash}{ext}", sg_ptyd::VERSION);
     let dest = bin_dir.join(&file);
     if !dest.is_file() {
         let tmp = bin_dir.join(format!(".{file}.tmp-{}", std::process::id()));
         std::fs::write(&tmp, &bytes)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        crate::platform::set_executable(&tmp)?;
         std::fs::rename(&tmp, &dest)?;
     }
     // Older versions: unlinking is safe for processes still running them.
@@ -470,19 +520,17 @@ fn install_one(name: &str, src: &Path, bin_dir: &Path) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// The helper bundle inside Lite's (Contents/Helpers): both binaries, the app
-/// icon and its own name, so macOS lists the sessions as "SplitGrid Sessions"
-/// (background items, Activity Monitor) rather than as Lite.
+/// The helper bundle inside Lite's (Contents/Helpers): macOS only.
+#[cfg(target_os = "macos")]
 pub const HELPER_APP: &str = "SplitGrid Sessions.app";
 
+#[cfg(target_os = "macos")]
 fn bundled_helper_app() -> Option<PathBuf> {
     let contents = std::env::current_exe().ok()?.parent()?.parent()?.to_path_buf();
     Some(contents.join("Helpers").join(HELPER_APP)).filter(|p| p.join("Contents/MacOS").join(sg_ptyd::DAEMON_BIN).is_file())
 }
 
-/// Copy the helper bundle to `bin_dir/SplitGrid Sessions-<version>-<hash>.app`
-/// (ditto keeps the signature; temp + rename), and remove older copies —
-/// running sessions keep their mapped binaries.
+#[cfg(target_os = "macos")]
 fn install_app(src: &Path, bin_dir: &Path) -> io::Result<PathBuf> {
     use sha2::{Digest as _, Sha256};
     let mut h = Sha256::new();
@@ -527,6 +575,7 @@ pub fn installed() -> io::Result<Installed> {
     let bin_dir = paths::bin_dir(data);
     paths::ensure_private_dir(&paths::root(data))?;
     std::fs::create_dir_all(&bin_dir)?;
+    #[cfg(target_os = "macos")]
     let (daemon, menu) = if let Some(app) = bundled_helper_app() {
         let dest = install_app(&app, &bin_dir)?.join("Contents/MacOS");
         (dest.join(sg_ptyd::DAEMON_BIN), Some(dest.join(sg_ptyd::MENU_BIN)))
@@ -536,6 +585,12 @@ pub fn installed() -> io::Result<Installed> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "splitgrid-ptyd is not in the app bundle (dev: cargo build -p sg-ptyd)"))?;
         let daemon = install_one(sg_ptyd::DAEMON_BIN, &src, &bin_dir)?;
         (daemon, bundled(sg_ptyd::MENU_BIN).and_then(|src| install_one(sg_ptyd::MENU_BIN, &src, &bin_dir).ok()))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (daemon, menu) = {
+        let src = bundled(sg_ptyd::DAEMON_BIN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "splitgrid-ptyd is not bundled (dev: cargo build -p sg-ptyd)"))?;
+        (install_one(sg_ptyd::DAEMON_BIN, &src, &bin_dir)?, None)
     };
     let i = Installed { daemon, menu };
     *INSTALLED.lock().unwrap() = Some(i.clone());
@@ -551,33 +606,33 @@ pub fn install_in_background() {
     });
 }
 
-/// Start the menu-bar helper when it should show (it keeps a single instance
-/// itself and quits once no session is left).
+/// Start the menu-bar helper when it should show (macOS only; no-op on Windows).
 pub fn ensure_menu() {
-    if !menu_icon_enabled() {
-        return;
-    }
-    let Some(data) = data_dir() else { return };
-    if paths::list_sockets(&paths::sessions_dir(data)).is_empty() {
-        return;
-    }
-    let Some(menu) = installed().ok().and_then(|i| i.menu) else {
-        return;
-    };
-    // Its own launchd job, so it stays after Lite quits (sg_ptyd::launchd).
-    use sg_ptyd::launchd;
-    let label = launchd::MENU_LABEL;
-    let jobs = launchd::jobs_dir(data);
-    let args = vec![menu.to_string_lossy().into_owned(), "--data-dir".into(), data.to_string_lossy().into_owned()];
-    let plist = launchd::plist(label, &args, Path::new("/"));
-    let current = std::fs::read_to_string(jobs.join(format!("{label}.plist"))).is_ok_and(|p| p == plist);
-    // Same helper already loaded: start it if it isn't running. Otherwise
-    // (first time, or a new helper version) load it afresh.
-    if current && launchd::loaded(label) && launchd::kickstart(label) {
-        return;
-    }
-    if let Err(e) = launchd::submit(&jobs, label, &args, Path::new("/")) {
-        log::warn!("ptyd: starting the menu helper: {e}");
+    #[cfg(target_os = "macos")]
+    {
+        if !menu_icon_enabled() {
+            return;
+        }
+        let Some(data) = data_dir() else { return };
+        if paths::list_sockets(&paths::sessions_dir(data)).is_empty() {
+            return;
+        }
+        let Some(menu) = installed().ok().and_then(|i| i.menu) else {
+            return;
+        };
+        // Its own launchd job, so it stays after Lite quits (sg_ptyd::launchd).
+        use sg_ptyd::launchd;
+        let label = launchd::MENU_LABEL;
+        let jobs = launchd::jobs_dir(data);
+        let args = vec![menu.to_string_lossy().into_owned(), "--data-dir".into(), data.to_string_lossy().into_owned()];
+        let plist = launchd::plist(label, &args, Path::new("/"));
+        let current = std::fs::read_to_string(jobs.join(format!("{label}.plist"))).is_ok_and(|p| p == plist);
+        if current && launchd::loaded(label) && launchd::kickstart(label) {
+            return;
+        }
+        if let Err(e) = launchd::submit(&jobs, label, &args, Path::new("/")) {
+            log::warn!("ptyd: starting the menu helper: {e}");
+        }
     }
 }
 
@@ -624,15 +679,10 @@ fn adopt_agent_token(data_dir: &Path, token: &str) {
 }
 
 fn write_private(file: &Path, text: &str) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(dir) = file.parent() {
         paths::ensure_private_dir(dir)?;
     }
-    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    std::io::Write::write_all(&mut f, text.as_bytes())?;
-    drop(f);
-    std::fs::rename(&tmp, file)
+    crate::platform::write_private_file(file, text.as_bytes())
 }
 
 // ── Status (Settings) ───────────────────────────────────────────────────────
@@ -801,8 +851,11 @@ mod tests {
         assert_ne!(a, b);
         assert!(!a.exists() && b.exists());
         assert!(bin.join("splitgrid-sessions-x").exists());
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o755);
+        }
     }
 
     #[test]
@@ -814,8 +867,11 @@ mod tests {
         let a = stable_agent_token(dir, || "a".repeat(32)).unwrap();
         let b = stable_agent_token(dir, || "b".repeat(32)).unwrap();
         assert_eq!(a, b);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(paths::root(dir).join("agent-token")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(paths::root(dir).join("agent-token")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         // Turned on mid-run: the first session adopts that run's (random) token,
         // and the next run, finding it, keeps it.
         let t2 = tempfile::tempdir().unwrap();
@@ -832,6 +888,7 @@ mod tests {
     /// A fake daemon on a real socket: Lite's attach parses the replay at the
     /// session's size, answers no query from it, then streams, sends input,
     /// and detaches (not kills) when the terminal goes away.
+    #[cfg(unix)]
     #[test]
     fn attach_replays_at_the_session_size_and_detaches_on_drop() {
         use alacritty_terminal::grid::Dimensions as _;
@@ -923,6 +980,7 @@ mod tests {
         assert!(got[1].starts_with("PtyWrite"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn attach_existing_ignores_missing_and_removes_stale_socket() {
         let t = tempfile::tempdir().unwrap();

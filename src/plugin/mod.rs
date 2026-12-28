@@ -99,7 +99,7 @@ fn rediscover_inner(cx: &mut App, force_sync_skills: bool) {
     };
     cx.spawn(async move |cx| {
         let (valid, invalid) = cx.background_executor().spawn(async move { Registry::scan_dir(&dir) }).await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if !cx.has_global::<Plugins>() {
                 return;
             }

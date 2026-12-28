@@ -836,7 +836,6 @@ fn file_state_round_trips() {
 
 #[test]
 fn persists_across_reopen_with_wal_and_0600() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("ws.sqlite");
     let db = db.to_str().unwrap();
@@ -863,10 +862,14 @@ fn persists_across_reopen_with_wal_and_0600() {
     a.close();
     a.close();
     assert!(a.stats().unwrap_err().to_string().contains("closed"));
-    assert_eq!(
-        std::fs::metadata(db).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     let b = HistoryStore::open(db).unwrap();
     let mode: String = rusqlite::Connection::open(db)

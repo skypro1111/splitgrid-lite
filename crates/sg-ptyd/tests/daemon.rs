@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end tests against the real `splitgrid-ptyd` binary, each in its own
 //! temp sessions dir with a synthetic `/bin/sh -c …` child. Every test owns a
 //! [`Session`] guard that ends the daemon and the child's process group on

@@ -153,8 +153,18 @@ pub(crate) fn now_ms() -> i64 {
 /// Node's `stat.mtimeMs`: `sec * 1e3 + nsec / 1e6`, as a double. files.json is
 /// shared with the Electron app, so the value must be computed the same way.
 pub(crate) fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs() as f64 * 1000.0 + d.subsec_nanos() as f64 / 1e6)
+    }
 }
 
 /// JavaScript `Math.round` (halves round up).
@@ -199,6 +209,7 @@ pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
 
 /// writeFileAtomicSync: a sibling `<file>.<pid>.tmp`, renamed over the target.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_file_name(format!(
         "{}.{}.tmp",
@@ -208,9 +219,12 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
         if let Some(m) = mode {
             opts.mode(m);
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut f = opts.open(&tmp)?;
         std::io::Write::write_all(&mut f, data)?;
     }
@@ -230,16 +244,69 @@ pub(crate) fn path_str(p: &Path) -> String {
 /// `os.setPriority(pid, PRIORITY_BELOW_NORMAL)`: background work never competes
 /// with the user's foreground apps. Best effort.
 pub(crate) fn lower_priority(pid: u32) {
+    #[cfg(unix)]
     // SAFETY: plain syscall on a pid we spawned.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 10);
     }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_SET_INFORMATION: u32 = 0x0200;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn SetPriorityClass(handle: *mut c_void, class: u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        // SAFETY: best-effort priority drop on our spawned child pid.
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if !h.is_null() {
+                SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+                CloseHandle(h);
+            }
+        }
+    }
 }
 
-pub(crate) fn signal(pid: u32, sig: i32) {
+/// Request graceful termination (SIGTERM on Unix, TerminateProcess on Windows).
+pub(crate) fn terminate_pid(pid: u32) {
+    #[cfg(unix)]
     // SAFETY: plain syscall on a pid we spawned.
     unsafe {
-        libc::kill(pid as libc::pid_t, sig);
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(windows)]
+    kill_pid(pid);
+}
+
+/// Force-kill a spawned child pid (SIGKILL on Unix, TerminateProcess on Windows).
+pub(crate) fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    // SAFETY: plain syscall on a pid we spawned.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        // SAFETY: terminating a process we spawned.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
     }
 }
 

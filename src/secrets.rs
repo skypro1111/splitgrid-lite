@@ -75,8 +75,7 @@ fn derive(secret: &[u8], salt: &[u8]) -> Result<[u8; 32]> {
 }
 
 fn restrict(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    crate::platform::restrict_file_private(path)?;
     Ok(())
 }
 
@@ -129,9 +128,12 @@ mod tests {
         assert!(sealed.starts_with("aes:"));
         assert_eq!(sb.decrypt(&sealed).as_deref(), Some("hunter2 ü"));
 
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(dir.path().join(KEY_FILE)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.path().join(KEY_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // Written in the Electron app's shape; the same key comes back on the next open.
         let file: KeyFile = serde_json::from_slice(&fs::read(dir.path().join(KEY_FILE)).unwrap()).unwrap();

@@ -165,8 +165,7 @@ impl SqlConnectionStore {
 
     fn save(&mut self) -> Result<()> {
         write_atomic(&self.path, &serde_json::to_vec_pretty(&self.connections)?)?;
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        crate::platform::restrict_file_private(&self.path)?;
         self.seen = mtime(&self.path);
         Ok(())
     }
@@ -321,8 +320,11 @@ mod tests {
         let mut store = SqlConnectionStore::open(dir.path());
         store.upsert(conn("a", "postgres"), None).unwrap();
         assert!(!store.sync_from_disk(), "our own save is not news");
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
         let path = dir.path().join(FILE);
         fs::write(&path, r#"[{"id":"z","label":"Z","dialect":"mssql","host":"h","port":1433,"user":"sa","database":"","ssl":false}]"#).unwrap();

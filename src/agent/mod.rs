@@ -105,21 +105,21 @@ impl AgentConfig {
             return env;
         }
         let base = format!("http://127.0.0.1:{}", self.port);
-        let helper = |name: &str| self.helpers.join(name).to_string_lossy().into_owned();
+        let helper = |stem: &str| self.helpers.join(crate::platform::helper_script_name(stem)).to_string_lossy().into_owned();
         env.insert("SPLITGRID_TERMINAL".into(), terminal.to_owned());
         env.insert("SPLITGRID_HOOK_ENDPOINT".into(), format!("{base}/hook"));
-        env.insert("SPLITGRID_HOOK_CLI".into(), helper("splitgrid-hook.sh"));
+        env.insert("SPLITGRID_HOOK_CLI".into(), helper("splitgrid-hook"));
         // Browser control rides the master switch alone, as in Electron.
         env.insert("SPLITGRID_BROWSER_ENDPOINT".into(), format!("{base}/browser"));
-        env.insert("SPLITGRID_BROWSER_CLI".into(), helper("splitgrid-browser.sh"));
+        env.insert("SPLITGRID_BROWSER_CLI".into(), helper("splitgrid-browser"));
         env.insert("SPLITGRID_BROWSER_TOKEN".into(), self.token.clone());
         // Plugin panes ride the master switch too (each plugin is also off until the user enables it).
         env.insert("SPLITGRID_PLUGIN_ENDPOINT".into(), format!("{base}/plugin"));
-        env.insert("SPLITGRID_PLUGIN_CLI".into(), helper("splitgrid-plugin.sh"));
+        env.insert("SPLITGRID_PLUGIN_CLI".into(), helper("splitgrid-plugin"));
         env.insert("SPLITGRID_PLUGIN_TOKEN".into(), self.token.clone());
         if sw.terminal_control {
             env.insert("SPLITGRID_TERMINAL_ENDPOINT".into(), format!("{base}/terminal"));
-            env.insert("SPLITGRID_TERMINAL_CLI".into(), helper("splitgrid-terminal.sh"));
+            env.insert("SPLITGRID_TERMINAL_CLI".into(), helper("splitgrid-terminal"));
             env.insert("SPLITGRID_TERMINAL_TOKEN".into(), self.token.clone());
         }
         sftp_cmd::add_env(self, &mut env);
@@ -131,13 +131,9 @@ impl AgentConfig {
 }
 
 /// The helper scripts: in the app bundle's Resources, else (a dev build) this
-/// repo's resources/helpers.
+/// repo's resources/helpers (or resources/helpers/windows on Windows).
 pub(crate) fn helpers_dir() -> PathBuf {
-    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/helpers")));
-    match bundled {
-        Some(dir) if dir.join("splitgrid-terminal.sh").is_file() => dir,
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/helpers")),
-    }
+    crate::platform::helpers_dir()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

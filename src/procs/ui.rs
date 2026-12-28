@@ -151,13 +151,8 @@ fn visible_metrics_changed(prev: &HashMap<String, TermMetrics>, next: &HashMap<S
 
 /// "14:03:07" in local time.
 fn clock(t: SystemTime) -> String {
-    let secs = t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
-    // SAFETY: localtime_r fills the struct we pass; no shared state.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return String::new();
-    }
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    dt.format("%H:%M:%S").to_string()
 }
 
 impl AppView {
@@ -193,6 +188,7 @@ impl AppView {
     }
 
     /// Collect `(roots, pop_root, tm_root)` on the UI thread for one background scan.
+    #[allow(clippy::type_complexity)]
     fn proc_poll_request(&self, cx: &App) -> Option<(Vec<(String, i32)>, Option<i32>, Option<i32>)> {
         let roots = self.proc_roots(cx);
         if roots.is_empty() {

@@ -9,6 +9,7 @@ fn config() -> Option<ConnectConfig> {
     let pg: tokio_postgres::Config = url.parse().expect("SQL_TEST_PG_URL");
     let host = match pg.get_hosts().first()? {
         tokio_postgres::config::Host::Tcp(h) => h.clone(),
+        #[cfg(unix)]
         tokio_postgres::config::Host::Unix(p) => p.to_string_lossy().into_owned(),
     };
     Some(ConnectConfig {

@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 sg-ptyd = { path = "../sg-ptyd" }
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # The same objc2 line the main app uses (Cargo.toml: objc2 0.6 / app-kit 0.3).
 objc2 = "0.6"
 block2 = "0.6"

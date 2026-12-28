@@ -507,6 +507,7 @@ impl Fixture {
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
+    #[cfg(unix)]
     fn script(&self, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = self.path("claude");
@@ -525,6 +526,7 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 fn result_json(extra: Value) -> String {
     let mut v = json!({
         "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.002,
@@ -550,6 +552,7 @@ fn run(r: &ClaudeCliDistillRunner, cancel: &CancelToken) -> DistillRunResult {
     r.run("<transcript>…</transcript>", cancel, &seqs(&[1]))
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_spawns_with_args_cwd_env_and_stdin() {
     let f = Fixture::new();
@@ -603,6 +606,7 @@ fn runner_reports_missing_claude_without_spawning() {
     assert!(!f.path("distill").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_kills_on_abort() {
     let f = Fixture::new();
@@ -622,6 +626,7 @@ fn runner_kills_on_abort() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_does_not_spawn_when_already_aborted() {
     let f = Fixture::new();
@@ -637,6 +642,7 @@ fn runner_does_not_spawn_when_already_aborted() {
     assert!(!marker.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_times_out_against_the_input() {
     let f = Fixture::new();
@@ -648,6 +654,7 @@ fn runner_times_out_against_the_input() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_passes_errors_through_the_parser() {
     let f = Fixture::new();
@@ -668,6 +675,7 @@ fn runner_passes_errors_through_the_parser() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn runner_turns_silent_exit_into_stderr_error() {
     let f = Fixture::new();

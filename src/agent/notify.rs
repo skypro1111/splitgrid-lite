@@ -16,28 +16,41 @@
 //! UNUserNotificationCenter needs an app bundle: an unbundled `cargo run` only
 //! logs what it would have shown.
 
+#[cfg(target_os = "macos")]
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use futures::StreamExt as _;
+#[cfg(target_os = "macos")]
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::App;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+#[cfg(target_os = "macos")]
 use objc2::{AllocAnyThread, define_class, msg_send};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSString};
+#[cfg(target_os = "macos")]
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationContent, UNNotificationPresentationOptions,
     UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
+#[cfg(target_os = "macos")]
 const MAX_TEXT: usize = 200;
 /// System Settings → Notifications (where the user turns ours back on).
-pub const SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+pub const SETTINGS_URL: &str = crate::platform::NOTIFY_SETTINGS_URL;
 
 /// What a notification opens when clicked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,23 +68,76 @@ pub struct Alert<'a> {
     pub body: &'a str,
 }
 
-enum Event {
-    Activate(Target),
-    /// The authorization status changed: Settings may show or drop its hint.
-    Status,
+fn identifier(terminal: &str) -> String {
+    format!("agent.{terminal}")
 }
 
-/// From any thread (completion handlers run on private queues) to the gpui task.
-static EVENTS: OnceLock<UnboundedSender<Event>> = OnceLock::new();
-/// UNAuthorizationStatus as last read; -1 until known.
-static STATUS: AtomicIsize = AtomicIsize::new(-1);
+#[cfg(not(target_os = "macos"))]
+mod win_backend {
+    use super::*;
+    use std::cell::RefCell;
 
-thread_local! {
-    /// The center keeps its delegate weakly.
-    static DELEGATE: OnceCell<Retained<Delegate>> = const { OnceCell::new() };
-    /// Terminals with a notification out (main thread only).
-    static POSTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    thread_local! {
+        static POSTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    }
+
+    pub fn available() -> bool {
+        !cfg!(test)
+    }
+
+    pub fn init(_enabled: bool, _cx: &mut App) {}
+    pub fn request_authorization() {}
+    pub fn refresh_status_throttled() {}
+    pub fn denied() -> bool {
+        false
+    }
+
+    pub fn post(alert: &Alert) {
+        if !available() {
+            log::info!("[notify] (test, not shown) {} — {}", alert.title, alert.body);
+            return;
+        }
+        let _ = identifier(&alert.target.terminal);
+        POSTED.with(|p| p.borrow_mut().insert(alert.target.terminal.clone()));
+        #[cfg(target_os = "windows")]
+        crate::platform::post_toast(alert.title, alert.subtitle, alert.body);
+    }
+
+    pub fn withdraw<'a>(terminals: impl IntoIterator<Item = &'a str>) {
+        POSTED.with(|p| {
+            let mut p = p.borrow_mut();
+            for t in terminals {
+                p.remove(t);
+            }
+        });
+    }
 }
+
+#[cfg(not(target_os = "macos"))]
+#[allow(unused_imports)]
+pub use win_backend::{available, denied, init, post, refresh_status_throttled, request_authorization, withdraw};
+
+#[cfg(target_os = "macos")]
+mod mac_backend {
+    use super::*;
+
+    enum Event {
+        Activate(Target),
+        /// The authorization status changed: Settings may show or drop its hint.
+        Status,
+    }
+
+    /// From any thread (completion handlers run on private queues) to the gpui task.
+    static EVENTS: OnceLock<UnboundedSender<Event>> = OnceLock::new();
+    /// UNAuthorizationStatus as last read; -1 until known.
+    static STATUS: AtomicIsize = AtomicIsize::new(-1);
+
+    thread_local! {
+        /// The center keeps its delegate weakly.
+        static DELEGATE: OnceCell<Retained<Delegate>> = const { OnceCell::new() };
+        /// Terminals with a notification out (main thread only).
+        static POSTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    }
 
 /// Whether this process runs from an app bundle (UNUserNotificationCenter throws without one).
 pub fn available() -> bool {
@@ -91,10 +157,6 @@ fn send(ev: Event) {
 
 fn clip(s: &str) -> Retained<NSString> {
     NSString::from_str(&s.chars().take(MAX_TEXT).collect::<String>())
-}
-
-fn identifier(terminal: &str) -> String {
-    format!("agent.{terminal}")
 }
 
 // ── The delegate ─────────────────────────────────────────────────────────────
@@ -328,6 +390,11 @@ fn debug_selftest(cx: &mut App) {
     })
     .detach();
 }
+} // mod mac_backend
+
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)]
+pub use mac_backend::{available, denied, init, post, refresh_status_throttled, request_authorization, withdraw};
 
 #[cfg(test)]
 mod tests {

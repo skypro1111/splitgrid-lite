@@ -9,6 +9,8 @@
 //!
 //! The app decides whether to serve ([`Endpoint::from_env_values`]) and calls [`start`] once.
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 pub mod protocol;
 
 use anyhow::Context as _;
@@ -24,13 +26,20 @@ use protocol::{
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(unix)]
 use std::sync::mpsc;
 
+#[cfg(unix)]
 type Job = (Request, mpsc::Sender<Response>);
 
 /// Where to serve the command line.
@@ -54,6 +63,13 @@ impl Endpoint {
 }
 
 /// Starts serving the command line on `endpoint`. Logs and returns on failure.
+#[cfg(not(unix))]
+pub fn start(_cx: &mut App, _endpoint: Endpoint) {
+    eprintln!("gpui-agent: Unix socket control server is not supported on this platform");
+}
+
+/// Starts serving the command line on `endpoint`. Logs and returns on failure.
+#[cfg(unix)]
 pub fn start(cx: &mut App, endpoint: Endpoint) {
     let Some(path) = socket_path(endpoint) else {
         return;
@@ -86,6 +102,7 @@ pub fn start(cx: &mut App, endpoint: Endpoint) {
 
 /// The socket to serve on: the one named, or one in the shared apps folder, announced there so
 /// `gpui-agent attach` can find this app.
+#[cfg(unix)]
 fn socket_path(endpoint: Endpoint) -> Option<PathBuf> {
     let dir = match endpoint {
         Endpoint::Socket(path) => return Some(path),
@@ -119,6 +136,7 @@ fn socket_path(endpoint: Endpoint) -> Option<PathBuf> {
 }
 
 /// Creates `dir` (and its parents) and makes it readable by its owner only.
+#[cfg(unix)]
 fn owner_only_dir(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -198,6 +216,7 @@ impl Picks {
 
 /// Listens on `path`, replacing a stale socket but nothing else, and makes the socket
 /// owner-only: whoever can connect can drive the app and read what it shows.
+#[cfg(unix)]
 fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     use std::os::unix::fs::FileTypeExt as _;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -210,6 +229,7 @@ fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 fn accept(listener: UnixListener, jobs: async_channel::Sender<Job>) {
     for stream in listener.incoming().flatten() {
         let jobs = jobs.clone();
@@ -217,6 +237,7 @@ fn accept(listener: UnixListener, jobs: async_channel::Sender<Job>) {
     }
 }
 
+#[cfg(unix)]
 fn serve(stream: UnixStream, jobs: async_channel::Sender<Job>) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -830,8 +851,7 @@ fn scroll(position: Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Endpoint, bind, owner_only_dir};
-    use std::os::unix::fs::PermissionsExt as _;
+    use super::Endpoint;
     use std::path::PathBuf;
 
     #[test]
@@ -846,8 +866,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_and_folder_are_owner_only() {
+        use super::{bind, owner_only_dir};
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("state/.apps");
         owner_only_dir(&apps).unwrap();
@@ -860,8 +883,10 @@ mod tests {
         let _again = bind(&path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_never_removes_a_file_that_is_not_a_socket() {
+        use super::bind;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         std::fs::write(&path, "keep").unwrap();

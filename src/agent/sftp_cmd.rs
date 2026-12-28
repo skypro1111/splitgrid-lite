@@ -54,7 +54,7 @@ pub fn add_env(cfg: &AgentConfig, env: &mut std::collections::HashMap<String, St
         return;
     }
     env.insert("SPLITGRID_SFTP_ENDPOINT".into(), format!("http://127.0.0.1:{}/sftp", cfg.port));
-    env.insert("SPLITGRID_SFTP_CLI".into(), cfg.helpers.join("splitgrid-sftp.sh").to_string_lossy().into_owned());
+    env.insert("SPLITGRID_SFTP_CLI".into(), cfg.helpers.join(crate::platform::helper_script_name("splitgrid-sftp")).to_string_lossy().into_owned());
     env.insert("SPLITGRID_SFTP_TOKEN".into(), cfg.token.clone());
     if write {
         env.insert("SPLITGRID_SFTP_WRITE".into(), "1".into());

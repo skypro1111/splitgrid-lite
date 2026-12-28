@@ -42,6 +42,7 @@ pub struct ListenPort {
 
 /// One machine-wide snapshot: every process, and which pids listen on which ports.
 #[derive(Debug)]
+#[cfg(test)]
 pub struct Scan {
     pub rows: Vec<Row>,
     pub ports_by_pid: HashMap<i32, BTreeSet<u16>>,
@@ -231,11 +232,13 @@ pub fn tree_pids(rows: &[Row], root: i32) -> Vec<i32> {
 
 /// `root` and everything below it, depth-first, children by pid
 /// (Electron's collectProcessTree).
+#[cfg(test)]
 pub fn tree_entries(rows: &[Row], root: i32) -> Vec<TreeEntry> {
     ProcIndex::new(rows).tree_entries(root)
 }
 
 /// Sum a terminal's tree and collect the ports its processes listen on.
+#[cfg(test)]
 pub fn summarize(scan: &Scan, root: i32) -> TreeSummary {
     let idx = ProcIndex::new(&scan.rows);
     let mut pids = Vec::new();
@@ -301,9 +304,11 @@ const CACHE_FOR: Duration = Duration::from_millis(1000);
 const LSOF_TIMEOUT: Duration = Duration::from_millis(1500);
 const PS_TIMEOUT: Duration = Duration::from_millis(3000);
 
+#[cfg(test)]
 static CACHE: Mutex<Option<(Instant, Arc<Scan>)>> = Mutex::new(None);
 /// Singleflight guard so multiple windows polling at once share one `ps` pass.
-static PS_CACHE: Mutex<Option<(Instant, Instant, Arc<Vec<Row>>)>> = Mutex::new(None);
+type PsCacheEntry = (Instant, Instant, Arc<Vec<Row>>);
+static PS_CACHE: Mutex<Option<PsCacheEntry>> = Mutex::new(None);
 static PS_LOCK: Mutex<()> = Mutex::new(());
 
 fn scan_ps(fresh: bool) -> (bool, Instant, Arc<Vec<Row>>) {
@@ -315,9 +320,13 @@ fn scan_ps(fresh: bool) -> (bool, Instant, Arc<Vec<Row>>) {
         return (true, *taken_at, rows.clone());
     }
     let at = Instant::now();
-    match run("/bin/ps", &PS_ARGS, PS_TIMEOUT) {
-        Some(out) => {
-            let rows = Arc::new(parse_ps(&out));
+    #[cfg(unix)]
+    let listed = run("/bin/ps", &PS_ARGS, PS_TIMEOUT).map(|out| parse_ps(&out));
+    #[cfg(windows)]
+    let listed = Some(list_windows_rows());
+    match listed {
+        Some(rows) => {
+            let rows = Arc::new(rows);
             *PS_CACHE.lock().unwrap() = Some((Instant::now(), at, rows.clone()));
             (true, at, rows)
         }
@@ -325,22 +334,55 @@ fn scan_ps(fresh: bool) -> (bool, Instant, Arc<Vec<Row>>) {
     }
 }
 
-/// Query listening TCP ports ONLY for `pids` (skips `lsof` completely when empty).
+#[cfg(windows)]
+fn list_windows_rows() -> Vec<Row> {
+    crate::platform::snapshot_processes()
+        .into_iter()
+        .map(|r| Row { pid: r.pid, ppid: r.ppid, rss_bytes: r.rss_bytes, cpu_seconds: 0., cpu_percent: 0., command: r.image_path })
+        .collect()
+}
+
+#[cfg(windows)]
+fn parse_netstat_listening(output: &str) -> HashMap<i32, BTreeSet<u16>> {
+    let mut map: HashMap<i32, BTreeSet<u16>> = HashMap::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[3].eq_ignore_ascii_case("LISTENING") {
+            if let Some(port) = cols[1].rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+                && let Ok(pid) = cols[4].parse::<i32>()
+            {
+                map.entry(pid).or_default().insert(port);
+            }
+        }
+    }
+    map
+}
+
+/// Query listening TCP ports ONLY for `pids` (skips `lsof`/`netstat` completely when empty).
 fn scan_ports_for_pids(pids: &[i32]) -> HashMap<i32, BTreeSet<u16>> {
     if pids.is_empty() {
         return HashMap::new();
     }
-    let mut pid_arg = String::with_capacity(pids.len() * 6);
-    for (i, pid) in pids.iter().enumerate() {
-        if i > 0 {
-            pid_arg.push(',');
+    #[cfg(unix)]
+    {
+        let mut pid_arg = String::with_capacity(pids.len() * 6);
+        for (i, pid) in pids.iter().enumerate() {
+            if i > 0 {
+                pid_arg.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(pid_arg, "{pid}");
         }
-        use std::fmt::Write as _;
-        let _ = write!(pid_arg, "{pid}");
+        run("/usr/sbin/lsof", &["-nP", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:LISTEN", "-Fpn"], LSOF_TIMEOUT)
+            .map(|o| parse_lsof(&o))
+            .unwrap_or_default()
     }
-    run("/usr/sbin/lsof", &["-nP", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:LISTEN", "-Fpn"], LSOF_TIMEOUT)
-        .map(|o| parse_lsof(&o))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        let mut all = run("netstat.exe", &["-ano", "-p", "TCP"], LSOF_TIMEOUT).map(|o| parse_netstat_listening(&o)).unwrap_or_default();
+        all.retain(|pid, _| pids.contains(pid));
+        all
+    }
 }
 
 /// Run the full process + targeted-port scan and aggregate all terminal trees
@@ -411,6 +453,7 @@ fn run(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
 
 /// Every process and listening port now. Blocking: call off the UI thread.
 /// `fresh` skips the cache (right after a kill).
+#[cfg(test)]
 pub fn scan(fresh: bool) -> Arc<Scan> {
     if !fresh
         && let Some((at, scan)) = CACHE.lock().unwrap().as_ref()
@@ -419,6 +462,7 @@ pub fn scan(fresh: bool) -> Arc<Scan> {
         return scan.clone();
     }
     let at = Instant::now();
+    #[cfg(unix)]
     let scan = Arc::new(match run("/bin/ps", &PS_ARGS, PS_TIMEOUT) {
         Some(out) => Scan {
             rows: parse_ps(&out),
@@ -428,6 +472,13 @@ pub fn scan(fresh: bool) -> Arc<Scan> {
             at,
         },
         None => Scan { rows: Vec::new(), ports_by_pid: HashMap::new(), supported: false, at },
+    });
+    #[cfg(windows)]
+    let scan = Arc::new(Scan {
+        rows: list_windows_rows(),
+        ports_by_pid: run("netstat.exe", &["-ano", "-p", "TCP"], LSOF_TIMEOUT).map(|o| parse_netstat_listening(&o)).unwrap_or_default(),
+        supported: true,
+        at,
     });
     *CACHE.lock().unwrap() = Some((Instant::now(), scan.clone()));
     scan
@@ -456,14 +507,12 @@ pub fn check_kill_target(rows: &[Row], root: i32, pid: i32) -> Result<(), String
 /// Signal one process of a terminal's tree, after re-checking it still belongs
 /// there (a pid may have been reused since the list was drawn). Blocking.
 pub fn kill_in_tree(root: i32, pid: i32, signal: Signal) -> Result<(), String> {
+    #[cfg(unix)]
     let rows = run("/bin/ps", &PS_ARGS, PS_TIMEOUT).map(|o| parse_ps(&o)).ok_or("Couldn't list processes")?;
+    #[cfg(windows)]
+    let rows = list_windows_rows();
     check_kill_target(&rows, root, pid)?;
-    let sig = match signal {
-        Signal::Term => libc::SIGTERM,
-        Signal::Kill => libc::SIGKILL,
-    };
-    // SAFETY: a plain syscall; the pid was just checked to be a descendant of the terminal's shell.
-    if unsafe { libc::kill(pid, sig) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+    crate::platform::kill_pid(pid, matches!(signal, Signal::Kill))
 }
 
 // ── Presentation helpers (TerminalProcessesButton / WorkspaceTaskManager) ────

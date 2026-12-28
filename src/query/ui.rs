@@ -211,11 +211,7 @@ pub fn badge(dialect: &str) -> Div {
 
 /// HH:MM:SS, local time, for the Output log.
 pub fn clock() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r only writes the struct we own.
-    unsafe { libc::localtime_r(&now, &mut tm) };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
 /// "1.2 s", "34 ms".

@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use crate::store::{CandidateChunk, NoteInput};
 use crate::transcripts::TranscriptChunk;
 use crate::util::{
-    CancelToken, collapse_ws, drain, js_trim, len16, lower_priority, sha1_hex, signal, slice16,
+    CancelToken, collapse_ws, drain, js_trim, len16, lower_priority, sha1_hex, slice16,
+    terminate_pid,
 };
 use crate::{ChunkKind, DecisionNoteKind};
 
@@ -664,8 +665,15 @@ pub fn claude_env() -> Vec<(String, String)> {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    }
 }
 
 /// resolveClaudeExecutable: a configured path (an absolute one must exist, a
@@ -677,12 +685,17 @@ pub fn resolve_claude_executable(configured: Option<&Path>) -> Option<PathBuf> {
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v)
         .unwrap_or_default();
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let on_path = |name: &str| {
+        let names: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
+            vec![format!("{name}.exe"), format!("{name}.cmd"), format!("{name}.bat"), name.to_owned()]
+        } else {
+            vec![name.to_owned()]
+        };
         path_var
-            .split(':')
+            .split(sep)
             .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join(name))
-            .find(|p| is_executable_file(p))
+            .find_map(|d| names.iter().map(|n| Path::new(d).join(n)).find(|p| is_executable_file(p)))
     };
     if let Some(c) = configured
         .map(|c| c.to_string_lossy().trim().to_string())
@@ -780,7 +793,7 @@ pub fn run_cli(
                 if total <= max_out {
                     buf.extend_from_slice(&chunk[..n]);
                 } else {
-                    signal(pid, libc::SIGTERM);
+                    terminate_pid(pid);
                 }
             }
             (buf, total)
@@ -807,7 +820,7 @@ pub fn run_cli(
             if !cancel.is_cancelled() {
                 timed_out = true;
             }
-            signal(pid, libc::SIGTERM);
+            terminate_pid(pid);
             term_sent = Some(Instant::now());
         }
         if term_sent.is_some_and(|t| t.elapsed() >= KILL_GRACE) {

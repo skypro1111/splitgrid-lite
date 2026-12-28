@@ -1,4 +1,4 @@
-//! The WKWebView behind a browser pane: built by wry as a child NSView of the
+//! The WKWebView behind a browser pane on macOS: built by wry as a child NSView of the
 //! gpui window's view, then driven directly through WebKit (frame, visibility,
 //! history, snapshots, async JS) where wry has no API for it.
 //!
@@ -24,37 +24,7 @@ use objc2_web_kit::{WKContentWorld, WKSnapshotConfiguration, WKWebView};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewBuilderExtDarwin as _, WebViewExtMacOS as _, WryWebView};
 
-/// Page → pane notifications, posted from WebKit callbacks (main thread) and
-/// drained by the pane's task, outside any entity update.
-#[derive(Debug)]
-pub(super) enum Signal {
-    /// Something may have changed (URL, title, history): re-read the page state.
-    Sync,
-    LoadStarted,
-    LoadFinished,
-    Ipc(String),
-    /// window.open / target=_blank: Electron hands web links to the OS browser.
-    OpenExternal(String),
-    /// A click landed in the page.
-    Focus,
-}
-
-/// What a page posts through `window.ipc` for the pane itself, not the bridge.
-pub(super) const PANE_IPC_PREFIX: &str = "__sg_pane:";
-
-/// Tells the pane about SPA navigations (history API, hash changes), which
-/// WebKit's navigation delegate never reports.
-const URL_HOOK_SCRIPT: &str = r#"(function () {
-  if (window.__sgPaneHooks) return;
-  window.__sgPaneHooks = true;
-  var post = function () { try { window.ipc.postMessage('__sg_pane:url'); } catch (e) {} };
-  ['pushState', 'replaceState'].forEach(function (k) {
-    var orig = history[k];
-    history[k] = function () { var r = orig.apply(this, arguments); post(); return r; };
-  });
-  addEventListener('popstate', post);
-  addEventListener('hashchange', post);
-})();"#;
+use super::{EditAction, Options, PANE_IPC_PREFIX, Signal, URL_HOOK_SCRIPT};
 
 /// The body `eval` runs through callAsyncJavaScript: an indirect eval keeps
 /// evaluateJavaScript's semantics (global scope, completion value) and the
@@ -71,7 +41,7 @@ use eval_return;
 /// Turns `__sgValue` into the JSON text the pane parses.
 const EVAL_RETURN: &str = eval_return!();
 
-pub(super) struct Native {
+pub(in crate::browser) struct Native {
     webview: wry::WebView,
     wk: Retained<WryWebView>,
     monitor: Option<Retained<AnyObject>>,
@@ -89,12 +59,6 @@ pub(super) struct Native {
     alpha: Cell<f64>,
     destroyed: Cell<bool>,
     _keep: RefCell<Vec<Box<dyn std::any::Any>>>,
-}
-
-pub(super) struct Options<'a> {
-    pub url: &'a str,
-    pub store_id: [u8; 16],
-    pub scripts: &'a [String],
 }
 
 impl Native {
@@ -162,11 +126,7 @@ impl Native {
         let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
         let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
 
-        // Keys: the page must not keep AppKit's first responder while gpui's focus is on another pane. If it does
-        // (it took it while focus was moving elsewhere), the keyboard is split: keys the page ignores (letters)
-        // bubble up to gpui's view and reach the focused terminal, while the ones it uses (space scrolls,
-        // backspace, arrows) are eaten. Hand the keyboard back before the key is dispatched, so this key already
-        // goes to gpui's view.
+        // Keys: the page must not keep AppKit's first responder while gpui's focus is on another pane.
         let page_focused = Rc::new(Cell::new(false));
         let (weak, focused) = (Weak::from_retained(&wk), page_focused.clone());
         let key_block = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
@@ -201,8 +161,6 @@ impl Native {
 
     // ── Geometry & visibility ───────────────────────────────────────────────
 
-    /// Allow (or forbid) the view on screen. Hiding is immediate; showing
-    /// waits for the next `place` with fresh bounds.
     pub fn set_shown(&self, shown: bool) {
         if self.destroyed.get() {
             return;
@@ -215,8 +173,6 @@ impl Native {
         self.shown.set(shown);
     }
 
-    /// Unfocused panes are dimmed (the CSS `.terminal-dim-overlay`); gpui can't
-    /// draw over the view, so it fades into the dark pane behind instead.
     pub fn set_dimmed(&self, dimmed: bool) {
         let alpha = if dimmed { 0.76 } else { 1. };
         if (self.alpha.get() - alpha).abs() > f64::EPSILON && !self.destroyed.get() {
@@ -225,7 +181,6 @@ impl Native {
         }
     }
 
-    /// Put the view over `(x, y, w, h)`: window points, top-left origin.
     pub fn place(&self, x: f64, y: f64, w: f64, h: f64) {
         if self.destroyed.get() {
             return;
@@ -239,8 +194,6 @@ impl Native {
             }
             return;
         }
-        // Fast path: when DevTools isn't docked inside our superview, skip ObjC
-        // superview/bounds/frame queries on steady-state GPUI frames.
         if !self.devtools_open()
             && let Some((lx, ly, lw, lh)) = self.last_frame.get()
             && (lx - x).abs() < 0.25
@@ -253,7 +206,6 @@ impl Native {
         let Some(parent) = (unsafe { self.wk.superview() }) else { return };
         let fy = if parent.isFlipped() { y } else { parent.bounds().size.height - y - h };
         let frame = (x, fy, w, h);
-        // Against the view's real frame: WebKit moves it too (a docked inspector).
         let f = self.wk.frame();
         if (f.origin.x - x).abs() >= 0.25
             || (f.origin.y - fy).abs() >= 0.25
@@ -269,15 +221,12 @@ impl Native {
         self.last_frame.set(Some((x, y, w, h)));
     }
 
-    /// The applied native frame (bottom-left origin), the parent's height and
-    /// whether the view is hidden, for diagnostics.
     pub fn debug_frame(&self) -> String {
         let f = self.wk.frame();
         let parent_h = unsafe { self.wk.superview() }.map(|p| p.bounds().size.height);
         format!("({}, {}, {}, {}) in a {parent_h:?}pt-high view, hidden={}", f.origin.x, f.origin.y, f.size.width, f.size.height, self.wk.isHidden())
     }
 
-    /// Viewport in CSS px.
     pub fn viewport(&self) -> (f32, f32) {
         let (w, h) = self.size.get();
         let zoom = unsafe { self.wk().pageZoom() }.max(0.01);
@@ -295,7 +244,6 @@ impl Native {
         }
     }
 
-    /// Whether gpui's focus is on this pane; while it isn't, the page never keeps the keyboard.
     pub fn set_page_focused(&self, focused: bool) {
         self.page_focused.set(focused);
         if !focused {
@@ -303,7 +251,6 @@ impl Native {
         }
     }
 
-    /// Give the page the keyboard (when it's on screen).
     pub fn focus(&self) {
         if self.destroyed.get() || self.wk.isHidden() || self.holds_keyboard() {
             return;
@@ -313,7 +260,6 @@ impl Native {
         }
     }
 
-    /// Hand the keyboard back to gpui's view if the page holds it.
     pub fn release_keyboard(&self) {
         if !self.holds_keyboard() {
             return;
@@ -323,11 +269,18 @@ impl Native {
         }
     }
 
-    /// An editing command (copy:, paste:, …) for the page, when it holds the keyboard.
-    pub fn edit_command(&self, sel: Sel) -> bool {
+    pub fn edit_command(&self, action: EditAction) -> bool {
         if !self.holds_keyboard() {
             return false;
         }
+        let sel: Sel = match action {
+            EditAction::Copy => sel!(copy:),
+            EditAction::Cut => sel!(cut:),
+            EditAction::Paste => sel!(paste:),
+            EditAction::SelectAll => sel!(selectAll:),
+            EditAction::Undo => sel!(undo:),
+            EditAction::Redo => sel!(redo:),
+        };
         let Some(mtm) = MainThreadMarker::new() else { return false };
         unsafe { NSApplication::sharedApplication(mtm).sendAction_to_from(sel, None, None) }
     }
@@ -382,7 +335,6 @@ impl Native {
         unsafe { self.wk().stopLoading() };
     }
 
-    /// Page zoom (pane zoom × UI zoom); a no-op when it's already that.
     pub fn set_zoom(&self, factor: f64) {
         if self.destroyed.get() || (self.zoom.get() - factor).abs() < 1e-6 {
             return;
@@ -395,9 +347,6 @@ impl Native {
         self.webview.is_devtools_open()
     }
 
-    /// Open or close Web Inspector. WebKit docks it into the page view's
-    /// superview (gpui's view) and resizes the page; `undock_devtools` moves it
-    /// to a window of its own once it is up.
     pub fn toggle_devtools(&self) {
         if self.webview.is_devtools_open() {
             self.webview.close_devtools();
@@ -406,7 +355,6 @@ impl Native {
         }
     }
 
-    /// Detach a docked Web Inspector; true once it is in its own window (or closed).
     pub fn undock_devtools(&self) -> bool {
         if !self.webview.is_devtools_open() {
             return true;
@@ -428,17 +376,11 @@ impl Native {
         }
     }
 
-    /// Run `script` in the page and resolve with its completion value as JSON.
     pub fn eval(&self, script: &str) -> oneshot::Receiver<anyhow::Result<serde_json::Value>> {
         let (tx, rx) = oneshot::channel();
         let wk = self.wk.clone();
         let source = script.to_owned();
         call_async(&self.wk, EVAL_BODY, script, move |result| match result {
-            // The page's CSP forbids eval (the agent's script is trusted; the
-            // page's policy is what blocks it): run the script as an awaited
-            // expression instead, and if it is statements rather than an
-            // expression, through evaluateJavaScript (exempt from CSP too, but
-            // a Promise result can't be awaited there).
             Err(message) if is_eval_blocked(&message) => {
                 let body = format!("const __sgValue = await (\n{source}\n);\n{EVAL_RETURN}");
                 let (wk2, source2) = (wk.clone(), source.clone());
@@ -456,7 +398,6 @@ impl Native {
         rx
     }
 
-    /// PNG of the visible page at the screen's scale.
     pub fn snapshot(&self) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
         let (tx, rx) = oneshot::channel();
         let Some(mtm) = MainThreadMarker::new() else {
@@ -472,7 +413,6 @@ impl Native {
                 }
                 (Some(image), None) => match extract_snapshot(image) {
                     Ok(SnapshotPixels::Raw { width, height, spp, data }) => {
-                        // Run zlib PNG encoding off the macOS main thread so the UI never freezes.
                         std::thread::spawn(move || {
                             let _ = tx.send(encode_png(width, height, spp, &data));
                         });
@@ -497,7 +437,6 @@ impl Native {
         rx
     }
 
-    /// Remove the view now (the pane closed); later calls are no-ops.
     pub fn destroy(&self) {
         if self.destroyed.replace(true) {
             return;
@@ -520,7 +459,6 @@ impl Drop for Native {
     }
 }
 
-/// A key for this window while the page holds the keyboard but gpui's focus is elsewhere: gpui's view takes it back.
 fn give_back_keyboard(wk: &WryWebView, event: &NSEvent, mtm: MainThreadMarker) {
     let (Some(window), Some(event_window)) = (wk.window(), event.window(mtm)) else { return };
     if !std::ptr::eq(&*window, &*event_window) {
@@ -555,8 +493,6 @@ fn on_mouse_down(wk: &WryWebView, event: &NSEvent, mtm: MainThreadMarker, tx: &m
     }
 }
 
-/// callAsyncJavaScript in the page world with `__sgSource` bound to `source`;
-/// `done` gets the JSON the body returns, parsed, or the JS error message.
 fn call_async(wk: &WryWebView, body: &str, source: &str, done: impl FnOnce(Result<serde_json::Value, String>) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
         done(Err("eval off the main thread".into()));
@@ -588,7 +524,6 @@ fn is_eval_blocked(message: &str) -> bool {
     message.contains("unsafe-eval") || message.contains("EvalError") || message.contains("Refused to evaluate")
 }
 
-/// The JS exception text WebKit puts in a script error, else its description.
 fn js_error_message(error: &NSError) -> String {
     let info = error.userInfo();
     let key = NSString::from_str("WKJavaScriptExceptionMessage");
@@ -600,7 +535,6 @@ fn js_error_message(error: &NSError) -> String {
     error.localizedDescription().to_string()
 }
 
-/// evaluateJavaScript, its result turned to JSON by Foundation.
 fn evaluate_plain(wk: &WryWebView, script: &str, tx: oneshot::Sender<anyhow::Result<serde_json::Value>>) {
     let tx = RefCell::new(Some(tx));
     let block = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
@@ -628,8 +562,6 @@ enum SnapshotPixels {
     Png(Vec<u8>),
 }
 
-/// Extract uncompressed pixel bytes quickly on the main thread so PNG zlib
-/// compression can run on a background thread.
 fn extract_snapshot(image: &NSImage) -> anyhow::Result<SnapshotPixels> {
     let tiff: Retained<NSData> = image.TIFFRepresentation().context("snapshot has no bitmap")?;
     let rep = NSBitmapImageRep::imageRepWithData(&tiff).context("snapshot bitmap unreadable")?;
@@ -654,7 +586,6 @@ fn extract_snapshot(image: &NSImage) -> anyhow::Result<SnapshotPixels> {
             }
         }
     }
-    // Fallback for uncommon pixel layouts.
     let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }.context("PNG encoding failed")?;
     Ok(SnapshotPixels::Png(png.to_vec()))
 }

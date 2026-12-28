@@ -13,10 +13,8 @@
 //! ([`prune`]); the whole folder is held to [`QUOTA_BYTES`] and [`QUOTA_FILES`].
 
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -186,12 +184,9 @@ impl Drop for Uploads {
 
 /// A new file for an upload: `<data_dir>/remote-uploads/<session>/<time>-<random>.<ext>`, created exclusively.
 fn create(data_dir: &Path, session: &str, ext: &str) -> io::Result<(File, PathBuf)> {
-    let base: OwnedFd = File::open(data_dir)?.into();
-    let root = sub_dir(&base, DIR)?;
-    let dir = sub_dir(&root, session)?;
     for _ in 0..8 {
         let name = format!("{}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"), suffix());
-        match new_file(&dir, &name) {
+        match crate::platform::create_upload_file(data_dir, DIR, session, &name) {
             Ok(f) => return Ok((f, data_dir.join(DIR).join(session).join(name))),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -205,44 +200,6 @@ fn create(data_dir: &Path, session: &str, ext: &str) -> io::Result<(File, PathBu
 fn suffix() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     (0..6).map(|_| CHARS[rand::random_range(0..CHARS.len())] as char).collect()
-}
-
-/// The folder `name` in `parent`, created 0700 when missing; never through a link.
-fn sub_dir(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
-    let c = CString::new(name)?;
-    // SAFETY: `parent` is an open descriptor and `c` a NUL-terminated name; the results are checked.
-    unsafe {
-        if libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) != 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e);
-            }
-        }
-        let fd = libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = OwnedFd::from_raw_fd(fd);
-        // An existing folder (or the umask) may have left it looser.
-        if libc::fchmod(fd.as_raw_fd(), 0o700) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(fd)
-    }
-}
-
-/// A new file `name` in `dir`, 0600, created exclusively and never through a link.
-fn new_file(dir: &OwnedFd, name: &str) -> io::Result<File> {
-    let c = CString::new(name)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: as in `sub_dir`.
-    unsafe {
-        let fd = libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(File::from(OwnedFd::from_raw_fd(fd)))
-    }
 }
 
 /// The session folders of `root` (real folders, not links), and what is in each, without following links.

@@ -69,6 +69,9 @@ pub struct ManagerState {
     volume: Option<Entity<SliderState>>,
     _volume_sub: Option<Subscription>,
     sound_menu: bool,
+    /// Windows Default Terminal: cached WSL distro list and dropdown open state.
+    wsl_distros: Option<Vec<String>>,
+    wsl_distro_menu: bool,
     /// The focus-mode shortcut recorder is waiting for a chord.
     pub(crate) recording: bool,
     hotkey_hint: Option<&'static str>,
@@ -379,6 +382,7 @@ impl AppView {
         );
 
         let terminal_card = card("Terminal", None)
+            .when(cfg!(target_os = "windows"), |d| d.child(self.windows_shell_picker(cx)))
             .child(div().mt(px(14.)).child(toggle(
                 "mouse-scroll",
                 "Mouse wheel scroll in tmux / screen",
@@ -616,6 +620,136 @@ impl AppView {
                     })),
             )
             .when(open, |d| d.child(deferred(anchored().child(menu)).with_priority(2)))
+    }
+
+    /// Windows only: Default Terminal picker (`PowerShell`, `CMD`, `WSL (bash)`) + WSL distro dropdown.
+    fn windows_shell_picker(&self, cx: &mut Context<Self>) -> Div {
+        use crate::model::store::WindowsTerminalShell;
+        let native = self.store.settings();
+        let current = native.windows_terminal_shell;
+        let current_distro = native.windows_wsl_distro.clone();
+        let distros = self.manager.wsl_distros.clone().unwrap_or_default();
+        let distro_open = self.manager.wsl_distro_menu;
+
+        let choices = [WindowsTerminalShell::PowerShell, WindowsTerminalShell::Cmd, WindowsTerminalShell::Wsl];
+        let buttons = div().flex().items_center().gap(px(8.)).children(choices.into_iter().map(|shell| {
+            let active = shell == current;
+            let distro_keep = current_distro.clone();
+            control(
+                match shell {
+                    WindowsTerminalShell::PowerShell => "win-shell-powershell",
+                    WindowsTerminalShell::Cmd => "win-shell-cmd",
+                    WindowsTerminalShell::Wsl => "win-shell-wsl",
+                },
+                active,
+            )
+            .text_color(if active { ACCENT } else { TEXT_PRIMARY })
+            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .child(shell.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let _ = this.store.save_windows_terminal_shell(shell, distro_keep.clone());
+                if shell == WindowsTerminalShell::Wsl && this.manager.wsl_distros.is_none() {
+                    this.manager.wsl_distros = Some(crate::terminal::shell::list_wsl_distros());
+                }
+                cx.notify();
+            }))
+        }));
+
+        let distro_label = current_distro.as_deref().unwrap_or("Default distro").to_owned();
+        let distro_menu = div()
+            .id("wsl-distro-menu")
+            .mt(px(4.))
+            .min_w(px(190.))
+            .py(px(4.))
+            .flex()
+            .flex_col()
+            .bg(bg_surface())
+            .border_1()
+            .border_color(border())
+            .rounded(px(9.))
+            .shadow(vec![BoxShadow { color: c(hexa(0, 0.45)), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.manager.wsl_distro_menu = false;
+                cx.notify();
+            }))
+            .child({
+                let selected = current_distro.is_none();
+                div()
+                    .id("wsl-distro-default")
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .map(|d| if selected { d.bg(hexa(0x228df2, 0.14)).text_color(ACCENT) } else { d.text_color(TEXT_PRIMARY).hover(|d| d.bg(bg_hover())) })
+                    .child("Default distro")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.manager.wsl_distro_menu = false;
+                        let _ = this.store.save_windows_terminal_shell(WindowsTerminalShell::Wsl, None);
+                        cx.notify();
+                    }))
+            })
+            .children(distros.into_iter().map(|name| {
+                let selected = current_distro.as_deref() == Some(name.as_str());
+                let chosen = name.clone();
+                div()
+                    .id(SharedString::from(format!("wsl-distro-{name}")))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .map(|d| if selected { d.bg(hexa(0x228df2, 0.14)).text_color(ACCENT) } else { d.text_color(TEXT_PRIMARY).hover(|d| d.bg(bg_hover())) })
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.manager.wsl_distro_menu = false;
+                        let _ = this.store.save_windows_terminal_shell(WindowsTerminalShell::Wsl, Some(chosen.clone()));
+                        cx.notify();
+                    }))
+            }));
+
+        div()
+            .mt(px(14.))
+            .child(row("Default terminal").child(buttons))
+            .when(current == WindowsTerminalShell::Wsl, |d| {
+                d.child(
+                    row("WSL distro")
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    control("wsl-distro-select", distro_open)
+                                        .min_w(px(190.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .text_color(TEXT_PRIMARY)
+                                        .child(distro_label)
+                                        .child(div().text_color(TEXT_MUTED).text_size(px(10.)).child("▾"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.manager.wsl_distros.is_none() {
+                                                this.manager.wsl_distros = Some(crate::terminal::shell::list_wsl_distros());
+                                            }
+                                            this.manager.wsl_distro_menu = !this.manager.wsl_distro_menu;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(distro_open, |d| d.child(deferred(anchored().child(distro_menu)).with_priority(2))),
+                        )
+                        .child(ghost_button("wsl-distro-refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| {
+                            this.manager.wsl_distros = Some(crate::terminal::shell::list_wsl_distros());
+                            cx.notify();
+                        }))),
+                )
+            })
+            .child(hint("PowerShell prefers pwsh.exe (PowerShell 7) when installed and falls back to powershell.exe. Applies to newly opened terminals."))
     }
 
     /// General's stateful controls, made when the Settings window opens.

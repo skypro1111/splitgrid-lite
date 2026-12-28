@@ -23,6 +23,8 @@ hex = "0.4"
 # hashed bytes are exactly the served bytes).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 notify = "8"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

@@ -14,22 +14,41 @@
 //! a client that stops reading is dropped (it can re-attach and get the
 //! replay), never allowed to stall the shell.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, Read as _, Write as _};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read as _};
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use alacritty_terminal::event::{OnResize as _, WindowSize};
+#[cfg(unix)]
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty as _, Pty, Shell};
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{Meta, SessionInfo};
-use crate::proto::{self, Decoder, Size, kind};
+use crate::meta::Meta;
+#[cfg(unix)]
+use crate::meta::SessionInfo;
+use crate::proto;
+#[cfg(unix)]
+use crate::proto::{Decoder, Size, kind};
+#[cfg(unix)]
 use crate::ring::Ring;
+#[cfg(unix)]
 use crate::sys;
 
 /// What Lite asks a new daemon for.
@@ -55,10 +74,13 @@ pub struct SpawnSpec {
 }
 
 /// Pending keyboard input beyond this stops reading clients until the shell catches up.
+#[cfg(unix)]
 const PTY_IN_CAP: usize = 1024 * 1024;
 /// A client with more unsent output than this is dropped.
+#[cfg(unix)]
 const CLIENT_OUT_CAP: usize = 32 * 1024 * 1024;
 /// How long a killed shell has between SIGHUP and SIGKILL.
+#[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 pub fn main() -> ! {
@@ -75,6 +97,7 @@ pub fn main() -> ! {
             std::process::exit(2);
         }
     }
+    #[cfg(unix)]
     sys::close_inherited_fds();
     let mut input = Vec::new();
     if let Err(e) = io::stdin().read_to_end(&mut input) {
@@ -88,44 +111,53 @@ pub fn main() -> ! {
             std::process::exit(2);
         }
     };
-    launch(spec)
+    #[cfg(unix)]
+    launch(spec);
+    #[cfg(windows)]
+    crate::daemon_win::launch(spec)
 }
 
-/// `splitgrid-ptyd job --spec-file F --ready-file R --label L`: run as a
-/// launchd job (see crate::launchd), in the foreground. The spec comes from a
-/// 0600 file Lite wrote (deleted at once); "ok …" / "err …" goes to the ready
-/// file, which Lite polls. No fork: the job's process is the daemon.
+/// `splitgrid-ptyd job --spec-file F --ready-file R [--label L]`: run in the
+/// foreground as a detached job (launchd on macOS, DETACHED_PROCESS on Windows).
 fn job_main(args: &[String]) -> ! {
-    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(PathBuf::from);
-    let (Some(spec_file), Some(ready), Some(label)) = (flag("--spec-file"), flag("--ready-file"), flag("--label")) else {
-        eprintln!("usage: splitgrid-ptyd job --spec-file F --ready-file R --label L");
-        std::process::exit(2);
-    };
-    let label = label.to_string_lossy().into_owned();
-    sys::close_inherited_fds();
-    let report = |line: String| {
-        let tmp = ready.with_extension("tmp");
-        if std::fs::write(&tmp, line).is_ok() {
-            let _ = std::fs::rename(&tmp, &ready);
-        }
-    };
-    let spec = std::fs::read(&spec_file).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<SpawnSpec>(&b).map_err(|e| e.to_string()));
-    let _ = std::fs::remove_file(&spec_file);
-    let started = spec.and_then(|s| Daemon::start(s).map_err(|e| e.to_string()));
-    match started {
-        Ok(mut d) => {
-            report(format!("ok {} {}\n", d.child_pid, std::process::id()));
-            d.job_label = Some(label);
-            d.run()
-        }
-        Err(e) => {
-            report(format!("err {e}\n"));
-            crate::launchd::remove_detached(&label);
-            std::process::exit(1);
+    #[cfg(windows)]
+    {
+        crate::daemon_win::job_main(args)
+    }
+    #[cfg(unix)]
+    {
+        let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(PathBuf::from);
+        let (Some(spec_file), Some(ready), Some(label)) = (flag("--spec-file"), flag("--ready-file"), flag("--label")) else {
+            eprintln!("usage: splitgrid-ptyd job --spec-file F --ready-file R --label L");
+            std::process::exit(2);
+        };
+        let label = label.to_string_lossy().into_owned();
+        sys::close_inherited_fds();
+        let report = |line: String| {
+            let tmp = ready.with_extension("tmp");
+            if std::fs::write(&tmp, line).is_ok() {
+                let _ = std::fs::rename(&tmp, &ready);
+            }
+        };
+        let spec = std::fs::read(&spec_file).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<SpawnSpec>(&b).map_err(|e| e.to_string()));
+        let _ = std::fs::remove_file(&spec_file);
+        let started = spec.and_then(|s| Daemon::start(s).map_err(|e| e.to_string()));
+        match started {
+            Ok(mut d) => {
+                report(format!("ok {} {}\n", d.child_pid, std::process::id()));
+                d.job_label = Some(label);
+                d.run()
+            }
+            Err(e) => {
+                report(format!("err {e}\n"));
+                crate::launchd::remove_detached(&label);
+                std::process::exit(1);
+            }
         }
     }
 }
 
+#[cfg(unix)]
 fn launch(spec: SpawnSpec) -> ! {
     let mut fds = [0 as RawFd; 2];
     // SAFETY: pipe/fork/setsid/dup2 at start-up, single-threaded.
@@ -178,6 +210,7 @@ fn launch(spec: SpawnSpec) -> ! {
     }
 }
 
+#[cfg(unix)]
 struct Conn {
     s: UnixStream,
     dec: Decoder,
@@ -194,6 +227,7 @@ struct Conn {
     dead: bool,
 }
 
+#[cfg(unix)]
 impl Conn {
     fn new(s: UnixStream) -> Self {
         Self {
@@ -267,6 +301,7 @@ impl Conn {
     }
 }
 
+#[cfg(unix)]
 pub struct Daemon {
     socket: PathBuf,
     socket_ino: u64,
@@ -289,6 +324,7 @@ pub struct Daemon {
     job_label: Option<String>,
 }
 
+#[cfg(unix)]
 impl Daemon {
     pub fn start(spec: SpawnSpec) -> io::Result<Self> {
         let socket = spec.socket.clone();

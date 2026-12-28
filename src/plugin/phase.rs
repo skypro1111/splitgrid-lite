@@ -62,13 +62,12 @@ impl Phase {
 
 /// One sentence on why a plugin process ended.
 pub fn exit_reason(status: Option<ExitStatus>, error: Option<&str>) -> String {
-    use std::os::unix::process::ExitStatusExt as _;
     if let Some(e) = error {
         return format!("The plugin was stopped: {e}");
     }
     match status {
         Some(s) if s.code() == Some(0) => "The plugin exited.".into(),
-        Some(s) => match (s.code(), s.signal()) {
+        Some(s) => match (s.code(), crate::platform::exit_signal(&s)) {
             (Some(code), _) => format!("The plugin exited with status {code}."),
             (None, Some(sig)) => format!("The plugin was killed by signal {sig}."),
             (None, None) => "The plugin stopped.".into(),
@@ -79,13 +78,25 @@ pub fn exit_reason(status: Option<ExitStatus>, error: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
     use super::{Input, Phase, exit_reason};
 
+    fn status_from_code(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt as _;
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
     fn exited(code: i32, stderr: &[&str]) -> Input {
-        Input::Exited { status: Some(ExitStatus::from_raw(code << 8)), error: None, stderr: stderr.iter().map(|s| s.to_string()).collect() }
+        Input::Exited { status: Some(status_from_code(code)), error: None, stderr: stderr.iter().map(|s| s.to_string()).collect() }
     }
 
     #[test]
@@ -116,8 +127,12 @@ mod tests {
     fn spawn_failures_and_exit_reasons() {
         let p = Phase::Starting.step(Input::SpawnFailed("Permission denied".into()));
         assert!(matches!(&p, Phase::Stopped { reason, .. } if reason == "Could not start the plugin: Permission denied"));
-        assert_eq!(exit_reason(Some(ExitStatus::from_raw(0)), None), "The plugin exited.");
-        assert_eq!(exit_reason(Some(ExitStatus::from_raw(9)), None), "The plugin was killed by signal 9.");
+        assert_eq!(exit_reason(Some(status_from_code(0)), None), "The plugin exited.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(exit_reason(Some(ExitStatus::from_raw(9)), None), "The plugin was killed by signal 9.");
+        }
         assert_eq!(exit_reason(None, Some("protocol mismatch")), "The plugin was stopped: protocol mismatch");
         assert_eq!(exit_reason(None, None), "The plugin stopped.");
     }

@@ -205,14 +205,11 @@ fn on_url(url: &str, cx: &mut App) {
     });
 }
 
-/// This Mac's name, as the relay shows it.
+/// This machine's name, as the relay shows it.
 fn device_name() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it on success.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-    let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]).into_owned() } else { String::new() };
+    let name = crate::platform::hostname();
     let name = name.trim_end_matches(".local").to_owned();
-    if name.is_empty() { "Mac".into() } else { name }
+    if name.is_empty() { crate::platform::default_device_name().into() } else { name }
 }
 
 /// A session seen through the window's hooks.

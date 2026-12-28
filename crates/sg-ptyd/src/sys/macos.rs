@@ -1,8 +1,10 @@
-//! The few syscalls the daemon and its clients need (macOS).
+//! The few syscalls the daemon and its clients need (macOS / Unix).
 
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+
+use super::label;
 
 /// The effective uid of the peer of a connected unix socket.
 pub fn peer_uid(fd: RawFd) -> io::Result<u32> {
@@ -270,35 +272,6 @@ pub fn proc_cwd(pid: i32) -> Option<String> {
     Some(path.to_string_lossy().into_owned()).filter(|p| !p.is_empty())
 }
 
-/// A short name for a command line: the agent CLI, the interpreter's script,
-/// else the executable's basename ("-zsh" → "zsh"), as Lite labels panes.
-pub fn label(argv: &[String]) -> String {
-    const AGENTS: [&str; 4] = ["claude", "codex", "cursor", "opencode"];
-    const INTERPRETERS: [&str; 14] = ["node", "nodejs", "bun", "deno", "python", "python3", "ruby", "php", "npx", "pnpm", "yarn", "sh", "bash", "zsh"];
-    let joined = argv.join(" ").to_lowercase();
-    if let Some(agent) = AGENTS.iter().find(|a| joined.contains(*a)) {
-        return (*agent).to_owned();
-    }
-    let base = |p: &str| -> String {
-        let p = p.trim_start_matches('-');
-        p.rsplit('/').next().unwrap_or(p).trim_end_matches(':').to_owned()
-    };
-    let Some(first) = argv.first() else {
-        return String::new();
-    };
-    let exe = base(first);
-    if INTERPRETERS.iter().any(|i| i.eq_ignore_ascii_case(&exe))
-        && let Some(script) = argv[1..].iter().find(|a| !a.starts_with('-'))
-    {
-        let b = script.rsplit('/').next().unwrap_or(script);
-        let b = [".js", ".mjs", ".cjs", ".ts", ".py", ".rb"].iter().fold(b, |b, ext| b.strip_suffix(ext).unwrap_or(b));
-        if !b.is_empty() {
-            return b.to_owned();
-        }
-    }
-    exe
-}
-
 /// The foreground job of a PTY, named.
 pub fn foreground(master: RawFd) -> Option<crate::meta::Foreground> {
     let pid = foreground_pgrp(master);
@@ -348,10 +321,10 @@ mod tests {
     }
 
     #[test]
-    fn labels() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(label(&v(&["-zsh"])), "zsh");
-        assert_eq!(label(&v(&["node", "/x/claude/cli.js"])), "claude");
-        assert_eq!(label(&v(&["npm", "run", "dev"])), "npm");
+    fn closes_without_crashing_and_reads_own_process() {
+        let me = std::process::id() as i32;
+        assert!(argv(me).is_some());
+        assert!(proc_name(me).is_some());
+        assert!(proc_cwd(me).is_some());
     }
 }

@@ -27,7 +27,6 @@ aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
 futures = "0.3"
-libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -49,21 +48,8 @@ russh-sftp = "3"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 scrypt = { version = "0.11", default-features = false }
 env_logger = "0.11"
-# The browser pane: WKWebView embedded as a child NSView of the gpui window.
-# objc2 crates pinned to the line wry is built against.
+# The browser pane: WKWebView on macOS, WebView2 on Windows, embedded as a child of the gpui window.
 wry = { version = "0.55", default-features = false, features = ["devtools"] }
-objc2 = { version = "0.6", features = ["exception"] }
-block2 = "0.6"
-objc2-foundation = "0.3"
-objc2-app-kit = "0.3"
-objc2-web-kit = "0.3"
-objc2-core-foundation = "0.3"
-# Agent notifications (src/agent/notify.rs): UNUserNotificationCenter.
-objc2-user-notifications = { version = "0.3", default-features = false, features = [
-    "std", "bitflags", "block2",
-    "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse",
-    "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter",
-] }
 sql-core = { path = "crates/sql-core" }
 sql-lang = { path = "crates/sql-lang" }
 sql-postgres = { path = "crates/sql-postgres" }
@@ -94,6 +80,43 @@ ui-agent = { path = "crates/ui-agent", optional = true, features = ["screenshots
 
 [features]
 ui-agent = ["dep:ui-agent", "gpui-kit/test-support"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# objc2 crates pinned to the line wry is built against.
+objc2 = { version = "0.6", features = ["exception"] }
+block2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+objc2-core-foundation = "0.3"
+# Agent notifications (src/platform/macos.rs): UNUserNotificationCenter.
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "block2",
+    "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse",
+    "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+webview2-com = "0.38"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"

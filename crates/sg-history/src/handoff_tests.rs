@@ -183,6 +183,7 @@ fn summary_args_are_a_tool_less_one_shot_sonnet_run() {
     assert!(flag("--system-prompt").contains("## Where it stopped"));
 }
 
+#[cfg(unix)]
 fn fake_claude(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let exe = dir.join("claude");
@@ -191,6 +192,7 @@ fn fake_claude(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
     exe
 }
 
+#[cfg(unix)]
 #[test]
 fn summarize_returns_stdout_and_turns_failures_into_messages() {
     let dir = tempfile::tempdir().unwrap();

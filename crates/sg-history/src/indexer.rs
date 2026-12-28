@@ -323,6 +323,7 @@ impl HistoryIndexer {
 
     /// Write one transcript into every workspace DB whose folder contains one of `cwds` and that has not seen this
     /// size/mtime yet, parsing it at most once. Returns the number of chunks that now need embedding.
+    #[allow(clippy::too_many_arguments)]
     fn write_file(
         &self,
         file: &TranscriptFile,

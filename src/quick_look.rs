@@ -7,21 +7,31 @@
 //! application's and its delegate's classes at first use; the items come from
 //! `Source`.
 
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 use objc2::encode::Encode as _;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, Sel};
+#[cfg(target_os = "macos")]
 use objc2::{AllocAnyThread, MainThreadMarker, define_class, msg_send, sel};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSApplication;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSString, NSURL};
 
 // QLPreviewPanel lives in QuickLookUI, part of Quartz.
+#[cfg(target_os = "macos")]
 #[link(name = "Quartz", kind = "framework")]
 unsafe extern "C" {}
 
+#[cfg(target_os = "macos")]
 thread_local! {
     /// The file shown (main thread only, like the panel).
     static ITEM: RefCell<Option<Retained<NSURL>>> = const { RefCell::new(None) };
@@ -29,6 +39,7 @@ thread_local! {
     static HOOKED: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "SplitGridQuickLookSource"]
@@ -48,14 +59,17 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 fn source() -> Retained<Source> {
     SOURCE.with_borrow_mut(|s| s.get_or_insert_with(|| unsafe { msg_send![Source::alloc(), init] }).clone())
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C-unwind" fn accepts(_this: *mut AnyObject, _cmd: Sel, _panel: *mut AnyObject) -> Bool {
     Bool::YES
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C-unwind" fn begin(_this: *mut AnyObject, _cmd: Sel, panel: *mut AnyObject) {
     let src = source();
     unsafe {
@@ -63,6 +77,7 @@ unsafe extern "C-unwind" fn begin(_this: *mut AnyObject, _cmd: Sel, panel: *mut 
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C-unwind" fn end(_this: *mut AnyObject, _cmd: Sel, panel: *mut AnyObject) {
     unsafe {
         let _: () = msg_send![panel, setDataSource: std::ptr::null::<AnyObject>()];
@@ -70,6 +85,7 @@ unsafe extern "C-unwind" fn end(_this: *mut AnyObject, _cmd: Sel, panel: *mut An
 }
 
 /// Make the application (and its delegate) the panel's controller.
+#[cfg(target_os = "macos")]
 fn hook(mtm: MainThreadMarker) {
     if HOOKED.replace(true) {
         return;
@@ -99,9 +115,16 @@ fn hook(mtm: MainThreadMarker) {
     }
 }
 
+/// Preview `path` in Quick Look on macOS, or open with the default viewer on Windows.
+#[cfg(not(target_os = "macos"))]
+pub fn show(path: &Path) -> bool {
+    crate::platform::quick_look_show(path)
+}
+
 /// Preview `path` in the panel over the window (switching to it when the
 /// panel is already open). False when the panel is unavailable or didn't take
 /// our items; an Objective-C exception counts as that, not a crash.
+#[cfg(target_os = "macos")]
 pub fn show(path: &Path) -> bool {
     let Some(mtm) = MainThreadMarker::new() else { return false };
     let Some(cls) = AnyClass::get(c"QLPreviewPanel") else {
@@ -148,7 +171,7 @@ pub fn show(path: &Path) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     #[test]
     fn the_preview_panel_class_is_linked() {

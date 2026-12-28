@@ -106,8 +106,7 @@ fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
 
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)?;
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    crate::platform::restrict_file_private(path)?;
     Ok(())
 }
 

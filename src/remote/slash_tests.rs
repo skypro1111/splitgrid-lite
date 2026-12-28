@@ -164,6 +164,7 @@ fn antigravity_skills() {
     assert_eq!(list[0].source, "builtin");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_skill_is_followed() {
     let home = tempfile::tempdir().unwrap();

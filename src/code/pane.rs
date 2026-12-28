@@ -94,25 +94,11 @@ fn load(path: &Path, parse: bool) -> Result<Loaded, String> {
 /// an existing file), with the target's mode from the start (0600 for a new file).
 fn write_file(path: &Path, buf: &sg_editor::Buffer) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target.parent().unwrap_or(Path::new("."));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mode = std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o7777);
-    let (tmp, file) = {
-        let mut attempt = 0;
-        loop {
-            let tmp = dir.join(format!(".{name}.sg-save-{:016x}", rand::random::<u64>()));
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(&tmp) {
-                Ok(f) => break (tmp, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => attempt += 1,
-                Err(e) => return Err(e),
-            }
-        }
-    };
+    let (tmp, file) = crate::platform::open_editor_temp(dir, &name, &target)?;
     let res = (|| {
-        // The umask may have narrowed the mode at creation.
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
         buf.write_to(&mut w)?;
         w.flush()?;
@@ -1680,6 +1666,7 @@ mod load_tests {
         l
     }
 
+    #[cfg(unix)]
     #[test]
     fn saving_keeps_crlf_permissions_and_symlinks() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1697,6 +1684,7 @@ mod load_tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
     }
 
+    #[cfg(unix)]
     #[test]
     fn saving_creates_a_private_temp_file_that_follows_no_planted_link() {
         use std::os::unix::fs::PermissionsExt as _;

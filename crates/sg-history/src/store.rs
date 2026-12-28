@@ -11,6 +11,7 @@
 //! runs in WAL with a busy timeout so both apps can write it at once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -503,7 +504,7 @@ impl VectorCache {
             let row = &self.data[s * D..(s + 1) * D];
             // Accumulate in f32 across 4 lanes so LLVM emits NEON/AVX FMA instructions.
             let mut acc = [0.0f32; 4];
-            for (rc, qc) in row.chunks_exact(4).zip(query.chunks_exact(4)) {
+            for (rc, qc) in row.as_chunks::<4>().0.iter().zip(query.as_chunks::<4>().0.iter()) {
                 acc[0] += rc[0] * qc[0];
                 acc[1] += rc[1] * qc[1];
                 acc[2] += rc[2] * qc[2];
@@ -654,6 +655,7 @@ impl HistoryStore {
     /// The file is pre-created 0600 so its -wal / -shm siblings inherit it.
     pub fn open(db_path: &str) -> Result<Self> {
         let in_memory = db_path.is_empty() || db_path == ":memory:";
+        #[cfg(unix)]
         if !in_memory {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             if !Path::new(db_path).exists() {

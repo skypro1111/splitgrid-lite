@@ -208,10 +208,7 @@ pub fn extension_origin_host(origin: Option<&str>) -> Option<String> {
 }
 
 fn device_name() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it on success.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-    let name = if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned() } else { String::new() };
+    let name = crate::platform::hostname();
     if name.is_empty() { "SplitGrid Lite".into() } else { name }
 }
 
@@ -799,20 +796,10 @@ fn drop_locked(inner: &mut Inner, sid: u64, code: u16, reason: &str) {
     detach_locked(inner, sid, reason);
 }
 
-/// Write `bytes` as a 0600 file via a temp file + rename: these tokens ARE the
+/// Write `bytes` as a private file via a temp file + rename: these tokens ARE the
 /// credential for driving the user's browser.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    crate::platform::write_private_file(path, bytes)
 }
 
 // ─── WebSocket transport ─────────────────────────────────────────────────────
@@ -1121,8 +1108,12 @@ mod tests {
         assert!(e.ch.alive(sid) && e.ch.is_connected());
         // The token is on disk, 0600, and in Lite's own file.
         let file = e.dir.path().join(PAIRINGS_FILE);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

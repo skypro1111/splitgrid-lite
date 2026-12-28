@@ -521,9 +521,9 @@ impl BrowserPane {
         cx.notify();
     }
 
-    fn edit(&mut self, sel: objc2::runtime::Sel) {
+    fn edit(&mut self, action: native::EditAction) {
         if let Some(n) = &self.native {
-            n.edit_command(sel);
+            n.edit_command(action);
         }
     }
 
@@ -765,12 +765,12 @@ impl Render for BrowserPane {
             .on_action(cx.listener(|this, _: &Back, _, cx| this.back(cx)))
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.forward(cx)))
             .on_action(cx.listener(|this, _: &ToggleDevTools, _, cx| this.toggle_devtools(cx)))
-            .on_action(cx.listener(|this, _: &PageCopy, _, _| this.edit(objc2::sel!(copy:))))
-            .on_action(cx.listener(|this, _: &PageCut, _, _| this.edit(objc2::sel!(cut:))))
-            .on_action(cx.listener(|this, _: &PagePaste, _, _| this.edit(objc2::sel!(paste:))))
-            .on_action(cx.listener(|this, _: &PageSelectAll, _, _| this.edit(objc2::sel!(selectAll:))))
-            .on_action(cx.listener(|this, _: &PageUndo, _, _| this.edit(objc2::sel!(undo:))))
-            .on_action(cx.listener(|this, _: &PageRedo, _, _| this.edit(objc2::sel!(redo:))))
+            .on_action(cx.listener(|this, _: &PageCopy, _, _| this.edit(native::EditAction::Copy)))
+            .on_action(cx.listener(|this, _: &PageCut, _, _| this.edit(native::EditAction::Cut)))
+            .on_action(cx.listener(|this, _: &PagePaste, _, _| this.edit(native::EditAction::Paste)))
+            .on_action(cx.listener(|this, _: &PageSelectAll, _, _| this.edit(native::EditAction::SelectAll)))
+            .on_action(cx.listener(|this, _: &PageUndo, _, _| this.edit(native::EditAction::Undo)))
+            .on_action(cx.listener(|this, _: &PageRedo, _, _| this.edit(native::EditAction::Redo)))
             .child(toolbar)
             .child(page)
     }

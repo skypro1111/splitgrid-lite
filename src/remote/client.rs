@@ -1346,9 +1346,12 @@ mod tests {
         std::fs::write(elsewhere.join("x.png"), b"PNG!").unwrap();
         assert_eq!(p.file_chunk(&ask(&elsewhere.join("x.png").to_string_lossy(), "s1")), Err("files_disabled"), "another session's");
         assert_eq!(p.file_chunk(&ask(&format!("{listed}/../{}", PathBuf::from(&listed).file_name().unwrap().to_string_lossy()), "s1")), Err("files_disabled"));
-        let link = PathBuf::from(&listed).with_file_name("link.png");
-        std::os::unix::fs::symlink(elsewhere.join("x.png"), &link).unwrap();
-        assert_eq!(p.file_chunk(&ask(&link.to_string_lossy(), "s1")), Err("unknown_file"), "a link is never followed");
+        #[cfg(unix)]
+        {
+            let link = PathBuf::from(&listed).with_file_name("link.png");
+            std::os::unix::fs::symlink(elsewhere.join("x.png"), &link).unwrap();
+            assert_eq!(p.file_chunk(&ask(&link.to_string_lossy(), "s1")), Err("unknown_file"), "a link is never followed");
+        }
 
         hello["control"] = true.into();
         hello["files"] = true.into();

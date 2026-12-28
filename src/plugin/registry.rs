@@ -127,7 +127,6 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
 
     use super::{Availability, Registry};
 
@@ -135,12 +134,13 @@ mod tests {
     fn install(root: &std::path::Path, id: &str, name: &str) {
         let dir = root.join(id);
         fs::create_dir_all(dir.join("bin")).unwrap();
-        let exe = dir.join("bin/run");
+        let exec = if cfg!(windows) { "bin/run.cmd" } else { "bin/run" };
+        let exe = dir.join(exec);
         fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::set_executable(&exe).unwrap();
         let manifest = serde_json::json!({
             "id": id, "name": name, "version": "0.1.0", "protocol": sg_plugin::PROTOCOL,
-            "glyph": "◆", "color": "#e0a040", "exec": "bin/run",
+            "glyph": "◆", "color": "#e0a040", "exec": exec,
         });
         fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     }

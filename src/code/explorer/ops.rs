@@ -70,7 +70,7 @@ pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
     }
     if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        crate::platform::copy_symlink(from, to)
     } else if meta.is_dir() {
         std::fs::create_dir(to)?;
         for e in std::fs::read_dir(from)? {
@@ -89,8 +89,8 @@ pub fn move_path(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
     }
     match std::fs::rename(from, to) {
-        // EXDEV: another file system.
-        Err(e) if e.raw_os_error() == Some(18) => {
+        // EXDEV / ERROR_NOT_SAME_DEVICE: another file system.
+        Err(e) if crate::platform::is_cross_device_error(&e) => {
             copy_recursive(from, to)?;
             if from.symlink_metadata()?.is_dir() { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
         }
@@ -245,6 +245,7 @@ mod tests {
         assert!(r.join("to/dir").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn copies_symlinks_as_links() {
         let d = tempfile::tempdir().unwrap();

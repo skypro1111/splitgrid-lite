@@ -329,10 +329,11 @@ static RUN: Mutex<()> = Mutex::new(());
 
 impl Installer {
     pub fn new(data_dir: &Path) -> Self {
+        let hook_path = super::helpers_dir().join(crate::platform::helper_script_name("splitgrid-hook"));
         Self {
             env: Env::from_process(),
             // Canonical, as the Electron app writes its own (a dev build's path has `..`).
-            helper: super::helpers_dir().join("splitgrid-hook.sh").canonicalize().unwrap_or_else(|_| super::helpers_dir().join("splitgrid-hook.sh")),
+            helper: hook_path.canonicalize().unwrap_or(hook_path),
             skills_src: skills_dir(),
             data_dir: data_dir.to_path_buf(),
         }
@@ -722,11 +723,7 @@ fn remove_skill(root: &Path, name: &str) {
 /// The bundled skills: in the app bundle's Resources, else (a dev build) this
 /// repo's resources/skills.
 fn skills_dir() -> PathBuf {
-    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/skills")));
-    match bundled {
-        Some(dir) if dir.join("sg-browser/SKILL.md").is_file() => dir,
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/skills")),
-    }
+    crate::platform::skills_dir()
 }
 
 // ── sg-terminal's long-running-process policy (agent-skills/terminal-skill.ts) ──
@@ -836,14 +833,22 @@ fn named_commands(hook: &Value) -> impl Iterator<Item = &str> {
 fn handler(def: &HookDef, e: &EventMap, helper: &Path) -> Value {
     let mut command = format!("\"{}\" {}", helper.display(), e.splitgrid_event);
     if !e.reply.is_empty() {
-        command.push_str(&format!("; printf '%s\\n' '{}'", e.reply));
+        if cfg!(target_os = "windows") {
+            command.push_str(&format!(" & echo {}", e.reply));
+        } else {
+            command.push_str(&format!("; printf '%s\\n' '{}'", e.reply));
+        }
     }
     json!({ "type": "command", "command": command, "timeout": def.timeout_sec })
 }
 
 /// Ours: the helper reports the state, then the title is the agent and its folder.
 fn title_command(helper: &Path) -> String {
-    format!("\"{}\" status; printf 'agy · %s' \"${{PWD##*/}}\"", helper.display())
+    if cfg!(target_os = "windows") {
+        format!("\"{}\" status", helper.display())
+    } else {
+        format!("\"{}\" status; printf 'agy · %s' \"${{PWD##*/}}\"", helper.display())
+    }
 }
 
 /// Install our `title` command unless the user has one of their own; true when changed.
@@ -1299,14 +1304,14 @@ mod tests {
 
     /// A plugin folder in the fixture's data dir, with a skill named `skill` (never run: the exec is a dummy).
     fn plugin(f: &Fixture, id: &str, skill: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::plugin::plugins_dir(&f.inst.data_dir).join(id);
         fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::write(dir.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        let exec = if cfg!(windows) { "bin/run.cmd" } else { "bin/run" };
+        fs::write(dir.join(exec), "#!/bin/sh\nexit 0\n").unwrap();
+        crate::platform::set_executable(&dir.join(exec)).unwrap();
         fs::write(dir.join("SKILL.md"), body).unwrap();
         let m = json!({ "id": id, "name": id, "version": "1", "protocol": sg_plugin::PROTOCOL, "glyph": "◆", "color": "#e0a040",
-                        "exec": "bin/run", "skill": { "name": skill, "file": "SKILL.md" } });
+                        "exec": exec, "skill": { "name": skill, "file": "SKILL.md" } });
         fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
     }
 

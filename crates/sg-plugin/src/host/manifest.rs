@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -248,10 +249,22 @@ fn resolve_inside(dir: &Path, field: &'static str, rel: &str, executable: bool) 
     if !meta.is_file() {
         return Err(bad(PathProblem::NotAFile));
     }
-    if executable && meta.permissions().mode() & 0o111 == 0 {
+    if executable && !is_executable(&full, &meta) {
         return Err(bad(PathProblem::NotExecutable));
     }
     Ok(full)
+}
+
+#[cfg(unix)]
+fn is_executable(_path: &Path, meta: &fs::Metadata) -> bool {
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path, _meta: &fs::Metadata) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat" | "com" | "ps1"))
 }
 
 impl Manifest {
@@ -387,6 +400,6 @@ pub fn discover(plugins_dir: impl AsRef<Path>) -> Vec<Result<Manifest, Invalid>>
     dirs.into_iter().map(|dir| Manifest::load(&dir).map_err(|error| Invalid { dir, error })).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "manifest_tests.rs"]
 mod tests;

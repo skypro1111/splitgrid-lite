@@ -12,10 +12,12 @@ pub mod keys;
 pub mod links;
 pub mod mouse;
 pub mod procinfo;
+pub mod shell;
 pub mod view;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::{Arc, Mutex};
 
@@ -183,9 +185,13 @@ pub struct RemoteEnds {
 enum Io {
     Local {
         sender: EventLoopSender,
-        /// Our own handle on the PTY master: asks the kernel which process group
+        /// Our own handle on the PTY master on Unix: asks the kernel which process group
         /// owns the terminal (the foreground job), without touching the I/O thread.
+        #[cfg(unix)]
         master: Option<OwnedFd>,
+        /// Child shell PID on Windows (ConPTY has no `tcgetpgrp`; Toolhelp walks its tree).
+        #[cfg(windows)]
+        child_pid: Option<i32>,
     },
     Remote(tokio::sync::mpsc::UnboundedSender<RemoteCmd>),
     /// A persistent session in a `splitgrid-ptyd` daemon (crate::ptyd).
@@ -262,24 +268,47 @@ impl Terminal {
 
         let mut env = extra_env;
         add_shell_env(&mut env);
+        let working_directory = cwd.or_else(std::env::home_dir);
+        let chosen_shell = shell::configured_shell(working_directory.as_deref()).map(shell::ShellCommand::into_tty_shell);
         let options = tty::Options {
-            shell: None, // the user's login shell, as alacritty resolves it
-            working_directory: cwd.or_else(std::env::home_dir),
+            shell: chosen_shell,
+            working_directory,
             drain_on_exit: true,
             env,
+            #[cfg(windows)]
+            escape_args: true,
         };
 
         let term = Term::new(Config::default(), &size.term_size(), listener.clone());
         let term = Arc::new(FairMutex::new(term));
         let pty = tty::new(&options, size.window_size(), 0)?;
-        // SAFETY: dup of a valid open fd; we own the copy.
-        let dup = unsafe { libc::dup(pty.file().as_raw_fd()) };
-        let master = (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) });
+        #[cfg(unix)]
+        let master = {
+            // SAFETY: dup of a valid open fd; we own the copy.
+            let dup = unsafe { libc::dup(pty.file().as_raw_fd()) };
+            (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) })
+        };
+        #[cfg(windows)]
+        let child_pid = pty.child_watcher().pid().map(|p| p.get() as i32);
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = event_loop.channel();
         event_loop.spawn();
 
-        Ok((Self { term, io: Io::Local { sender, master }, size, tap: None }, rx))
+        Ok((
+            Self {
+                term,
+                io: Io::Local {
+                    sender,
+                    #[cfg(unix)]
+                    master,
+                    #[cfg(windows)]
+                    child_pid,
+                },
+                size,
+                tap: None,
+            },
+            rx,
+        ))
     }
 
     /// A terminal whose bytes come from elsewhere (an SSH channel): the caller
@@ -340,20 +369,34 @@ impl Terminal {
 
     /// The foreground process (name, cwd), e.g. ("claude", "/path/to/repo").
     pub fn foreground(&self) -> Option<procinfo::Process> {
+        #[cfg(unix)]
         match &self.io {
             Io::Local { master, .. } => procinfo::foreground(master.as_ref()?.as_raw_fd()),
             Io::Daemon(s) => procinfo::foreground(s.master()?),
+            Io::Remote(_) => None,
+        }
+        #[cfg(windows)]
+        match &self.io {
+            Io::Local { child_pid, .. } => procinfo::foreground_pid((*child_pid)?),
+            Io::Daemon(s) => procinfo::foreground_pid(s.pid()),
             Io::Remote(_) => None,
         }
     }
 
     /// The shell's pid (the PTY session's leader); None for a remote shell.
     pub fn session_leader(&self) -> Option<i32> {
+        #[cfg(unix)]
         match &self.io {
             // SAFETY: a plain syscall on an fd we own.
             Io::Local { master, .. } => Some(unsafe { libc::tcgetsid(master.as_ref()?.as_raw_fd()) }).filter(|p| *p > 0),
             // The daemon told us at attach; the passed master confirms it while the session lives.
             Io::Daemon(s) => s.master().map(|m| unsafe { libc::tcgetsid(m) }).filter(|p| *p > 0).or(Some(s.pid())),
+            Io::Remote(_) => None,
+        }
+        #[cfg(windows)]
+        match &self.io {
+            Io::Local { child_pid, .. } => *child_pid,
+            Io::Daemon(s) => Some(s.pid()).filter(|p| *p > 0),
             Io::Remote(_) => None,
         }
     }

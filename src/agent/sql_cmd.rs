@@ -63,7 +63,7 @@ pub fn add_env(cfg: &AgentConfig, env: &mut HashMap<String, String>) {
         return;
     }
     env.insert("SPLITGRID_SQL_ENDPOINT".into(), format!("http://127.0.0.1:{}/sql", cfg.port));
-    env.insert("SPLITGRID_SQL_CLI".into(), cfg.helpers.join("splitgrid-sql.sh").to_string_lossy().into_owned());
+    env.insert("SPLITGRID_SQL_CLI".into(), cfg.helpers.join(crate::platform::helper_script_name("splitgrid-sql")).to_string_lossy().into_owned());
     env.insert("SPLITGRID_SQL_TOKEN".into(), cfg.token.clone());
     if write {
         env.insert("SPLITGRID_SQL_WRITE".into(), "1".into());

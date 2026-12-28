@@ -5,15 +5,9 @@
 /// Input within this long counts as the user being there.
 pub const PRESENT_SECS: f64 = 30.0;
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
-}
-
 /// Seconds since the last keyboard, mouse or trackpad input in this login session.
 pub fn idle_secs() -> f64 {
-    // kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType.
-    unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) }
+    crate::platform::idle_secs()
 }
 
 /// The pane the user is looking at: `focused` (its shown workspace's focused pane) while the window is in front
