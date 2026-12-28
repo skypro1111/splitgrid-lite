@@ -6,6 +6,9 @@ import { dirname } from 'node:path';
 import type { AlertText } from './alerts';
 import { TOKEN_RE, type Apns, type ApnsEnv } from './apns';
 import { FCM_TOKEN_RE, type Fcm } from './fcm';
+import type { MuteSet, Mutes } from './protocol';
+
+export type { Mutes } from './protocol';
 
 export type PushPlatform = 'apns' | 'fcm';
 
@@ -37,20 +40,15 @@ const isDevice = (d: unknown): d is Device => {
   return TOKEN_RE.test(x.token) && (x.env === 'production' || x.env === 'sandbox');
 };
 
-/** What a user muted in the app: no push for these, though they still show (and count) there as usual. */
-export interface Mutes {
-  workspaces: { producerId: string; workspaceId: string }[];
-  sessions: { producerId: string; sessionId: string }[];
-}
-
 /** Most mutes of each kind per user: the oldest goes for a new one. */
 export const MAX_MUTES = 1000;
 const MUTE_ID_MAX = 512;
 const muteKey = (producerId: string, id: string) => `${producerId}\n${id}`;
 const isMuteId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MUTE_ID_MAX && !v.includes('\n');
 
-/** A user's mutes as kept: `producerId\nid` keys, oldest first. */
+/** A user's mutes as kept: global mute flag plus `producerId\nid` keys, oldest first. */
 interface MuteSets {
+  all: boolean;
   workspaces: Set<string>;
   sessions: Set<string>;
 }
@@ -77,10 +75,10 @@ export class PushStore {
       }
       for (const [id, m] of Object.entries(data.mutes ?? {})) {
         const x = m as Partial<Mutes> | null;
-        const sets: MuteSets = { workspaces: new Set(), sessions: new Set() };
+        const sets: MuteSets = { all: x?.all === true, workspaces: new Set(), sessions: new Set() };
         for (const w of Array.isArray(x?.workspaces) ? x.workspaces : []) if (isMuteId(w?.producerId) && isMuteId(w?.workspaceId)) sets.workspaces.add(muteKey(w.producerId, w.workspaceId));
         for (const v of Array.isArray(x?.sessions) ? x.sessions : []) if (isMuteId(v?.producerId) && isMuteId(v?.sessionId)) sets.sessions.add(muteKey(v.producerId, v.sessionId));
-        if (sets.workspaces.size || sets.sessions.size) this.muted.set(id, sets);
+        if (sets.all || sets.workspaces.size || sets.sessions.size) this.muted.set(id, sets);
       }
       if ('users' in data) {
         this.save();
@@ -147,15 +145,25 @@ export class PushStore {
     const m = this.muted.get(userId);
     const split = (k: string) => k.split('\n') as [string, string];
     return {
+      all: m?.all ?? false,
       workspaces: [...(m?.workspaces ?? [])].map(split).map(([producerId, workspaceId]) => ({ producerId, workspaceId })),
       sessions: [...(m?.sessions ?? [])].map(split).map(([producerId, sessionId]) => ({ producerId, sessionId })),
     };
   }
 
+  /** Mutes or unmutes all notifications for this user. */
+  setMuteAll(userId: string, muted: boolean): void {
+    const m = this.muted.get(userId) ?? { all: false, workspaces: new Set<string>(), sessions: new Set<string>() };
+    m.all = muted;
+    if (m.all || m.workspaces.size || m.sessions.size) this.muted.set(userId, m);
+    else this.muted.delete(userId);
+    this.save();
+  }
+
   /** Mutes or unmutes one workspace or session; false for ids that can't be one. */
   setMuted(userId: string, kind: 'workspace' | 'session', producerId: unknown, id: unknown, muted: boolean): boolean {
     if (!isMuteId(producerId) || !isMuteId(id)) return false;
-    const m = this.muted.get(userId) ?? { workspaces: new Set<string>(), sessions: new Set<string>() };
+    const m = this.muted.get(userId) ?? { all: false, workspaces: new Set<string>(), sessions: new Set<string>() };
     const set = kind === 'workspace' ? m.workspaces : m.sessions;
     const key = muteKey(producerId, id);
     set.delete(key);
@@ -163,16 +171,16 @@ export class PushStore {
       set.add(key);
       while (set.size > MAX_MUTES) set.delete(set.values().next().value!);
     }
-    if (m.workspaces.size || m.sessions.size) this.muted.set(userId, m);
+    if (m.all || m.workspaces.size || m.sessions.size) this.muted.set(userId, m);
     else this.muted.delete(userId);
     this.save();
     return true;
   }
 
-  /** The session, or its workspace, is muted. */
+  /** All notifications, the session, or its workspace is muted. */
   isMuted(userId: string, producerId: string, workspaceId: string, sessionId: string): boolean {
     const m = this.muted.get(userId);
-    return !!m && (m.sessions.has(muteKey(producerId, sessionId)) || m.workspaces.has(muteKey(producerId, workspaceId)));
+    return !!m && (m.all || m.sessions.has(muteKey(producerId, sessionId)) || m.workspaces.has(muteKey(producerId, workspaceId)));
   }
 
   private forget(platform: PushPlatform, token: string) {
@@ -200,6 +208,34 @@ export class PushStore {
     writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
+}
+
+export type MuteRequestResult = { ok: true; mutes: Mutes } | { ok: false; status: number; error: string };
+
+/** Applies a `PUT /api/push/mute` JSON body to `store` and returns the updated `Mutes` or a 400 error. */
+export function applyMuteRequest(store: PushStore, userId: string, b: Record<string, unknown>): MuteRequestResult {
+  if (b.kind !== 'all' && b.kind !== 'workspace' && b.kind !== 'session') {
+    return { ok: false, status: 400, error: 'kind: all, workspace or session' };
+  }
+  const muted = b.muted === true || b.muted === 'true';
+  if (b.kind === 'all') {
+    store.setMuteAll(userId, muted);
+    return { ok: true, mutes: store.mutes(userId) };
+  }
+  if (!store.setMuted(userId, b.kind, b.producerId, b.id, muted)) {
+    return { ok: false, status: 400, error: 'producerId and id: the ids to mute' };
+  }
+  return { ok: true, mutes: store.mutes(userId) };
+}
+
+/** Applies a producer's `muteSet` WS frame to `store` and returns the updated `Mutes`, or null if refused. */
+export function applyProducerMuteSet(store: PushStore, userId: string, producerId: string, msg: MuteSet): Mutes | null {
+  if (msg.kind === 'all') {
+    store.setMuteAll(userId, msg.muted);
+    return store.mutes(userId);
+  }
+  if (!store.setMuted(userId, 'workspace', producerId, msg.workspaceId, msg.muted)) return null;
+  return store.mutes(userId);
 }
 
 export interface PusherOptions {

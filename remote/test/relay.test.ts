@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item, Session, ToViewer } from '../lib/protocol';
+import { applyMuteRequest, applyProducerMuteSet, PushStore } from '../lib/push';
 import { CLOSE, Relay, type AlertEvent, type Conn, type FileSink, type PushRegisterEvent, type PushUnregisterEvent } from '../lib/relay';
 
 class FakeConn implements Conn {
@@ -1384,6 +1385,154 @@ describe('pushRegister and pushUnregister', () => {
     expect(unregistered).toHaveLength(2);
     expect(logs.length).toBe(bad.length);
     expect(v.conn.closed).toBeNull();
+  });
+});
+
+describe('mutes synchronization', () => {
+  it('delivers initial mutes right after snapshot (viewers) and right after hello (producers)', () => {
+    const store = new PushStore(null);
+    store.setMuteAll('user_a', true);
+    store.setMuted('user_a', 'workspace', 'dev1:env1', 'ws1', true);
+    store.setMuted('user_a', 'session', 'dev1:env1', 's1', true);
+    const expected = {
+      t: 'mutes',
+      all: true,
+      workspaces: [{ producerId: 'dev1:env1', workspaceId: 'ws1' }],
+      sessions: [{ producerId: 'dev1:env1', sessionId: 's1' }],
+    };
+
+    const { relay } = setup({
+      getMutes: (u) => store.mutes(u),
+      onProducerMuteSet: (u, pid, msg) => applyProducerMuteSet(store, u, pid, msg),
+    });
+
+    const p = connectProducer(relay, 'user_a');
+    expect(p.conn.take()).toEqual([expected]);
+
+    // A repeated hello on the same socket does not resend mutes.
+    p.send({ ...hello(), envName: 'Renamed' });
+    expect(p.conn.take()).toEqual([]);
+
+    const v = connectViewer(relay, 'user_a');
+    const frames = v.conn.take();
+    expect(frames[0].t).toBe('snapshot');
+    expect(frames[1]).toEqual(expected);
+
+    // Another user gets their own (empty) mute state.
+    const vb = connectViewer(relay, 'user_b');
+    expect(vb.conn.take()[1]).toEqual({ t: 'mutes', all: false, workspaces: [], sessions: [] });
+  });
+
+  it('handles producer muteSet (all and workspace), updates store, and broadcasts to all viewers and producers in the room', () => {
+    const store = new PushStore(null);
+    const { relay } = setup({
+      getMutes: (u) => store.mutes(u),
+      onProducerMuteSet: (u, pid, msg) => applyProducerMuteSet(store, u, pid, msg),
+    });
+
+    const p1 = connectProducer(relay, 'user_a', 'dev1', 'env1');
+    const p2 = connectProducer(relay, 'user_a', 'dev2', 'env2');
+    const pb = connectProducer(relay, 'user_b', 'dev1', 'env1');
+    const v1 = connectViewer(relay, 'user_a');
+    const v2 = connectViewer(relay, 'user_a');
+    const vb = connectViewer(relay, 'user_b');
+    p1.conn.take();
+    p2.conn.take();
+    pb.conn.take();
+    v1.conn.take();
+    v2.conn.take();
+    vb.conn.take();
+
+    // Producer 1 mutes all notifications.
+    p1.send({ t: 'muteSet', kind: 'all', muted: true });
+    const afterAll = { t: 'mutes', all: true, workspaces: [], sessions: [] };
+    expect(store.mutes('user_a')).toEqual({ all: true, workspaces: [], sessions: [] });
+    expect(v1.conn.take()).toEqual([afterAll]);
+    expect(v2.conn.take()).toEqual([afterAll]);
+    expect(p1.conn.take()).toEqual([afterAll]);
+    expect(p2.conn.take()).toEqual([afterAll]);
+    expect(vb.conn.take()).toEqual([]);
+    expect(pb.conn.take()).toEqual([]);
+
+    // Producer 2 mutes one of its workspaces; producerId is stamped from p2's hello.
+    p2.send({ t: 'muteSet', kind: 'workspace', workspaceId: 'ws-alpha', muted: true });
+    const afterWs = { t: 'mutes', all: true, workspaces: [{ producerId: 'dev2:env2', workspaceId: 'ws-alpha' }], sessions: [] };
+    expect(store.mutes('user_a')).toEqual({ all: true, workspaces: [{ producerId: 'dev2:env2', workspaceId: 'ws-alpha' }], sessions: [] });
+    expect(v1.conn.take()).toEqual([afterWs]);
+    expect(v2.conn.take()).toEqual([afterWs]);
+    expect(p1.conn.take()).toEqual([afterWs]);
+    expect(p2.conn.take()).toEqual([afterWs]);
+
+    // Producer 2 unmutes its workspace and Producer 1 unmutes all.
+    p2.send({ t: 'muteSet', kind: 'workspace', workspaceId: 'ws-alpha', muted: false });
+    p1.send({ t: 'muteSet', kind: 'all', muted: false });
+    const finalMutes = { t: 'mutes', all: false, workspaces: [], sessions: [] };
+    expect(v1.conn.take().at(-1)).toEqual(finalMutes);
+    expect(p2.conn.take().at(-1)).toEqual(finalMutes);
+    expect(store.mutes('user_a')).toEqual({ all: false, workspaces: [], sessions: [] });
+  });
+
+  it('broadcasts PUT /api/push/mute updates via broadcastMutes to viewers and producers without leaking empty rooms', () => {
+    const store = new PushStore(null);
+    const { relay } = setup({ getMutes: (u) => store.mutes(u) });
+
+    // Broadcasting to a user with no room is a no-op and does not allocate a room.
+    relay.broadcastMutes('ghost', { all: true, workspaces: [], sessions: [] });
+    expect(relay.stats().rooms).toBe(0);
+
+    const p1 = connectProducer(relay, 'user_a', 'dev1', 'env1');
+    const p2 = connectProducer(relay, 'user_a', 'dev2', 'env2');
+    const v1 = connectViewer(relay, 'user_a');
+    const vb = connectViewer(relay, 'user_b');
+    p1.conn.take();
+    p2.conn.take();
+    v1.conn.take();
+    vb.conn.take();
+
+    const r = applyMuteRequest(store, 'user_a', { kind: 'all', muted: true });
+    expect(r.ok).toBe(true);
+    if (r.ok) relay.broadcastMutes('user_a', r.mutes);
+
+    const frame = { t: 'mutes', all: true, workspaces: [], sessions: [] };
+    expect(v1.conn.take()).toEqual([frame]);
+    expect(p1.conn.take()).toEqual([frame]);
+    expect(p2.conn.take()).toEqual([frame]);
+    expect(vb.conn.take()).toEqual([]);
+  });
+
+  it('rejects malformed muteSet frames without closing the socket, and skips broadcast when callback returns null', () => {
+    const logs: string[] = [];
+    let calls = 0;
+    const { relay } = setup({
+      log: (m) => logs.push(m),
+      onProducerMuteSet: () => {
+        calls++;
+        return null;
+      },
+    });
+    const p = connectProducer(relay, 'user_a');
+    const v = connectViewer(relay, 'user_a');
+    p.conn.take();
+    v.conn.take();
+
+    const bad = [
+      { t: 'muteSet', kind: 'all', muted: 'true' },
+      { t: 'muteSet', kind: 'workspace', workspaceId: '', muted: true },
+      { t: 'muteSet', kind: 'workspace', workspaceId: 'a\nb', muted: true },
+      { t: 'muteSet', kind: 'workspace', workspaceId: 'x'.repeat(513), muted: true },
+      { t: 'muteSet', kind: 'workspace', muted: true },
+      { t: 'muteSet', kind: 'session', workspaceId: 's1', muted: true },
+    ];
+    for (const m of bad) p.send(m);
+    expect(calls).toBe(0);
+    expect(logs).toHaveLength(bad.length);
+    expect(p.conn.closed).toBeNull();
+
+    // Valid frame where callback returns null -> no broadcast.
+    p.send({ t: 'muteSet', kind: 'workspace', workspaceId: 'w'.repeat(512), muted: true });
+    expect(calls).toBe(1);
+    expect(v.conn.take()).toEqual([]);
+    expect(p.conn.take()).toEqual([]);
   });
 });
 

@@ -153,6 +153,8 @@ type Backlog = { t: "backlog"; id: string /* the relay's `open` id */; sessionId
 type Alert = { t: "alert"; sessionId: string; workspaceId: string;
                kind: "permission" | "question" | "waiting" | "finished";
                title: string /* ≤200 */; subtitle: string /* ≤300 */; body: string /* ≤1200 */ };  // see Push
+type MuteSet = { t: "muteSet"; kind: "all"; muted: boolean }
+             | { t: "muteSet"; kind: "workspace"; workspaceId: string /* ≤512, no newline */; muted: boolean };
 type CmdResult = { t: "cmdResult"; id: string; ok: boolean; error?: string;
                    data?: DirListing | { workspaceId: string } | { paneId: string } | FileChunk
                         | { received: number } | { path: string; size: number } };
@@ -178,8 +180,8 @@ Rules for Lite:
   `synced`. No items: a viewer asks for a session's history with `open`, answered by `backlog`.
 - Deltas (`tree`, `session`, `gone`, `commands`, new `items` in `seq` order) go out only while the last `viewers`
   count was above 0; Lite keeps its own state up to date either way, and the next `sync` sends it. Whatever the
-  count, Lite sends a repeated `hello` (names, launchers or flags changed), `control`, `cmdResult`, `backlog` and
-  `alert`.
+  count, Lite sends a repeated `hello` (names, launchers or flags changed), `control`, `cmdResult`, `backlog`,
+  `alert` and `muteSet`.
 - `backlog` answers `open`: the session's last 300 items (subagent sessions too), split as `items` are (each
   frame under 1 MiB); every frame but the last has `more: true`. A session Lite doesn't have: one frame with no
   items.
@@ -261,6 +263,9 @@ as a v2 window would:
 ```ts
 type Viewers = { t: "viewers"; count: number };   // after `hello`, and whenever the user's viewer count changes
 type Sync = { t: "sync" };                        // a viewer connected (or `hello` while viewers are there): send it all
+type MutesFrame = { t: "mutes"; all: boolean;
+                    workspaces: { producerId: string; workspaceId: string }[];
+                    sessions: { producerId: string; sessionId: string }[] };  // after `hello`, and on any mute change
 type Open = { t: "open"; id: string; sessionId: string };   // a viewer opened a session: answer with `backlog`
 type Cmd = { t: "cmd"; id: string; sessionId: string; action: "prompt"; text: string }
          | { t: "cmd"; id: string; sessionId: string; action: "interrupt" }
@@ -464,6 +469,9 @@ type Fwd = { t: "fwd"; producerId: string; msg: Hello | Tree | SessionUp | Items
 type Offline = { t: "offline"; producerId: string };          // also sent just before a replaced socket's hello
 type Removed = { t: "removed"; producerId: string };          // v1 only (dropped after 24 h offline); v2 never sends it
 type CmdAck = { t: "cmdResult"; id: string; ok: boolean; error?: string; data?: unknown /* as Lite sent it; dropped if malformed */ };
+type MutesFrame = { t: "mutes"; all: boolean;
+                    workspaces: { producerId: string; workspaceId: string }[];
+                    sessions: { producerId: string; sessionId: string }[] };  // after `snapshot`, and on any mute change
 ```
 
 Viewer → relay:
@@ -519,8 +527,12 @@ key and/or a Firebase service account configured; without either there are no pu
   one of the shown workspace and the Mac had keyboard or mouse input in the last 30 s (the same rule keeps the Mac's
   own banner back; an alert from any other pane, or after 30 s away, is shown). The app shows no notification of its
   own for a `watched` session either. A change of `watched` alone keeps the session's `updatedAt`.
-  Nor for a session the person muted in the app, or one of a muted workspace (`PUT /api/push/mute`, below): it
-  still shows and counts as waiting there, and the app shows no notification of its own for it.
+  Nor when all notifications are muted (`mutes.all`), or for a session the person muted in the app, or one of a
+  muted workspace (`PUT /api/push/mute` or producer `muteSet`, below): it still shows and counts as waiting there,
+  and the app shows no notification of its own for it. Mute state is synchronized two-way: changing a mute via
+  `PUT /api/push/mute` or a producer's `muteSet` broadcasts `{ t: "mutes", all, workspaces, sessions }` to all
+  connected viewers and producers of that user, and the relay sends the current `mutes` frame right after `snapshot`
+  (to viewers) and right after `hello` (to producers).
 - **What.** Lite writes the text. Title: the agent and what happened (`Claude Code · Permission needed`); subtitle:
   `window › workspace` (empty parts left out); body: the session's title, then the command asked for (`tool:
   summary`), the question with its options (`1. label`, a blank line between questions), or (waiting, finished)
@@ -539,9 +551,12 @@ key and/or a Firebase service account configured; without either there are no pu
   characters, and `env` is omitted), and `DELETE /api/push/device {token, platform?}` removes it (the app signs out).
   Clients may also send `pushRegister` / `pushUnregister` frames over the viewer WebSocket with the same fields.
   A `(platform, token)` pair belongs to the user who registered it last; up to 10 phones per user across platforms.
-  `PUT /api/push/mute {kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one (at most 1000 of
-  each kind per user, the oldest dropped); every answer carries `mutes: {workspaces: [{producerId, workspaceId}],
-  sessions: [{producerId, sessionId}]}`. `POST /api/push/test` sends a test push to the user's phones: 502 with the
+  `PUT /api/push/mute {kind: "all", muted}` or `{kind: "workspace"|"session", producerId, id, muted}` mutes or
+  unmutes globally or for one workspace/session (at most 1000 workspaces and 1000 sessions per user, the oldest
+  dropped), answers `{ok: true, native, route, mutes}`, and broadcasts `{t: "mutes", all, workspaces, sessions}` to
+  all connected viewers and producers of that user. Every `/api/push*` answer carries `mutes: {all: boolean,
+  workspaces: [{producerId, workspaceId}], sessions: [{producerId, sessionId}]}` (older saved `push.json` entries
+  without `all` default to `false`). `POST /api/push/test` sends a test push to the user's phones: 502 with the
   refusal if none took it, 409 if nothing is set up. Kept per user in `$DATA_DIR/push.json` (mode 600); without
   `DATA_DIR`, in memory only. Older saved device entries without `platform` default to `"apns"`. A file from a relay
   that still pushed through Bark has its `users` (the Bark keys) dropped and is written again at start.

@@ -7,7 +7,8 @@ import { alertText, BODY_MAX } from '../lib/alerts';
 import { Apns, loadApnsConfig, type ApnsTransport } from '../lib/apns';
 import { Fcm, FCM_TOKEN_URL, loadFcmConfig, type FcmFetch } from '../lib/fcm';
 import { parseProducerMsg, type Alert } from '../lib/protocol';
-import { MAX_DEVICES, MAX_MUTES, PushStore, Pusher } from '../lib/push';
+import { applyMuteRequest, MAX_DEVICES, MAX_MUTES, PushStore, Pusher } from '../lib/push';
+import { Relay, type Conn } from '../lib/relay';
 
 const alert = (over: Partial<Alert> = {}): Alert => ({
   t: 'alert',
@@ -86,11 +87,103 @@ describe('mutes', () => {
     expect(a.isMuted('user_a', 'other:env', 'w1', 's9'), 'another window').toBe(false);
     expect(a.isMuted('user_b', 'dev:env', 'w1', 's9'), 'another user').toBe(false);
     const b = new PushStore(file);
-    expect(b.mutes('user_a')).toEqual({ workspaces: [{ producerId: 'dev:env', workspaceId: 'w1' }], sessions: [{ producerId: 'dev:env', sessionId: 's9' }] });
+    expect(b.mutes('user_a')).toEqual({ all: false, workspaces: [{ producerId: 'dev:env', workspaceId: 'w1' }], sessions: [{ producerId: 'dev:env', sessionId: 's9' }] });
     b.setMuted('user_a', 'workspace', 'dev:env', 'w1', false);
     b.setMuted('user_a', 'session', 'dev:env', 's9', false);
-    expect(new PushStore(file).mutes('user_a')).toEqual({ workspaces: [], sessions: [] });
+    expect(new PushStore(file).mutes('user_a')).toEqual({ all: false, workspaces: [], sessions: [] });
     expect(JSON.parse(readFileSync(file, 'utf8')).mutes).toBeUndefined();
+  });
+
+  it('mutes all notifications per user, persists across restarts, and cleans up when unmuted', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'push-')), 'push.json');
+    const a = new PushStore(file);
+    expect(a.mutes('user_a')).toEqual({ all: false, workspaces: [], sessions: [] });
+    a.setMuteAll('user_a', true);
+    expect(a.mutes('user_a')).toEqual({ all: true, workspaces: [], sessions: [] });
+    expect(a.isMuted('user_a', 'any:prod', 'any-ws', 'any-sess')).toBe(true);
+    expect(a.isMuted('user_b', 'any:prod', 'any-ws', 'any-sess')).toBe(false);
+
+    // Persisted on disk even with no workspace/session mutes.
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { mutes?: Record<string, unknown> };
+    expect(raw.mutes?.user_a).toEqual({ all: true, workspaces: [], sessions: [] });
+    const reloaded = new PushStore(file);
+    expect(reloaded.mutes('user_a')).toEqual({ all: true, workspaces: [], sessions: [] });
+    expect(reloaded.isMuted('user_a', 'p', 'w', 's')).toBe(true);
+
+    // Unmuting a workspace/session keeps `all: true`.
+    reloaded.setMuted('user_a', 'workspace', 'p', 'w1', true);
+    reloaded.setMuted('user_a', 'workspace', 'p', 'w1', false);
+    expect(reloaded.mutes('user_a')).toEqual({ all: true, workspaces: [], sessions: [] });
+    expect(reloaded.isMuted('user_a', 'p', 'w2', 's2')).toBe(true);
+
+    // Unmuting all removes the empty mutes entry from disk.
+    reloaded.setMuteAll('user_a', false);
+    expect(new PushStore(file).mutes('user_a')).toEqual({ all: false, workspaces: [], sessions: [] });
+    expect(reloaded.isMuted('user_a', 'p', 'w2', 's2')).toBe(false);
+    expect(JSON.parse(readFileSync(file, 'utf8')).mutes).toBeUndefined();
+  });
+
+  it('loads legacy push.json mutes without an all field as all: false', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'push-')), 'push.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        devices: {},
+        mutes: {
+          user_a: {
+            workspaces: [{ producerId: 'dev:env', workspaceId: 'w1' }],
+            sessions: [{ producerId: 'dev:env', sessionId: 's1' }],
+          },
+          user_b: {
+            all: true,
+          },
+        },
+      }),
+    );
+    const s = new PushStore(file);
+    expect(s.mutes('user_a')).toEqual({
+      all: false,
+      workspaces: [{ producerId: 'dev:env', workspaceId: 'w1' }],
+      sessions: [{ producerId: 'dev:env', sessionId: 's1' }],
+    });
+    expect(s.isMuted('user_a', 'dev:env', 'w1', 'other')).toBe(true);
+    expect(s.isMuted('user_a', 'dev:env', 'w2', 'other')).toBe(false);
+    expect(s.mutes('user_b')).toEqual({ all: true, workspaces: [], sessions: [] });
+    expect(s.isMuted('user_b', 'dev:env', 'w2', 'other')).toBe(true);
+  });
+
+  it('handles PUT /api/push/mute requests for all, workspace, and session and broadcasts updates', () => {
+    const store = new PushStore(null);
+    const relay = new Relay({ getMutes: (u) => store.mutes(u) });
+    const mkConn = () => {
+      const sent: unknown[] = [];
+      const conn: Conn = { send: (d) => void sent.push(JSON.parse(d)), close: () => {} };
+      return { conn, take: () => sent.splice(0) };
+    };
+    const pConn = mkConn();
+    const pLink = relay.connectProducer('user_a', pConn.conn);
+    pLink.onMessage(JSON.stringify({ t: 'hello', v: 2, producerId: 'd1:e1', deviceId: 'd1', deviceName: 'Mac', envId: 'e1', envName: 'Main', control: true }));
+    const vConn = mkConn();
+    relay.connectViewer('user_a', vConn.conn);
+    pConn.take();
+    vConn.take();
+
+    const r1 = applyMuteRequest(store, 'user_a', { kind: 'all', muted: true });
+    expect(r1).toEqual({ ok: true, mutes: { all: true, workspaces: [], sessions: [] } });
+    if (r1.ok) relay.broadcastMutes('user_a', r1.mutes);
+    expect(vConn.take()).toEqual([{ t: 'mutes', all: true, workspaces: [], sessions: [] }]);
+    expect(pConn.take()).toEqual([{ t: 'mutes', all: true, workspaces: [], sessions: [] }]);
+
+    const r2 = applyMuteRequest(store, 'user_a', { kind: 'workspace', producerId: 'd1:e1', id: 'ws1', muted: true });
+    expect(r2).toEqual({ ok: true, mutes: { all: true, workspaces: [{ producerId: 'd1:e1', workspaceId: 'ws1' }], sessions: [] } });
+    if (r2.ok) relay.broadcastMutes('user_a', r2.mutes);
+    expect(vConn.take()).toEqual([{ t: 'mutes', all: true, workspaces: [{ producerId: 'd1:e1', workspaceId: 'ws1' }], sessions: [] }]);
+    expect(pConn.take()).toEqual([{ t: 'mutes', all: true, workspaces: [{ producerId: 'd1:e1', workspaceId: 'ws1' }], sessions: [] }]);
+
+    const r3 = applyMuteRequest(store, 'user_a', { kind: 'all', muted: false });
+    expect(r3).toEqual({ ok: true, mutes: { all: false, workspaces: [{ producerId: 'd1:e1', workspaceId: 'ws1' }], sessions: [] } });
+    expect(applyMuteRequest(store, 'user_a', { kind: 'bogus', muted: true })).toMatchObject({ ok: false, status: 400 });
+    expect(applyMuteRequest(store, 'user_a', { kind: 'workspace', producerId: '', id: 'ws1', muted: true })).toMatchObject({ ok: false, status: 400 });
   });
 
   it('refuses ids that cannot be one and keeps at most MAX_MUTES of a kind', () => {

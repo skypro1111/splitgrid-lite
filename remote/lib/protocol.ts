@@ -291,6 +291,15 @@ export const TermDataSchema = z.object({
   rows: termRows.optional(),
   data: z.string().max(MAX_TERM_DATA_B64),
 });
+const muteId = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((s) => !s.includes('\n'), 'must not contain newline');
+export const MuteSetSchema = z.discriminatedUnion('kind', [
+  z.object({ t: z.literal('muteSet'), kind: z.literal('all'), muted: z.boolean() }),
+  z.object({ t: z.literal('muteSet'), kind: z.literal('workspace'), workspaceId: muteId, muted: z.boolean() }),
+]);
 export const CmdDataSchema = z.union([
   DirListingSchema,
   z.object({ workspaceId: id }),
@@ -321,6 +330,7 @@ const producerSchemas = {
   backlog: BacklogSchema,
   alert: AlertSchema,
   termData: TermDataSchema,
+  muteSet: MuteSetSchema,
 } as const;
 
 export const OpenSchema = z.object({ t: z.literal('open'), producerId: id, sessionId: id });
@@ -453,12 +463,25 @@ export type Backlog = z.infer<typeof BacklogSchema>;
 export type Alert = z.infer<typeof AlertSchema>;
 export type Control = z.infer<typeof ControlSchema>;
 export type TermData = z.infer<typeof TermDataSchema>;
+export type MuteSet = z.infer<typeof MuteSetSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
 export type DirListing = z.infer<typeof DirListingSchema>;
 export type CmdData = z.infer<typeof CmdDataSchema>;
 export type FileChunk = z.infer<typeof FileChunkSchema>;
 export type ItemFile = z.infer<typeof ItemFileSchema>;
-export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert | TermData;
+/** What a user muted: no push for these (and Lite suppresses desktop notifications for muted scopes). */
+export interface Mutes {
+  all: boolean;
+  workspaces: { producerId: string; workspaceId: string }[];
+  sessions: { producerId: string; sessionId: string }[];
+}
+export type MutesFrame = {
+  t: 'mutes';
+  all: boolean;
+  workspaces: { producerId: string; workspaceId: string }[];
+  sessions: { producerId: string; sessionId: string }[];
+};
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert | TermData | MuteSet;
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | Synced;
 /** The relay's own frames to a producer besides `cmd`. */
 export type RelayToProducer =
@@ -468,7 +491,9 @@ export type RelayToProducer =
   | { t: 'termOpen'; viewerId: string; paneId: string; cols?: number; rows?: number }
   | { t: 'termClose'; viewerId: string; paneId: string }
   | { t: 'termInput'; paneId: string; data: string }
-  | { t: 'termResize'; viewerId: string; paneId: string; cols: number; rows: number };
+  | { t: 'termResize'; viewerId: string; paneId: string; cols: number; rows: number }
+  | MutesFrame;
+export type ToProducer = RelayToProducer | RelayCmd;
 export type Open = z.infer<typeof OpenSchema>;
 export type TermOpen = z.infer<typeof TermOpenSchema>;
 export type TermClose = z.infer<typeof TermCloseSchema>;
@@ -535,7 +560,8 @@ export type ToViewer =
   | { t: 'offline'; producerId: string }
   // Not sent by this relay (it keeps no offline windows); older viewers still handle it.
   | { t: 'removed'; producerId: string }
-  | { t: 'cmdResult'; id: string; ok: boolean; error?: string; data?: CmdData };
+  | { t: 'cmdResult'; id: string; ok: boolean; error?: string; data?: CmdData }
+  | MutesFrame;
 
 export type Parsed<T> = { ok: true; msg: T } | { ok: false; ignore: boolean; error: string };
 

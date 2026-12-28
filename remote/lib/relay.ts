@@ -21,6 +21,9 @@ import {
   type CmdResult,
   type FwdMsg,
   type Hello,
+  type MuteSet,
+  type Mutes,
+  type MutesFrame,
   type ProducerMsg,
   type ProducerState,
   type PushPlatform,
@@ -61,6 +64,10 @@ export interface RelayOptions {
   onPushRegister?: (userId: string, device: PushRegisterEvent) => void;
   /** A viewer unregistered a native push device over WebSocket (`pushUnregister`). */
   onPushUnregister?: (userId: string, device: PushUnregisterEvent) => void;
+  /** Returns the user's current mute state so the relay can push it on viewer/producer connect. */
+  getMutes?: (userId: string) => Mutes;
+  /** A producer changed a mute setting (`muteSet`); return the updated `Mutes` to broadcast, or null to ignore. */
+  onProducerMuteSet?: (userId: string, producerId: string, msg: MuteSet) => Mutes | null;
   /** How long an app's `focus` (active) counts without being repeated. */
   focusTtlMs?: number;
   /** Runs `fn` after `ms` (tests pass their own). Only v1 windows' alerts use it. */
@@ -289,6 +296,8 @@ export class Relay {
   private readonly onAlert: ((userId: string, alert: AlertEvent) => void) | null;
   private readonly onPushRegister: ((userId: string, device: PushRegisterEvent) => void) | null;
   private readonly onPushUnregister: ((userId: string, device: PushUnregisterEvent) => void) | null;
+  private readonly getMutes: ((userId: string) => Mutes) | null;
+  private readonly onProducerMuteSet: ((userId: string, producerId: string, msg: MuteSet) => Mutes | null) | null;
   private readonly focusTtlMs: number;
   private readonly schedule: (fn: () => void, ms: number) => void;
   private readonly legacyAlertDelayMs: number;
@@ -314,6 +323,8 @@ export class Relay {
     this.onAlert = opts.onAlert ?? null;
     this.onPushRegister = opts.onPushRegister ?? null;
     this.onPushUnregister = opts.onPushUnregister ?? null;
+    this.getMutes = opts.getMutes ?? null;
+    this.onProducerMuteSet = opts.onProducerMuteSet ?? null;
     this.focusTtlMs = opts.focusTtlMs ?? 70_000;
     this.schedule = opts.schedule ?? ((fn, ms) => void setTimeout(fn, ms).unref?.());
     this.legacyAlertDelayMs = opts.legacyAlertDelayMs ?? 2_000;
@@ -348,6 +359,13 @@ export class Relay {
     room.viewers.add(v);
     // The online windows only, without their state: each sends it again for this viewer (`sync`), as `fwd` frames.
     this.sendTo(v, { t: 'snapshot', producers: [...room.producers.values()].map(producerState) });
+    if (this.getMutes) {
+      try {
+        this.sendTo(v, mutesFrame(this.getMutes(userId)));
+      } catch (e) {
+        this.log(`getMutes failed: ${(e as Error).message}`);
+      }
+    }
     this.viewersChanged(room, true);
     // A v1 window can't answer `sync`: the relay sends its copy, as the window would have.
     for (const rec of room.producers.values()) if (rec.legacy) this.legacySync(v, rec, rec.legacy);
@@ -381,10 +399,27 @@ export class Relay {
   }
 
   private toProducer(link: ProducerLink, msg: RelayToProducer) {
+    this.sendProducerRaw(link, JSON.stringify(msg));
+  }
+
+  private sendProducerRaw(link: ProducerLink, data: string) {
+    if (link.closed) return;
     try {
-      link.conn.send(JSON.stringify(msg));
+      link.conn.send(data);
     } catch {
       /* socket closing; its close handler cleans up */
+    }
+  }
+
+  /** Sends the user's current mute state to every connected viewer and every connected (v2) producer in their room. */
+  broadcastMutes(userId: string, mutes: Mutes) {
+    const room = this.rooms.get(userId);
+    if (!room) return;
+    const raw = JSON.stringify(mutesFrame(mutes));
+    for (const v of room.viewers) this.sendRaw(v, raw);
+    for (const rec of room.producers.values()) {
+      if (rec.legacy) continue;
+      this.sendProducerRaw(rec.link, raw);
     }
   }
 
@@ -458,9 +493,23 @@ export class Relay {
         return this.termDataFrame(room, pid, msg);
       case 'alert':
         return this.maybeAlert(room, rec, msg);
+      case 'muteSet':
+        return this.producerMuteSet(room, pid, msg);
       case 'cmdResult':
         return this.cmdResult(room, pid, msg);
     }
+  }
+
+  private producerMuteSet(room: Room, producerId: string, msg: MuteSet) {
+    if (!this.onProducerMuteSet) return;
+    let updated: Mutes | null;
+    try {
+      updated = this.onProducerMuteSet(room.userId, producerId, msg);
+    } catch (e) {
+      this.log(`muteSet failed: ${(e as Error).message}`);
+      return;
+    }
+    if (updated) this.broadcastMutes(room.userId, updated);
   }
 
   /** A v1 window's frame: its state goes into the copy and through to viewers, as the old relay did; a session change
@@ -649,6 +698,13 @@ export class Relay {
     if (legacy) return;
     this.toProducer(link, { t: 'viewers', count: room.viewers.size });
     if (room.viewers.size) this.toProducer(link, { t: 'sync' });
+    if (this.getMutes) {
+      try {
+        this.toProducer(link, mutesFrame(this.getMutes(room.userId)));
+      } catch (e) {
+        this.log(`getMutes failed: ${(e as Error).message}`);
+      }
+    }
   }
 
   producerClosed(link: ProducerLink) {
@@ -1205,6 +1261,10 @@ function cmdIdOf(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+function mutesFrame(m: Mutes): MutesFrame {
+  return { t: 'mutes', all: m.all, workspaces: m.workspaces, sessions: m.sessions };
 }
 
 function producerState(rec: ProducerRec): ProducerState {

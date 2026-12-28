@@ -11,7 +11,7 @@ import { MAX_FRAME_BYTES } from './lib/protocol';
 import { alertText } from './lib/alerts';
 import { Apns, loadApnsConfig, TOKEN_RE, type ApnsEnv } from './lib/apns';
 import { Fcm, FCM_TOKEN_RE } from './lib/fcm';
-import { PushStore, Pusher, type PushPlatform } from './lib/push';
+import { applyMuteRequest, applyProducerMuteSet, PushStore, Pusher, type PushPlatform } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
 import { chunkSource, parseUploadRequest } from './lib/upload';
 
@@ -55,6 +55,8 @@ const relay = new Relay({
   onPushUnregister: (userId, device) => {
     pusher.store.removeDevice(userId, device.token, device.platform);
   },
+  getMutes: (userId) => pusher.store.mutes(userId),
+  onProducerMuteSet: (userId, producerId, msg) => applyProducerMuteSet(pusher.store, userId, producerId, msg),
 });
 const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };
 
@@ -187,7 +189,7 @@ async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
  * PUT `/api/push/device` `{token, env?, platform?}` registers a phone for native pushes (platform defaults to `apns`),
  * DELETE `{token, platform?}` removes it.
  * POST `/api/push/test` sends a test push to the user's phones now.
- * PUT `/api/push/mute` `{kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one.
+ * PUT `/api/push/mute` `{kind: "all", muted}` or `{kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes.
  */
 async function servePush(req: IncomingMessage, res: ServerResponse, path: string) {
   const send = (status: number, body: unknown) => {
@@ -233,10 +235,10 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
     if (req.method !== 'PUT') return answer(405, 'PUT only');
     const b = await body();
     if (!b) return;
-    if (b.kind !== 'workspace' && b.kind !== 'session') return answer(400, 'kind: workspace or session');
-    const muted = b.muted === true || b.muted === 'true';
-    if (!store.setMuted(userId, b.kind, b.producerId, b.id, muted)) return answer(400, 'producerId and id: the ids to mute');
-    return send(200, state());
+    const r = applyMuteRequest(store, userId, b);
+    if (!r.ok) return answer(r.status, r.error);
+    relay.broadcastMutes(userId, r.mutes);
+    return send(200, { ok: true, ...state() });
   }
   if (path === '/api/push/device') {
     if (req.method !== 'PUT' && req.method !== 'DELETE') return answer(405, 'PUT or DELETE');
