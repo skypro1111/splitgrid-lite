@@ -579,6 +579,14 @@ pub fn control(on: bool) -> Value {
     json!({ "t": "control", "control": on })
 }
 
+pub fn mute_set_all(muted: bool) -> Value {
+    json!({ "t": "muteSet", "kind": "all", "muted": muted })
+}
+
+pub fn mute_set_workspace(workspace_id: &str, muted: bool) -> Value {
+    json!({ "t": "muteSet", "kind": "workspace", "workspaceId": workspace_id, "muted": muted })
+}
+
 pub fn cmd_result(id: &str, result: Result<(), &str>) -> Value {
     cmd_result_data(id, result.map(|()| Value::Null))
 }

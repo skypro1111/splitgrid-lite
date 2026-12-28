@@ -26,7 +26,7 @@ pub mod tasks;
 pub mod uploads;
 pub mod wrappers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -78,6 +78,7 @@ pub enum Event {
     LoginFailed { env: String, error: String },
     Cmd { env: String, cmd: Cmd },
     Term { env: String, req: TermReq },
+    Mutes { env: String, producer: u64, all: bool, muted_workspaces: HashSet<String> },
 }
 
 impl Event {
@@ -89,7 +90,8 @@ impl Event {
             | Event::SignedOut { env }
             | Event::LoginFailed { env, .. }
             | Event::Cmd { env, .. }
-            | Event::Term { env, .. } => env,
+            | Event::Term { env, .. }
+            | Event::Mutes { env, .. } => env,
         }
     }
 }
@@ -787,9 +789,85 @@ impl AppView {
             }
             Event::Cmd { cmd, .. } => self.remote_cmd(cmd, window, cx),
             Event::Term { req, .. } => self.remote_term(req, window, cx),
+            Event::Mutes { producer, all, muted_workspaces, .. } => {
+                if self.remote.running.as_ref().is_some_and(|r| r.id == producer) {
+                    self.apply_remote_mutes(all, &muted_workspaces, cx);
+                }
+            }
         }
         self.remote_sync(cx);
         cx.notify();
+    }
+
+    /// Whether global notifications are currently muted (`app-settings.json`'s `muteAll`).
+    pub(crate) fn is_mute_all(&self) -> bool {
+        crate::app_settings::read_cached(&self.store.app_settings_path()).get("muteAll").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Whether a workspace has notifications muted (`ws.extra["notifyMuted"]`).
+    pub(crate) fn is_workspace_muted(ws: &crate::model::workspace::Workspace) -> bool {
+        ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Send a `muteSet` (all) command to the active remote producer, if streaming.
+    pub(crate) fn remote_send_mute_all(&self, muted: bool) {
+        if let Some(run) = &self.remote.running {
+            let _ = run.tx.send(ToProducer::MuteAll(muted));
+        }
+    }
+
+    /// Send a `muteSet` (workspace) command to the active remote producer, if streaming.
+    pub(crate) fn remote_send_mute_workspace(&self, workspace_id: &str, muted: bool) {
+        if let Some(run) = &self.remote.running {
+            let _ = run.tx.send(ToProducer::MuteWorkspace { workspace_id: workspace_id.to_owned(), muted });
+        }
+    }
+
+    /// Toggle global notification mute from the UI: update `app-settings.json`, reload agent notify prefs,
+    /// sync to the active remote producer, and update any other open Lite windows.
+    pub(crate) fn set_mute_all(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if sync_mute_all_setting(&self.store, muted)
+            && let Some(cfg) = &self.agent
+        {
+            let _ = cfg.notify_prefs();
+        }
+        self.manager.draft.remove("muteAll");
+        self.remote_send_mute_all(muted);
+        let env = self.env_id.clone();
+        cx.defer(move |cx| crate::windows::sync_local_mute_all(&env, muted, cx));
+        cx.notify();
+    }
+
+    /// Toggle per-workspace notification mute from the UI: update `ws.extra["notifyMuted"]` and sync to remote.
+    pub(crate) fn set_workspace_muted(&mut self, ws_id: &str, muted: bool, cx: &mut Context<Self>) {
+        let Some(ws) = self.state.workspaces.iter_mut().find(|w| w.id == ws_id) else { return };
+        let was_muted = Self::is_workspace_muted(ws);
+        if was_muted != muted {
+            if muted {
+                ws.extra.insert("notifyMuted".into(), true.into());
+            } else {
+                ws.extra.remove("notifyMuted");
+            }
+            self.changed(cx);
+        }
+        self.remote_send_mute_workspace(ws_id, muted);
+        cx.notify();
+    }
+
+    /// Apply incoming relay `mutes` without echoing `muteSet` back (zero loop).
+    fn apply_remote_mutes(&mut self, all: bool, muted_workspaces: &HashSet<String>, cx: &mut Context<Self>) {
+        if sync_mute_all_setting(&self.store, all) {
+            if self.manager.draft.get("muteAll").and_then(Value::as_bool) == Some(all) {
+                self.manager.draft.remove("muteAll");
+            }
+            if let Some(cfg) = &self.agent {
+                let _ = cfg.notify_prefs();
+            }
+            cx.defer(crate::windows::notify_all);
+        }
+        if apply_mutes_to_workspaces(&mut self.state.workspaces, muted_workspaces) {
+            self.changed(cx);
+        }
     }
 
     /// Connect (or reconnect) an existing SSH container by id; returns Err when the container or its saved
@@ -1321,9 +1399,76 @@ fn resolve_hook_transcript(hook_path: Option<&str>, cached: Option<&Path>, agent
     messages::find_transcript(agent, real_session_id, home)
 }
 
+/// Patch `app-settings.json` `"muteAll"` only when it differs from the saved value; returns true if written.
+fn sync_mute_all_setting(store: &crate::model::store::Store, all: bool) -> bool {
+    let current = store.app_settings().get("muteAll").and_then(Value::as_bool).unwrap_or(false);
+    if current == all {
+        return false;
+    }
+    if let Err(e) = store.patch_app_settings(&[("muteAll", all.into())]) {
+        log::error!("[remote] saving muteAll: {e:#}");
+        return false;
+    }
+    true
+}
+
+/// Sync each workspace's `extra["notifyMuted"]` against `muted_workspaces`; returns true only if anything changed.
+fn apply_mutes_to_workspaces(workspaces: &mut [crate::model::workspace::Workspace], muted_workspaces: &HashSet<String>) -> bool {
+    let mut changed = false;
+    for ws in workspaces {
+        let want = muted_workspaces.contains(&ws.id);
+        let have = ws.extra.get("notifyMuted").and_then(Value::as_bool) == Some(true);
+        if want != have {
+            if want {
+                ws.extra.insert("notifyMuted".into(), true.into());
+            } else {
+                ws.extra.remove("notifyMuted");
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_mute_helpers_are_idempotent_without_echo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::model::store::Store::open(tmp.path().to_path_buf()).unwrap();
+        // Default is unmuted: applying `all = false` is a no-op.
+        assert!(!sync_mute_all_setting(&store, false));
+        // Applying `all = true` writes once, repeating is a no-op (zero echo / loop).
+        assert!(sync_mute_all_setting(&store, true));
+        assert_eq!(store.app_settings().get("muteAll").and_then(Value::as_bool), Some(true));
+        assert!(!sync_mute_all_setting(&store, true));
+        // Turning back off writes once, repeating is a no-op.
+        assert!(sync_mute_all_setting(&store, false));
+        assert_eq!(store.app_settings().get("muteAll").and_then(Value::as_bool), Some(false));
+        assert!(!sync_mute_all_setting(&store, false));
+
+        // Workspace mute state syncs without spurious writes.
+        let mut ws1 = crate::model::workspace::Workspace::new("One", None);
+        ws1.id = "ws-1".into();
+        let mut ws2 = crate::model::workspace::Workspace::new("Two", None);
+        ws2.id = "ws-2".into();
+        let mut list = vec![ws1, ws2];
+        assert!(!apply_mutes_to_workspaces(&mut list, &HashSet::new()));
+        let only_1 = HashSet::from(["ws-1".to_owned()]);
+        assert!(apply_mutes_to_workspaces(&mut list, &only_1));
+        assert_eq!(list[0].extra.get("notifyMuted").and_then(Value::as_bool), Some(true));
+        assert!(list[1].extra.get("notifyMuted").is_none());
+        // Re-applying identical set is a no-op.
+        assert!(!apply_mutes_to_workspaces(&mut list, &only_1));
+        // Moving mute from ws-1 to ws-2 updates both; ws-1 key is removed.
+        let only_2 = HashSet::from(["ws-2".to_owned()]);
+        assert!(apply_mutes_to_workspaces(&mut list, &only_2));
+        assert!(list[0].extra.get("notifyMuted").is_none());
+        assert_eq!(list[1].extra.get("notifyMuted").and_then(Value::as_bool), Some(true));
+        assert!(!apply_mutes_to_workspaces(&mut list, &only_2));
+    }
 
     #[test]
     fn resolve_hook_transcript_falls_back_when_hook_path_is_unusable() {

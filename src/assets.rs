@@ -59,6 +59,18 @@ icons!(
     "tray-out",
 );
 
+/// Inline SVGs embedded directly in Rust so Lite icons need no extra asset file.
+const INLINE_ICONS: &[(&str, &[u8])] = &[
+    (
+        "sg/bell.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>"#,
+    ),
+    (
+        "sg/bell-off.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/></svg>"#,
+    ),
+];
+
 /// Path of one of our icons, for `svg().path(..)`.
 pub fn icon(name: &str) -> SharedString {
     format!("sg/{name}.svg").into()
@@ -68,14 +80,14 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().find(|(p, _)| *p == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(INLINE_ICONS.iter()).find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        let mut out: Vec<SharedString> = ICONS.iter().filter(|(p, _)| p.starts_with(path)).map(|(p, _)| (*p).into()).collect();
+        let mut out: Vec<SharedString> = ICONS.iter().chain(INLINE_ICONS.iter()).filter(|(p, _)| p.starts_with(path)).map(|(p, _)| (*p).into()).collect();
         out.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(out)
     }
@@ -87,11 +99,13 @@ mod tests {
 
     #[test]
     fn own_icons_load_and_parse() {
-        for (path, bytes) in ICONS {
+        for (path, bytes) in ICONS.iter().chain(INLINE_ICONS.iter()) {
             assert!(Assets.load(path).unwrap().is_some(), "{path}");
             let text = std::str::from_utf8(bytes).unwrap();
             assert!(text.starts_with("<svg") && text.contains("viewBox"), "{path} is an svg");
         }
         assert_eq!(icon("gear"), "sg/gear.svg");
+        assert_eq!(icon("bell"), "sg/bell.svg");
+        assert_eq!(icon("bell-off"), "sg/bell-off.svg");
     }
 }

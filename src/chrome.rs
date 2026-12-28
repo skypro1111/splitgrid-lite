@@ -2,6 +2,7 @@
 //! the environment picker, and the sidebar's notes / todo popovers.
 
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -135,6 +136,35 @@ impl AppView {
             )
             .children(sync)
             .child(self.render_resources_segment(cx))
+            .child(self.render_mute_all_segment(cx))
+            .into_any_element()
+    }
+
+    /// Quick 1-click Mute All toggle at the right end of the status bar.
+    fn render_mute_all_segment(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = self.is_mute_all();
+        let tip = if muted { "All notifications muted — click to unmute" } else { "Notifications on — click to mute all" };
+        div()
+            .id("status-mute-all")
+            .h_full()
+            .flex_none()
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .cursor_pointer()
+            .map(|d| if muted { d.text_color(ACCENT_AMBER).hover(|d| d.bg(bg_hover())) } else { d.hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY)) })
+            .group("sb-mute")
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(
+                svg()
+                    .path(icon(if muted { "bell-off" } else { "bell" }))
+                    .size(px(12.))
+                    .text_color(if muted { ACCENT_AMBER } else { TEXT_MUTED })
+                    .group_hover("sb-mute", move |s| s.text_color(if muted { ACCENT_AMBER } else { TEXT_PRIMARY })),
+            )
+            .when(muted, |d| d.child(div().font_weight(FontWeight::MEDIUM).child("Muted")))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_mute_all(!muted, cx)))
             .into_any_element()
     }
 
@@ -483,7 +513,8 @@ impl AppView {
                 .hover(|d| d.bg(bg_hover()))
                 .child(label)
         };
-        let (r_id, f_id, d_id, s_id, w_id) = (ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone());
+        let (r_id, f_id, d_id, s_id, w_id, m_id) = (ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone(), ws_id.clone());
+        let muted = Self::is_workspace_muted(ws);
         let menu = || {
             div()
                 .id("ws-menu")
@@ -541,6 +572,14 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_popover(cx);
                                 this.choose_folder(f_id.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        item("ws-menu-mute", if muted { "Unmute notifications".into() } else { "Mute notifications".into() }, false)
+                            .when(muted, |d| d.child(div().flex_1()).child(svg().path(icon("bell-off")).ml(px(12.)).size(px(12.)).text_color(ACCENT_AMBER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_popover(cx);
+                                this.set_workspace_muted(&m_id, !muted, cx);
                             })),
                     )
                     .child(item("ws-menu-settings", "Settings…".into(), false).on_click(cx.listener(move |this, _, window, cx| {

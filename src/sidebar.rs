@@ -2,6 +2,7 @@
 //! workspace rows with their terminals underneath, the "+ workspace" button,
 //! and the bottom bar (environment todos, commands, prompts, settings).
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 // Zoom-aware: scales with the whole-window UI zoom (crate::ui).
@@ -292,9 +293,11 @@ impl AppView {
 
     fn render_collapsed_icon(&self, ws: &Workspace, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = ws.id.clone();
+        let muted = Self::is_workspace_muted(ws);
         let initial = ws.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
         div()
             .id(SharedString::from(format!("ws-c-{}", ws.id)))
+            .relative()
             .size(px(36.))
             .mx_auto()
             .mb(px(4.))
@@ -317,6 +320,15 @@ impl AppView {
                 }
             })
             .child(initial)
+            .when(muted, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.))
+                        .right(px(2.))
+                        .child(svg().path(icon("bell-off")).size(px(9.)).text_color(ACCENT_AMBER)),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.switch_workspace(id.clone(), window, cx)))
     }
 
@@ -367,6 +379,8 @@ impl AppView {
             return row.child(self.rename_field(cx)).into_any_element();
         }
 
+        let muted = Self::is_workspace_muted(ws);
+        let mute_id = ws.id.clone();
         let title_line = div()
             .flex()
             .items_center()
@@ -382,6 +396,26 @@ impl AppView {
                     .text_color(TEXT_PRIMARY)
                     .child(name.clone()),
             )
+            .when(muted, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("ws-muted-{}", ws.id)))
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(bg_hover()))
+                        .tooltip(|window, cx| Tooltip::new("Notifications muted — click to unmute").build(window, cx))
+                        .child(svg().path(icon("bell-off")).size(px(12.)).text_color(ACCENT_AMBER))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_workspace_muted(&mute_id, false, cx);
+                        })),
+                )
+            })
             .child(self.render_notes_todo_buttons(ws, cx));
 
         let leaf_ids = ws.layout_tree.as_ref().map(|t| t.leaf_ids()).unwrap_or_default();

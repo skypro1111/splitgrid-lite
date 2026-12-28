@@ -236,6 +236,15 @@ fn apply_settings(this: &mut AppView, patch: &[(&str, serde_json::Value)], cx: &
     if patch.iter().any(|(k, v)| *k == "systemNotifications" && v.as_bool() == Some(true)) {
         crate::agent::notify::request_authorization();
     }
+    if let Some((_, v)) = patch.iter().find(|(k, _)| *k == "muteAll") {
+        let muted = v.as_bool().unwrap_or(false);
+        if let Some(cfg) = &this.agent {
+            let _ = cfg.notify_prefs();
+        }
+        this.remote_send_mute_all(muted);
+        let env = this.env_id.clone();
+        cx.defer(move |cx| crate::windows::sync_local_mute_all(&env, muted, cx));
+    }
     if changed("focusModeHotkey") {
         prefs::apply_focus_hotkey(&this.store.app_settings(), cx);
     }

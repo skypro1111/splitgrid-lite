@@ -111,6 +111,37 @@ pub fn open_elsewhere(except: AnyWindowHandle, cx: &App) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Redraw every open window (e.g. after a shared app-setting like `muteAll` changed remotely).
+pub fn notify_all(cx: &mut App) {
+    let handles: Vec<AnyWindowHandle> = cx.try_global::<EnvWindows>().map(|w| w.tracker.iter().map(|(h, _)| h).collect()).unwrap_or_default();
+    for h in handles {
+        if let Some(v) = app_view(h, cx) {
+            let _ = h.update(cx, |_, _, cx| v.update(cx, |_, cx| cx.notify()));
+        }
+    }
+}
+
+/// Propagate a local `muteAll` toggle from `source_env` to every other open window:
+/// redraw its UI immediately and forward `ToProducer::MuteAll` to its remote producer if streaming.
+pub fn sync_local_mute_all(source_env: &str, muted: bool, cx: &mut App) {
+    let handles: Vec<(AnyWindowHandle, String)> =
+        cx.try_global::<EnvWindows>().map(|w| w.tracker.iter().map(|(h, e)| (h, e.to_owned())).collect()).unwrap_or_default();
+    for (h, env) in handles {
+        if env == source_env {
+            continue;
+        }
+        if let Some(v) = app_view(h, cx) {
+            let _ = h.update(cx, |_, _, cx| {
+                v.update(cx, |view, cx| {
+                    view.manager.draft.remove("muteAll");
+                    view.remote_send_mute_all(muted);
+                    cx.notify();
+                })
+            });
+        }
+    }
+}
+
 /// Record which environment a window shows (on open and on every switch), and save the list.
 pub fn set_env(handle: AnyWindowHandle, env: &str, cx: &mut App) {
     let w = cx.global_mut::<EnvWindows>();

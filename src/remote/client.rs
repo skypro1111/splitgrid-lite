@@ -71,6 +71,8 @@ pub enum ToProducer {
     Session(String, Value),
     Gone(String),
     Control(bool),
+    MuteAll(bool),
+    MuteWorkspace { workspace_id: String, muted: bool },
     /// A hook came for a session: read what its transcript gained (the path already passed the gate).
     /// `settle`: it was a Stop that reported no background work left, so nothing of the session still runs.
     Transcript { session_id: String, agent: String, path: PathBuf, settle: bool },
@@ -117,6 +119,10 @@ pub struct Producer {
     online: bool,
     /// Alerts raised and not yet due ([`ALERT_DELAY`]).
     alerts: Vec<PendingAlert>,
+    /// Global notification mute (synced bidirectionally with the relay).
+    mute_all: bool,
+    /// Workspaces muted for this producer (synced bidirectionally with the relay).
+    muted_workspaces: HashSet<String>,
     /// Returns true when the user interacted with SplitGrid Lite within [`crate::presence::ACTIVE_LITE_PUSH_GATE_SECS`],
     /// suppressing mobile push notifications (overridden in unit tests so mouse movement never flakes tests).
     lite_active: fn() -> bool,
@@ -264,6 +270,8 @@ impl Producer {
             viewers: 0,
             online: false,
             alerts: Vec::new(),
+            mute_all: false,
+            muted_workspaces: HashSet::new(),
             lite_active: crate::presence::lite_recently_active,
             term_subs: HashMap::new(),
             term_tx,
@@ -440,6 +448,18 @@ impl Producer {
                     h["control"] = on.into();
                 }
                 vec![messages::control(on)]
+            }
+            ToProducer::MuteAll(muted) => {
+                self.mute_all = muted;
+                vec![messages::mute_set_all(muted)]
+            }
+            ToProducer::MuteWorkspace { workspace_id, muted } => {
+                if muted {
+                    self.muted_workspaces.insert(workspace_id.clone());
+                } else {
+                    self.muted_workspaces.remove(&workspace_id);
+                }
+                vec![messages::mute_set_workspace(&workspace_id, muted)]
             }
             ToProducer::Transcript { session_id, agent, path, settle } => {
                 let id = session_id.clone();
@@ -791,7 +811,7 @@ impl Producer {
         }
         let (due, later): (Vec<PendingAlert>, Vec<PendingAlert>) = std::mem::take(&mut self.alerts).into_iter().partition(|a| a.due <= now);
         self.alerts = later;
-        if (self.lite_active)() {
+        if self.mute_all || (self.lite_active)() {
             return Vec::new();
         }
         let window = self.hello.as_ref().and_then(|h| h.get("envName")).and_then(Value::as_str).unwrap_or("");
@@ -803,6 +823,9 @@ impl Producer {
                 continue;
             }
             let workspace_id = s.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+            if !workspace_id.is_empty() && self.muted_workspaces.contains(workspace_id) {
+                continue;
+            }
             let workspace = self
                 .tree
                 .as_ref()
@@ -954,6 +977,24 @@ impl Producer {
         match s("t") {
             Some("viewers") => {
                 self.viewers = v.get("count").and_then(Value::as_u64).unwrap_or(0);
+                Vec::new()
+            }
+            Some("mutes") => {
+                let Some(all) = v.get("all").and_then(Value::as_bool) else { return Vec::new() };
+                let own_pid = self.hello.as_ref().and_then(|h| h.get("producerId")).and_then(Value::as_str);
+                let mut muted_workspaces = HashSet::new();
+                if let (Some(pid), Some(list)) = (own_pid, v.get("workspaces").and_then(Value::as_array)) {
+                    for entry in list {
+                        if entry.get("producerId").and_then(Value::as_str) == Some(pid)
+                            && let Some(ws_id) = entry.get("workspaceId").and_then(Value::as_str).filter(|w| !w.is_empty())
+                        {
+                            muted_workspaces.insert(ws_id.to_owned());
+                        }
+                    }
+                }
+                self.mute_all = all;
+                self.muted_workspaces = muted_workspaces.clone();
+                let _ = self.events.unbounded_send(Event::Mutes { env: self.env.clone(), producer: self.id, all, muted_workspaces });
                 Vec::new()
             }
             Some("sync") => self.sync_frames(),
@@ -1935,6 +1976,91 @@ mod tests {
         });
         let err = connect(&format!("wss://127.0.0.1:{port}/ws/producer"), "t").unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    /// `muteSet` frames match the wire contract, pass with 0 viewers, incoming `mutes` filters workspaces by this
+    /// producer's own `producerId` without echoing anything back, and `due_alerts` suppresses alerts when `mute_all`
+    /// or the session's workspace is muted.
+    #[test]
+    fn mute_sync_wire_contract_filtering_and_alert_suppression() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SecretBox::open(dir.path()).unwrap());
+        let (_, rx) = std::sync::mpsc::channel();
+        let (etx, mut erx) = futures::channel::mpsc::unbounded();
+        let mut p = Producer::new(7, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.path().into(), keys, rx, etx);
+        p.home = dir.path().into();
+        p.lite_active = || false;
+        p.apply(ToProducer::Hello(messages::hello("dev1", "Mac", "env-a", "Main", true, &[])));
+        p.apply(ToProducer::Tree(json!({
+            "t": "tree",
+            "workspaces": [
+                { "id": "w1", "name": "API", "panes": [] },
+                { "id": "w2", "name": "Web", "panes": [] }
+            ]
+        })));
+        assert_eq!(p.viewers, 0);
+
+        // Outgoing muteSet frames match the frozen wire contract and pass even with 0 viewers.
+        let all_on = p.apply(ToProducer::MuteAll(true));
+        assert_eq!(all_on, [json!({ "t": "muteSet", "kind": "all", "muted": true })]);
+        assert!(p.passes(&all_on[0]) && p.mute_all);
+        let ws_on = p.apply(ToProducer::MuteWorkspace { workspace_id: "w1".into(), muted: true });
+        assert_eq!(ws_on, [json!({ "t": "muteSet", "kind": "workspace", "workspaceId": "w1", "muted": true })]);
+        assert!(p.passes(&ws_on[0]) && p.muted_workspaces.contains("w1"));
+
+        // Incoming `mutes` filters `workspaces` by this producer's own `hello["producerId"]` ("dev1:env-a")
+        // and emits Event::Mutes while returning no outgoing frames (zero echo loop).
+        let incoming = json!({
+            "t": "mutes",
+            "all": false,
+            "workspaces": [
+                { "producerId": "dev1:env-a", "workspaceId": "w1" },
+                { "producerId": "other:env-b", "workspaceId": "w2" }
+            ],
+            "sessions": [
+                { "producerId": "dev1:env-a", "sessionId": "s1" }
+            ]
+        });
+        assert!(p.incoming(&incoming.to_string()).is_empty(), "never echoes muteSet back");
+        assert!(!p.mute_all);
+        assert_eq!(p.muted_workspaces, HashSet::from(["w1".to_owned()]));
+        let ev = erx.try_recv().expect("Event::Mutes emitted");
+        match ev {
+            Event::Mutes { env, producer, all, muted_workspaces } => {
+                assert_eq!((env.as_str(), producer, all), ("env-a", 7, false));
+                assert_eq!(muted_workspaces, HashSet::from(["w1".to_owned()]));
+            }
+            _ => panic!("expected Event::Mutes"),
+        }
+
+        // `due_alerts` suppresses alerts for muted workspaces while allowing unmuted ones.
+        p.online = true;
+        let session = |id: &str, ws: &str, state: &str| json!({ "id": id, "workspaceId": ws, "agent": "claude", "state": state, "pending": null });
+        let later = || Instant::now() + ALERT_DELAY;
+        p.apply(ToProducer::Session("s1".into(), session("s1", "w1", "working")));
+        p.apply(ToProducer::Session("s2".into(), session("s2", "w2", "working")));
+        p.apply(ToProducer::Session("s1".into(), session("s1", "w1", "done")));
+        p.apply(ToProducer::Session("s2".into(), session("s2", "w2", "done")));
+        let sent = p.due_alerts(later());
+        assert_eq!(sent.len(), 1, "w1 muted, w2 fires");
+        assert_eq!(sent[0]["sessionId"], "s2");
+
+        // `mute_all` suppresses alerts for all workspaces.
+        p.apply(ToProducer::MuteAll(true));
+        p.apply(ToProducer::Session("s2".into(), session("s2", "w2", "working")));
+        p.apply(ToProducer::Session("s2".into(), session("s2", "w2", "done")));
+        assert!(p.due_alerts(later()).is_empty(), "suppressed while mute_all is true");
+
+        // Unmuting both via ToProducer lets alerts fire again.
+        let all_off = p.apply(ToProducer::MuteAll(false));
+        assert_eq!(all_off, [json!({ "t": "muteSet", "kind": "all", "muted": false })]);
+        let ws_off = p.apply(ToProducer::MuteWorkspace { workspace_id: "w1".into(), muted: false });
+        assert_eq!(ws_off, [json!({ "t": "muteSet", "kind": "workspace", "workspaceId": "w1", "muted": false })]);
+        p.apply(ToProducer::Session("s1".into(), session("s1", "w1", "working")));
+        p.apply(ToProducer::Session("s1".into(), session("s1", "w1", "done")));
+        let sent = p.due_alerts(later());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["sessionId"], "s1");
     }
 
     /// Against a local plain relay: the bearer token, only hello until a `sync`, its answer in order, an `open`'s
