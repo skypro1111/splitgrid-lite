@@ -3,3 +3,5 @@
 node_modules/
 /extension/dist/
 /CLAUDE.md
+*firebase-adminsdk*.json
+fcm-service-account.json
