@@ -51,6 +51,7 @@ actions!(
         UiZoomOut,
         UiZoomReset,
         OpenSettings,
+        CheckForUpdates,
         Quit
     ]
 );
@@ -1995,6 +1996,10 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &UiZoomOut, window, cx| this.pane_or_ui_zoom(Some(-1.), window, cx)))
             .on_action(cx.listener(|this, _: &UiZoomReset, window, cx| this.pane_or_ui_zoom(None, window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(crate::settings::SettingsTab::Ssh, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                crate::updater::check_now(true, cx);
+                this.open_settings(crate::settings::SettingsTab::General, cx);
+            }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.confirm_quit(window, cx)))
             .children(title)
             .child(div().flex_1().min_h_0().flex().child(sidebar).child(grid))

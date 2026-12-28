@@ -9007,10 +9007,12 @@ dependencies = [
  "rand 0.9.5",
  "raw-window-handle",
  "regex",
+ "ring",
  "russh",
  "russh-sftp",
  "rust_xlsxwriter",
  "scrypt 0.11.0",
+ "semver",
  "serde",
  "serde_json",
  "sg-editor",
@@ -9035,6 +9037,7 @@ dependencies = [
  "webview2-com",
  "windows 0.61.3",
  "wry",
+ "zip",
 ]
 
 [[package]]

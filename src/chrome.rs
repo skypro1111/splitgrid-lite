@@ -135,9 +135,48 @@ impl AppView {
                     }),
             )
             .children(sync)
+            .children(self.render_update_segment(cx))
             .child(self.render_resources_segment(cx))
             .child(self.render_mute_all_segment(cx))
             .into_any_element()
+    }
+
+    /// Compact update status indicator shown when a signed update is available or installing.
+    fn render_update_segment(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !crate::updater::should_show_status_pill(cx) {
+            return None;
+        }
+        let (label, tip) = match crate::updater::status(cx) {
+            crate::updater::UpdateStatus::Available(avail) => (
+                format!("Update v{}", avail.version),
+                format!("SplitGrid Lite v{} is available — click to review and update", avail.version),
+            ),
+            crate::updater::UpdateStatus::Downloading { version, downloaded, total } => {
+                let pct = total.filter(|t| *t > 0).map(|t| format!(" {:.0}%", (downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0))).unwrap_or_default();
+                (format!("Updating{pct}"), format!("Downloading SplitGrid Lite v{version}…"))
+            }
+            crate::updater::UpdateStatus::Verifying { version } => ("Verifying…".into(), format!("Verifying SplitGrid Lite v{version}…")),
+            crate::updater::UpdateStatus::Installing { version } => ("Restarting…".into(), format!("Installing SplitGrid Lite v{version}…")),
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("status-update-pill")
+                .h_full()
+                .flex_none()
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_color(ACCENT)
+                .hover(|d| d.bg(bg_hover()))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(svg().path(icon("update")).size(px(12.)).text_color(ACCENT))
+                .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings(crate::settings::SettingsTab::General, cx)))
+                .into_any_element(),
+        )
     }
 
     /// Quick 1-click Mute All toggle at the right end of the status bar.

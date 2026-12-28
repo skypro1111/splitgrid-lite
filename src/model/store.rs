@@ -60,6 +60,12 @@ pub struct NativeSettings {
     /// Windows only: selected WSL distro name when `windows_terminal_shell == Wsl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_wsl_distro: Option<String>,
+    /// Automatically check GitHub Releases for newer SplitGrid Lite versions.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_check_updates: bool,
+    /// Version dismissed from the status-bar update pill (Settings still shows it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 /// Which shell local terminals spawn on Windows (stored in `native-settings.json` only when non-default).
@@ -172,6 +178,14 @@ fn default_sidebar_width() -> f32 {
     200.
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 impl Default for NativeSettings {
     fn default() -> Self {
         Self {
@@ -184,6 +198,8 @@ impl Default for NativeSettings {
             remote: RemoteSettings::default(),
             windows_terminal_shell: WindowsTerminalShell::default(),
             windows_wsl_distro: None,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -450,6 +466,13 @@ impl Store {
             return Ok(());
         }
         s.open_windows = windows.to_vec();
+        self.save_settings(&s)
+    }
+
+    /// Persist auto-update preferences alone (read-modify-write).
+    pub fn update_auto_updates(&self, edit: impl FnOnce(&mut bool, &mut Option<String>)) -> Result<()> {
+        let mut s = self.settings();
+        edit(&mut s.auto_check_updates, &mut s.skipped_update_version);
         self.save_settings(&s)
     }
 }

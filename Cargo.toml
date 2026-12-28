@@ -31,6 +31,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+ring = "0.17"
+semver = "1"
 # The browser extension's WebSocket on the agent receiver (src/agent/ext_channel.rs), and SplitGrid Remote's
 # producer socket (src/remote/client.rs, wss through rustls, the copy ureq already brings).
 tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
@@ -102,6 +104,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
 webview2-com = "0.38"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",

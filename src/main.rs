@@ -45,6 +45,7 @@ mod sync_settings;
 mod terminal;
 mod theme;
 mod ui;
+mod updater;
 #[cfg(feature = "ui-agent")]
 mod ui_agent_host;
 mod window_state;
@@ -167,7 +168,15 @@ fn main() {
         // sg-browser's console/network hooks: before any pane exists, so every page gets them.
         browser::bridge::init(cx);
         cx.set_menus(vec![
-            Menu { name: "SplitGrid".into(), items: vec![MenuItem::action("Quit SplitGrid", app::Quit)], disabled: false },
+            Menu {
+                name: "SplitGrid".into(),
+                items: vec![
+                    MenuItem::action("Check for Updates…", app::CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit SplitGrid", app::Quit),
+                ],
+                disabled: false,
+            },
             Menu {
                 name: "File".into(),
                 items: vec![
@@ -215,6 +224,8 @@ fn main() {
         history::init(&shared.store, cx);
         // SplitGrid Remote: sign-in callbacks and the producers' events, routed to the windows.
         remote::init(remote_dir, url_rx, cx);
+        // Signed in-app auto-updater (GitHub Releases `latest.json`).
+        updater::init(&shared.store, cx);
         windows::init(shared, requests, cx);
         // Agent notifications: the click handler, and permission when they are on.
         let all = cx.global::<windows::Shared>().store.app_settings();

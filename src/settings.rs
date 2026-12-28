@@ -16,6 +16,7 @@ mod plugins;
 mod ptyd;
 mod remote;
 mod skills;
+mod updates;
 
 use std::collections::{HashMap, HashSet};
 
@@ -566,7 +567,8 @@ impl AppView {
                     .child(shortcuts)
                     .child(agents)
                     // Acts immediately (consent → download): historyEnabled is saved once the install succeeded.
-                    .child(self.render_history(saved_integrations, cx)),
+                    .child(self.render_history(saved_integrations, cx))
+                    .child(self.render_updates(cx)),
             )
             .into_any_element()
     }

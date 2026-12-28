@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-release:
+    name: Windows Release (x64 zip + signed manifest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Determine tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag -replace '^v', ''
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            throw "Could not parse version from Cargo.toml"
+          }
+          if ($cargoVer -ne $ver) {
+            throw "Tag version ($ver) does not match Cargo.toml version ($cargoVer)"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows portable bundle
+        shell: pwsh
+        run: ./scripts/windows/bundle.ps1
+
+      - name: Ensure GitHub Release exists and upload Windows zip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zip = "target/release/SplitGrid-Lite-$ver-windows-x64.zip"
+          if (-not (Test-Path $zip)) { throw "Missing $zip" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $zip --title "SplitGrid Lite $ver" --generate-notes
+          } else {
+            gh release upload $tag $zip --clobber
+          }
+
+      - name: Sign and publish latest.json (when SG_UPDATE_SIGNING_KEY is configured)
+        if: ${{ secrets.SG_UPDATE_SIGNING_KEY != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SG_UPDATE_SIGNING_KEY: ${{ secrets.SG_UPDATE_SIGNING_KEY }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zip = "target/release/SplitGrid-Lite-$ver-windows-x64.zip"
+          $manifest = "target/release/latest.json"
+          $existing = "target/release/existing-latest.json"
+          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/SplitGrid-Lite-$ver-windows-x64.zip"
+
+          # Preserve any already-uploaded platform entries (e.g. macOS) on the same release tag.
+          gh release download $tag -p latest.json -O $existing --clobber *> $null
+          if ($LASTEXITCODE -eq 0 -and (Test-Path $existing)) {
+            node scripts/sign-manifest.mjs sign --version $ver --platform windows-x86_64 --file $zip --url $url --merge $existing --out $manifest
+          } else {
+            node scripts/sign-manifest.mjs sign --version $ver --platform windows-x86_64 --file $zip --url $url --out $manifest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed" }
+
+          $verifyRs = Get-Content src/updater/verify.rs -Raw
+          if ($verifyRs -match 'RELEASE_PUBLIC_KEY_B64:\s*&str\s*=\s*"([^"]+)"') {
+            $pub = $Matches[1]
+            node scripts/sign-manifest.mjs verify --pubkey $pub --manifest $manifest --platform windows-x86_64 --file $zip
+            if ($LASTEXITCODE -ne 0) { throw "manifest verification failed" }
+          }
+
+          gh release upload $tag $manifest --clobber

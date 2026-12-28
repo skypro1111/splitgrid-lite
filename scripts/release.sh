@@ -32,3 +32,43 @@ rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 spctl --assess --type execute --verbose "$APP"
 echo "release: $ZIP (version $VERSION)"
+
+# Sign update manifest (latest.json) if the Ed25519 signing key is available.
+KEY_FILE="${SG_UPDATE_SIGNING_KEY:-$HOME/.config/splitgrid/release-ed25519.pem}"
+if command -v node >/dev/null 2>&1 && { [ -n "${SG_UPDATE_SIGNING_KEY:-}" ] || [ -f "$KEY_FILE" ]; }; then
+  ARCH=$(uname -m)
+  case "$ARCH" in
+    arm64|aarch64) PLAT="macos-aarch64" ;;
+    x86_64)        PLAT="macos-x86_64" ;;
+    *)             PLAT="macos-$ARCH" ;;
+  esac
+  MANIFEST="target/release/latest.json"
+  DL_URL="https://github.com/skypro1111/splitgrid-lite/releases/download/v$VERSION/SplitGrid-Lite-$VERSION.zip"
+  MERGE_ARG=""
+  if [ -n "${SG_MERGE_MANIFEST:-}" ] && [ -f "$SG_MERGE_MANIFEST" ]; then
+    MERGE_ARG="$SG_MERGE_MANIFEST"
+  elif [ -f "$MANIFEST" ]; then
+    MERGE_ARG="$MANIFEST"
+  fi
+  if [ -n "$MERGE_ARG" ]; then
+    node scripts/sign-manifest.mjs sign \
+      --version "$VERSION" \
+      --platform "$PLAT" \
+      --file "$ZIP" \
+      --url "$DL_URL" \
+      --merge "$MERGE_ARG" \
+      --out "$MANIFEST"
+  else
+    node scripts/sign-manifest.mjs sign \
+      --version "$VERSION" \
+      --platform "$PLAT" \
+      --file "$ZIP" \
+      --url "$DL_URL" \
+      --out "$MANIFEST"
+  fi
+  PUBKEY=$(sed -n 's/.*RELEASE_PUBLIC_KEY_B64: &str = "\([^"]*\)".*/\1/p' src/updater/verify.rs | head -1)
+  if [ -n "$PUBKEY" ]; then
+    node scripts/sign-manifest.mjs verify --pubkey "$PUBKEY" --manifest "$MANIFEST" --platform "$PLAT" --file "$ZIP"
+  fi
+  echo "manifest: $MANIFEST"
+fi
