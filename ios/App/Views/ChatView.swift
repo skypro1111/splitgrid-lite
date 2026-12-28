@@ -33,6 +33,10 @@ struct ChatBody: View {
     @State private var atBottom = true
     /// Until the user scrolls, the chat follows the end (the backlog arrives after the view appears).
     @State private var userScrolled = false
+    /// Whether the viewport is currently near the top of the laid-out rows.
+    @State private var nearTop = false
+    /// Debounces paging up so a single pull near the top loads one page and waits for layout to settle.
+    @State private var pagingUp = false
     /// The command sent from the answer form, tied to the pending it answered.
     @State private var panelCmd: (sig: String, id: String?)?
     /// The rows laid out: the last page, and a page more each time the top is reached (a long chat, up to 300
@@ -83,7 +87,18 @@ struct ChatBody: View {
                         Text("No messages yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                     }
                     if window.hasEarlier(in: rows) {
-                        ProgressView().frame(maxWidth: .infinity).accessibilityLabel("Loading earlier messages")
+                        Button {
+                            loadEarlier(rows: rows, proxy: proxy)
+                        } label: {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Load earlier").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Load earlier messages")
                     }
                     ForEach(rows[window.start(in: rows)...]) { row in
                         Group {
@@ -131,18 +146,28 @@ struct ChatBody: View {
             } action: { _, near in
                 atBottom = near
             }
-            .onScrollPhaseChange { _, phase in if phase == .interacting { userScrolled = true } }
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting { userScrolled = true }
+                if (phase == .decelerating || phase == .idle) && userScrolled && nearTop {
+                    loadEarlier(rows: rows, proxy: proxy)
+                }
+            }
             // One pin per change of the end (a new row, or a longer last row), after layout, and only when the user is
             // at the end or hasn't scrolled yet.
             .onChange(of: rows.last) { _, _ in pin(proxy) }
-            // Near the top: a page more above, the row that was first kept where it was on screen.
+            // Near the top (content-space visibleRect.minY, not contentOffset.y which includes top safe-area insets):
+            // load a page more above, keeping the previous first row anchored.
             .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y < 300
+                g.visibleRect.minY < 160
             } action: { _, near in
-                guard near, window.hasEarlier(in: rows), let keep = window.showEarlier(rows) else { return }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(30))
-                    proxy.scrollTo(keep, anchor: .top)
+                nearTop = near
+                if near && userScrolled {
+                    loadEarlier(rows: rows, proxy: proxy)
+                }
+            }
+            .onChange(of: userScrolled) { _, scrolled in
+                if scrolled && nearTop {
+                    loadEarlier(rows: rows, proxy: proxy)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .sgScrollTop)) { _ in
@@ -216,6 +241,20 @@ struct ChatBody: View {
             }
         }
         .onChange(of: sig) { _, _ in panelCmd = nil }
+    }
+
+    private func loadEarlier(rows: [ChatRow], proxy: ScrollViewProxy) {
+        guard !pagingUp, window.hasEarlier(in: rows) else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        guard let keep = withTransaction(tx, { window.showEarlier(rows) }) else { return }
+        pagingUp = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(30))
+            withTransaction(tx) { proxy.scrollTo(keep, anchor: .top) }
+            try? await Task.sleep(for: .milliseconds(220))
+            pagingUp = false
+        }
     }
 
     private func pin(_ proxy: ScrollViewProxy) {
