@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace
@@ -27,6 +30,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace
@@ -73,10 +79,13 @@ jobs:
           java-version: 17
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
       - name: Build sg-remote-core (.so + UniFFI Kotlin)
         env:
           ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
