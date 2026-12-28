@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+build/
+*/build/
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+.DS_Store
+
+# Generated Rust native libraries and UniFFI Kotlin bindings (rebuild via scripts/build-mobile-core.sh)
+core/src/main/jniLibs/
+core/src/main/java/uniffi/
+
+# Private Firebase config & signing keys
+app/google-services.json
+*.jks
+*.keystore

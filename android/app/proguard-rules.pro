@@ -1,0 +1,3 @@
+-keep class dev.splitgrid.remote.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

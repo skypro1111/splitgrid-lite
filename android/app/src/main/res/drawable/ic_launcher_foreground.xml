@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- SplitGrid stylized 2x2 grid mark -->
+    <path
+        android:fillColor="#ECECEC"
+        android:pathData="M28,28 h22 a4,4 0 0 1 4,4 v44 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-44 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#5B9BF8"
+        android:pathData="M58,28 h22 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-18 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#ECECEC"
+        android:fillAlpha="0.65"
+        android:pathData="M58,58 h22 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-14 a4,4 0 0 1 4,-4 z" />
+</vector>

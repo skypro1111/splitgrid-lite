@@ -1,0 +1,3 @@
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class uniffi.sg_remote_core.** { *; }
