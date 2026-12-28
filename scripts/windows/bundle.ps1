@@ -18,8 +18,10 @@ try {
 
     if (-not $SkipBuild) {
         Write-Host "Building release binaries (splitgrid, splitgrid-ptyd)..." -ForegroundColor Cyan
-        cargo build --release --bin splitgrid --bin splitgrid-ptyd
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+        cargo build --release --bin splitgrid
+        if ($LASTEXITCODE -ne 0) { throw "cargo build splitgrid failed with exit code $LASTEXITCODE" }
+        cargo build --release -p sg-ptyd --bin splitgrid-ptyd
+        if ($LASTEXITCODE -ne 0) { throw "cargo build splitgrid-ptyd failed with exit code $LASTEXITCODE" }
     }
 
     $ReleaseDir = Join-Path $Root 'target\release'

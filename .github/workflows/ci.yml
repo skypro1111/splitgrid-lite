@@ -45,8 +45,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: splitgrid-lite-windows-x64
-          path: target/release/SplitGrid-Lite-windows-x64.zip
-          if-no-files-found: warn
+          path: target/release/SplitGrid-Lite-*-windows-x64.zip
+          if-no-files-found: error
 
   relay:
     name: Relay (typecheck + tests)
