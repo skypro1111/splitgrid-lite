@@ -71,6 +71,7 @@ import uniffi.sg_remote_core.cmdBodyAction
 import uniffi.sg_remote_core.itemKey
 import uniffi.sg_remote_core.muteSetIsSessionMuted
 import uniffi.sg_remote_core.muteSetSessionMuted
+import uniffi.sg_remote_core.muteSetSetAll
 import uniffi.sg_remote_core.muteSetSetSession
 import uniffi.sg_remote_core.muteSetSetWorkspace
 import uniffi.sg_remote_core.muteSetWorkspaceMuted
@@ -123,7 +124,7 @@ data class AppUiState(
     val outdatedBannerDismissed: Boolean = false,
     val totalWaiting: Int = 0,
     val settings: AppSettingsData = AppSettingsData(),
-    val mutes: MuteSet = MuteSet(emptyList(), emptyList()),
+    val mutes: MuteSet = MuteSet(all = false, workspaces = emptyList(), sessions = emptyList()),
     val push: PushUiState = PushUiState(),
     val muteError: String? = null,
     val activeSelection: Selection? = null,
@@ -381,6 +382,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleFrameResult(result: FrameResult) {
         result.termData?.let { event ->
             _termDataEvents.tryEmit(event)
+            return
+        }
+        result.mutesUpdated?.let { mutes ->
+            settingsStore.saveMutes(mutes)
+            _uiState.update { it.copy(mutes = mutes) }
             return
         }
         if (result.shouldNotify && result.alert != null) {
@@ -705,6 +711,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isSessionEffectivelyMuted(producerId: String, session: Session): Boolean =
         muteSetIsSessionMuted(_uiState.value.mutes, producerId, session)
+
+    fun setMutedAll(muted: Boolean) {
+        val before = _uiState.value.mutes
+        if (before.all == muted) return
+        val after = muteSetSetAll(before, muted)
+        settingsStore.saveMutes(after)
+        viewStore.setMutes(after)
+        _uiState.update { it.copy(mutes = after) }
+        val tgt = currentTarget ?: return
+        viewModelScope.launch {
+            when (val res = pushClient.setMuteAll(tgt, muted)) {
+                is PushCallResult.Ok -> applyPushAnswer(res.answer, isTest = false)
+                is PushCallResult.Error -> {
+                    settingsStore.saveMutes(before)
+                    viewStore.setMutes(before)
+                    _uiState.update { it.copy(mutes = before, muteError = res.message) }
+                }
+            }
+        }
+    }
 
     fun toggleWorkspaceMute(producerId: String, workspaceId: String) {
         val before = _uiState.value.mutes

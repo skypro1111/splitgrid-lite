@@ -32,6 +32,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import dev.splitgrid.remote.state.AppUiState
 import dev.splitgrid.remote.ui.components.EmptyStateView
+import dev.splitgrid.remote.ui.components.MuteAllActionButton
+import dev.splitgrid.remote.ui.components.MutedAllBanner
 import dev.splitgrid.remote.ui.components.OutdatedLiteBanner
 import dev.splitgrid.remote.ui.components.TagChip
 import dev.splitgrid.remote.ui.components.WaitingBadge
@@ -44,6 +46,7 @@ import uniffi.sg_remote_core.currentProtocolVersion
 @Composable
 fun WindowsScreen(
     uiState: AppUiState,
+    onSetMutedAll: (Boolean) -> Unit,
     onOpenWindow: (producerId: String) -> Unit,
 ) {
     val devices = uiState.devices
@@ -54,6 +57,12 @@ fun WindowsScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Devices") },
+                actions = {
+                    MuteAllActionButton(
+                        mutedAll = uiState.mutes.all,
+                        onToggle = { onSetMutedAll(!uiState.mutes.all) },
+                    )
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = SgColors.Background,
                     titleContentColor = SgColors.TextPrimary,
@@ -62,23 +71,35 @@ fun WindowsScreen(
         },
     ) { innerPadding ->
         if (devices.isEmpty()) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
-                contentAlignment = Alignment.Center,
             ) {
-                if (uiState.connStatus == ConnStatus.OPEN) {
-                    EmptyStateView(
-                        title = "No windows connected",
-                        description = "Turn on Remote in a SplitGrid Lite window and sign in with the same account.",
+                if (uiState.mutes.all) {
+                    MutedAllBanner(
+                        onUnmute = { onSetMutedAll(false) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
-                } else {
-                    EmptyStateView(
-                        title = "Connecting to the relay…",
-                        description = uiState.connectionProblem ?: "Looking for your Macs.",
-                        loading = true,
-                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (uiState.connStatus == ConnStatus.OPEN) {
+                        EmptyStateView(
+                            title = "No windows connected",
+                            description = "Turn on Remote in a SplitGrid Lite window and sign in with the same account.",
+                        )
+                    } else {
+                        EmptyStateView(
+                            title = "Connecting to the relay…",
+                            description = uiState.connectionProblem ?: "Looking for your Macs.",
+                            loading = true,
+                        )
+                    }
                 }
             }
         } else {
@@ -89,6 +110,11 @@ fun WindowsScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (uiState.mutes.all) {
+                    item(key = "muted_all_devices_banner") {
+                        MutedAllBanner(onUnmute = { onSetMutedAll(false) })
+                    }
+                }
                 if (uiState.outdatedProducers.isNotEmpty()) {
                     item(key = "outdated_devices_banner") {
                         OutdatedLiteBanner(outdatedProducers = uiState.outdatedProducers)

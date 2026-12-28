@@ -207,6 +207,7 @@ private fun MainShell(viewModel: AppViewModel) {
                         isMuted = { pid, s -> viewModel.isSessionEffectivelyMuted(pid, s) },
                         isMutedDirectly = { pid, sid -> viewModel.isSessionMutedDirectly(pid, sid) },
                         onToggleSessionMute = { pid, sid -> viewModel.toggleSessionMute(pid, sid) },
+                        onSetMutedAll = { muted -> viewModel.setMutedAll(muted) },
                         onDismissOutdated = { viewModel.dismissOutdatedBanner() },
                         onOpenSession = { pid, sid -> navController.navigate(Routes.chat(pid, sid)) },
                     )
@@ -215,6 +216,7 @@ private fun MainShell(viewModel: AppViewModel) {
                 composable(Routes.DEVICES) {
                     WindowsScreen(
                         uiState = uiState,
+                        onSetMutedAll = { muted -> viewModel.setMutedAll(muted) },
                         onOpenWindow = { pid -> navController.navigate(Routes.window(pid)) },
                     )
                 }

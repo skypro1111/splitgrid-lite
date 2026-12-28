@@ -36,6 +36,8 @@ import dev.splitgrid.remote.state.AppUiState
 import dev.splitgrid.remote.state.AuthPhase
 import dev.splitgrid.remote.ui.components.AgentBadgeIcon
 import dev.splitgrid.remote.ui.components.EmptyStateView
+import dev.splitgrid.remote.ui.components.MuteAllActionButton
+import dev.splitgrid.remote.ui.components.MutedAllBanner
 import dev.splitgrid.remote.ui.components.MutedIcon
 import dev.splitgrid.remote.ui.components.OutdatedLiteBanner
 import dev.splitgrid.remote.ui.components.StateDot
@@ -55,6 +57,7 @@ fun HomeScreen(
     isMuted: (producerId: String, session: uniffi.sg_remote_core.Session) -> Boolean,
     isMutedDirectly: (producerId: String, sessionId: String) -> Boolean,
     onToggleSessionMute: (producerId: String, sessionId: String) -> Unit,
+    onSetMutedAll: (Boolean) -> Unit,
     onDismissOutdated: () -> Unit,
     onOpenSession: (producerId: String, sessionId: String) -> Unit,
 ) {
@@ -76,6 +79,12 @@ fun HomeScreen(
                         WaitingBadge(uiState.totalWaiting)
                     }
                 },
+                actions = {
+                    MuteAllActionButton(
+                        mutedAll = uiState.mutes.all,
+                        onToggle = { onSetMutedAll(!uiState.mutes.all) },
+                    )
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = SgColors.Background,
                     titleContentColor = SgColors.TextPrimary,
@@ -84,27 +93,39 @@ fun HomeScreen(
         },
     ) { innerPadding ->
         if (recent.isEmpty()) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
-                contentAlignment = Alignment.Center,
             ) {
-                if (uiState.connStatus == ConnStatus.OPEN) {
-                    EmptyStateView(
-                        title = "No recent sessions",
-                        description = if (uiState.producers.isEmpty()) {
-                            "Turn on Remote in a SplitGrid Lite window and sign in with the same account."
-                        } else {
-                            "Sessions appear here once they get a prompt. Start one from Devices."
-                        },
+                if (uiState.mutes.all) {
+                    MutedAllBanner(
+                        onUnmute = { onSetMutedAll(false) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
-                } else {
-                    EmptyStateView(
-                        title = "Connecting to the relay…",
-                        description = uiState.connectionProblem ?: "Waiting for your SplitGrid Lite windows.",
-                        loading = true,
-                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (uiState.connStatus == ConnStatus.OPEN) {
+                        EmptyStateView(
+                            title = "No recent sessions",
+                            description = if (uiState.producers.isEmpty()) {
+                                "Turn on Remote in a SplitGrid Lite window and sign in with the same account."
+                            } else {
+                                "Sessions appear here once they get a prompt. Start one from Devices."
+                            },
+                        )
+                    } else {
+                        EmptyStateView(
+                            title = "Connecting to the relay…",
+                            description = uiState.connectionProblem ?: "Waiting for your SplitGrid Lite windows.",
+                            loading = true,
+                        )
+                    }
                 }
             }
         } else {
@@ -115,6 +136,11 @@ fun HomeScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (uiState.mutes.all) {
+                    item(key = "muted_all_banner") {
+                        MutedAllBanner(onUnmute = { onSetMutedAll(false) })
+                    }
+                }
                 if (uiState.outdatedProducers.isNotEmpty() && !uiState.outdatedBannerDismissed) {
                     item(key = "outdated_banner") {
                         OutdatedLiteBanner(

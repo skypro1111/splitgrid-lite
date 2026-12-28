@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::json_util::{encode_sorted_object, get_bool, get_f64, get_i32, get_str, lossy_list, lossy_list_opt, strict_list_opt};
+use crate::push::MuteSet;
 
 /// Current producer protocol version this core expects from SplitGrid Lite.
 pub const CURRENT_PROTOCOL_V: i32 = 2;
@@ -1009,6 +1010,9 @@ pub enum ToViewer {
         error: Option<String>,
         data: Option<CmdData>,
     },
+    Mutes {
+        mutes: MuteSet,
+    },
 }
 
 impl ToViewer {
@@ -1059,6 +1063,9 @@ impl ToViewer {
                 ok: get_bool(obj, "ok") == Some(true),
                 error: get_str(obj, "error"),
                 data: obj.get("data").and_then(CmdData::from_value),
+            }),
+            "mutes" => Some(ToViewer::Mutes {
+                mutes: MuteSet::from_object(obj),
             }),
             _ => None,
         }

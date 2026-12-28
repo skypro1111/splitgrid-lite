@@ -54,11 +54,42 @@ pub struct SessionMute {
 /// Muted sessions and workspaces (kept by the relay at `/api/push/mute`, so every phone agrees).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct MuteSet {
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
     pub workspaces: Vec<WorkspaceMute>,
+    #[serde(default)]
     pub sessions: Vec<SessionMute>,
 }
 
 impl MuteSet {
+    pub(crate) fn from_object(o: &serde_json::Map<String, Value>) -> Self {
+        let mut m = Self {
+            all: get_bool(o, "all").unwrap_or(false),
+            workspaces: Vec::new(),
+            sessions: Vec::new(),
+        };
+        if let Some(ws) = o.get("workspaces").and_then(Value::as_array) {
+            for w in ws {
+                if let Some(wo) = w.as_object()
+                    && let (Some(pid), Some(wid)) = (get_str(wo, "producerId"), get_str(wo, "workspaceId"))
+                {
+                    m.set_workspace(pid, wid, true);
+                }
+            }
+        }
+        if let Some(ss) = o.get("sessions").and_then(Value::as_array) {
+            for s in ss {
+                if let Some(so) = s.as_object()
+                    && let (Some(pid), Some(sid)) = (get_str(so, "producerId"), get_str(so, "sessionId"))
+                {
+                    m.set_session(pid, sid, true);
+                }
+            }
+        }
+        m
+    }
+
     pub fn workspace_muted(&self, producer_id: &str, workspace_id: &str) -> bool {
         self.workspaces
             .iter()
@@ -71,11 +102,16 @@ impl MuteSet {
             .any(|s| s.producer_id == producer_id && s.session_id == session_id)
     }
 
-    /// Muted directly, through its workspace, or through its parent session (for subagents).
+    /// Muted globally (`all`), directly, through its workspace, or through its parent session (for subagents).
     pub fn is_muted(&self, producer_id: &str, session: &Session) -> bool {
-        self.session_muted(producer_id, &session.id)
+        self.all
+            || self.session_muted(producer_id, &session.id)
             || self.workspace_muted(producer_id, &session.workspace_id)
             || session.parent_id.as_deref().is_some_and(|p| self.session_muted(producer_id, p))
+    }
+
+    pub fn set_all(&mut self, muted: bool) {
+        self.all = muted;
     }
 
     pub fn set_workspace(&mut self, producer_id: String, workspace_id: String, muted: bool) {
@@ -93,6 +129,12 @@ impl MuteSet {
             self.sessions.push(SessionMute { producer_id, session_id });
         }
     }
+}
+
+#[uniffi::export]
+pub fn mute_set_set_all(mut mutes: MuteSet, muted: bool) -> MuteSet {
+    mutes.set_all(muted);
+    mutes
 }
 
 #[uniffi::export]
@@ -124,7 +166,7 @@ pub fn mute_set_set_session(mut mutes: MuteSet, producer_id: String, session_id:
 
 #[uniffi::export]
 pub fn mute_set_encode(mutes: MuteSet) -> String {
-    serde_json::to_string(&mutes).unwrap_or_else(|_| r#"{"workspaces":[],"sessions":[]}"#.to_string())
+    serde_json::to_string(&mutes).unwrap_or_else(|_| r#"{"all":false,"workspaces":[],"sessions":[]}"#.to_string())
 }
 
 #[uniffi::export]
@@ -159,29 +201,7 @@ pub fn decode_push_answer(json: String) -> Option<PushAnswer> {
     let route = get_str(obj, "route").and_then(|r| if r == "native" { Some(PushRoute::Native) } else { None });
     let error = get_str(obj, "error");
     let ok = get_bool(obj, "ok");
-    let mutes = obj.get("mutes").and_then(|v| {
-        let o = v.as_object()?;
-        let mut m = MuteSet::default();
-        if let Some(ws) = o.get("workspaces").and_then(Value::as_array) {
-            for w in ws {
-                if let Some(wo) = w.as_object()
-                    && let (Some(pid), Some(wid)) = (get_str(wo, "producerId"), get_str(wo, "workspaceId"))
-                {
-                    m.set_workspace(pid, wid, true);
-                }
-            }
-        }
-        if let Some(ss) = o.get("sessions").and_then(Value::as_array) {
-            for s in ss {
-                if let Some(so) = s.as_object()
-                    && let (Some(pid), Some(sid)) = (get_str(so, "producerId"), get_str(so, "sessionId"))
-                {
-                    m.set_session(pid, sid, true);
-                }
-            }
-        }
-        Some(m)
-    });
+    let mutes = obj.get("mutes").and_then(Value::as_object).map(MuteSet::from_object);
     let relay_pushes = route.is_some();
     Some(PushAnswer {
         native,
@@ -221,6 +241,15 @@ pub fn encode_push_mute(kind: String, producer_id: String, id: String, muted: bo
     map.insert("kind", Value::String(kind));
     map.insert("producerId", Value::String(producer_id));
     map.insert("id", Value::String(id));
+    map.insert("muted", Value::Bool(muted));
+    encode_sorted_object(map)
+}
+
+/// Encodes the JSON body for `PUT /api/push/mute` with `kind: "all"`.
+#[uniffi::export]
+pub fn encode_push_mute_all(muted: bool) -> String {
+    let mut map: BTreeMap<&str, Value> = BTreeMap::new();
+    map.insert("kind", Value::String("all".to_string()));
     map.insert("muted", Value::Bool(muted));
     encode_sorted_object(map)
 }

@@ -10,6 +10,7 @@ use sg_remote_core::protocol::{
     AgentTask, CmdAction, CmdData, DirListing, FwdMsg, Item, Launcher, Pane, Pending, PermissionOption, ProducerState, Resumable, SlashCommand,
     SshPane, ToViewer, Workspace, decode_to_viewer,
 };
+use sg_remote_core::push::{MuteSet, WorkspaceMute};
 use sg_remote_core::view_cache::{
     CachedProducer, CachedSessionItems, VIEW_CACHE_KEEP_OFFLINE_MS, VIEW_CACHE_MAX_ITEMS, VIEW_CACHE_MAX_OPENED, VIEW_CACHE_MAX_SESSIONS,
     VIEW_CACHE_VERSION, ViewCache, save_debounce_changed, save_debounce_deadline, save_debounce_new, save_debounce_saved,
@@ -989,4 +990,57 @@ fn view_store_object_end_to_end() {
     assert_eq!(store2.items("d:e".to_string(), "s1".to_string()).len(), 2);
     assert_eq!(store2.chat_rows("d:e".to_string(), "s1".to_string()).len(), 2);
     assert!(!store2.producer("d:e".to_string()).unwrap().online);
+}
+
+#[test]
+fn view_store_live_mutes_frame_sync_and_mute_all_suppression() {
+    let store = ViewStore::new();
+    store.set_status(ConnStatus::Open);
+    store.apply_message(ToViewer::Snapshot { producers: vec![producer()] });
+
+    // Receive a live `t: "mutes"` frame with `all: true`.
+    let mutes_res = store.apply_frame(
+        r#"{"t":"mutes","all":true,"workspaces":[{"producerId":"d:e","workspaceId":"w9"}],"sessions":[]}"#.to_string(),
+    );
+    assert!(mutes_res.decoded);
+    assert!(mutes_res.alert.is_none());
+    assert!(!mutes_res.should_notify);
+    let expected = MuteSet {
+        all: true,
+        workspaces: vec![WorkspaceMute {
+            producer_id: "d:e".to_string(),
+            workspace_id: "w9".to_string(),
+        }],
+        sessions: vec![],
+    };
+    assert_eq!(mutes_res.mutes_updated, Some(expected.clone()));
+    assert_eq!(store.mutes(), expected);
+    assert!(store.is_session_muted("d:e".to_string(), "s1".to_string()));
+    assert!(store.is_session_muted("other".to_string(), "unknown".to_string()));
+
+    // With `mutes.all == true`, an alert on an unmuted session/workspace still sets `should_notify == false`.
+    let done = store.apply_message(ToViewer::Fwd {
+        producer_id: "d:e".to_string(),
+        msg: FwdMsg::Session {
+            session: sess_with("s1", |s| s.state = "done".to_string()),
+        },
+    });
+    assert!(done.mutes_updated.is_none());
+    assert_eq!(done.alert.unwrap().alert, SessionAlert::Finished);
+    assert!(!done.should_notify);
+
+    // Clearing `all` via another live `t: "mutes"` frame re-enables `should_notify`.
+    let unmute_res = store.apply_frame(r#"{"t":"mutes","all":false,"workspaces":[],"sessions":[]}"#.to_string());
+    assert!(unmute_res.decoded);
+    assert_eq!(unmute_res.mutes_updated, Some(MuteSet::default()));
+    assert!(!store.is_session_muted("d:e".to_string(), "s1".to_string()));
+
+    let waiting = store.apply_message(ToViewer::Fwd {
+        producer_id: "d:e".to_string(),
+        msg: FwdMsg::Session {
+            session: sess_with("s1", |s| s.state = "waiting".to_string()),
+        },
+    });
+    assert_eq!(waiting.alert.unwrap().alert, SessionAlert::Waiting);
+    assert!(waiting.should_notify);
 }

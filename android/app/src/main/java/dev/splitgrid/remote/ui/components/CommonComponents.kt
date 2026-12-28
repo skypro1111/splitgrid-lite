@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Terminal
@@ -28,6 +29,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -144,6 +146,57 @@ fun MutedIcon(modifier: Modifier = Modifier) {
         tint = SgColors.TextSecondary,
         modifier = modifier.size(14.dp),
     )
+}
+
+@Composable
+fun MuteAllActionButton(
+    mutedAll: Boolean,
+    onToggle: () -> Unit,
+) {
+    IconButton(onClick = onToggle) {
+        Icon(
+            imageVector = if (mutedAll) Icons.Default.NotificationsOff else Icons.Default.Notifications,
+            contentDescription = if (mutedAll) "Unmute all notifications" else "Mute all notifications",
+            tint = if (mutedAll) SgColors.Waiting else SgColors.TextSecondary,
+        )
+    }
+}
+
+@Composable
+fun MutedAllBanner(
+    onUnmute: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = SgColors.Waiting.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, SgColors.Waiting.copy(alpha = 0.32f)),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.NotificationsOff,
+                contentDescription = null,
+                tint = SgColors.Waiting,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "All notifications muted",
+                style = MaterialTheme.typography.bodySmall,
+                color = SgColors.TextPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onUnmute) {
+                Text("Unmute", color = SgColors.Waiting)
+            }
+        }
+    }
 }
 
 @Composable

@@ -19,18 +19,22 @@ import uniffi.sg_remote_core.buildAuthorizeUrl
 import uniffi.sg_remote_core.codeFromCallback
 import uniffi.sg_remote_core.coreVersion
 import uniffi.sg_remote_core.decodePushAnswer
+import uniffi.sg_remote_core.decodeToViewer
 import uniffi.sg_remote_core.decodeUploadAnswer
 import uniffi.sg_remote_core.encodePushDeviceRegister
 import uniffi.sg_remote_core.encodePushMute
+import uniffi.sg_remote_core.encodePushMuteAll
 import uniffi.sg_remote_core.filterCommands
 import uniffi.sg_remote_core.generatePkce
 import uniffi.sg_remote_core.markdownBlocks
 import uniffi.sg_remote_core.markdownInline
 import uniffi.sg_remote_core.muteSetDecode
 import uniffi.sg_remote_core.muteSetEncode
+import uniffi.sg_remote_core.muteSetSetAll
 import uniffi.sg_remote_core.muteSetSetWorkspace
 import uniffi.sg_remote_core.muteSetWorkspaceMuted
 import uniffi.sg_remote_core.MuteSet
+import uniffi.sg_remote_core.ToViewer
 import uniffi.sg_remote_core.pastedText
 import uniffi.sg_remote_core.PastedText
 import uniffi.sg_remote_core.relaySocketUrl
@@ -142,16 +146,64 @@ class CoreIntegrationTest {
         assertTrue(muteBody.contains("\"kind\":\"workspace\""))
         assertTrue(muteBody.contains("\"muted\":true"))
 
-        val ans = decodePushAnswer("""{"native":{"available":true,"devices":1},"route":"native","mutes":{"workspaces":[{"producerId":"dev1:env1","workspaceId":"ws1"}],"sessions":[]}}""")
+        val muteAllBody = encodePushMuteAll(true)
+        assertEquals("""{"kind":"all","muted":true}""", muteAllBody)
+        assertEquals("""{"kind":"all","muted":false}""", encodePushMuteAll(false))
+
+        val ans = decodePushAnswer("""{"native":{"available":true,"devices":1},"route":"native","mutes":{"all":true,"workspaces":[{"producerId":"dev1:env1","workspaceId":"ws1"}],"sessions":[]}}""")
         assertNotNull(ans)
         assertEquals(PushRoute.NATIVE, ans!!.route)
         assertTrue(ans.relayPushes)
+        assertTrue(ans.mutes!!.all)
 
-        val m0 = MuteSet(emptyList(), emptyList())
+        val m0 = MuteSet(all = false, workspaces = emptyList(), sessions = emptyList())
         val m1 = muteSetSetWorkspace(m0, "dev1:env1", "ws1", true)
         assertTrue(muteSetWorkspaceMuted(m1, "dev1:env1", "ws1"))
-        val decoded = muteSetDecode(muteSetEncode(m1))
-        assertEquals(m1, decoded)
+        val mAll = muteSetSetAll(m1, true)
+        assertTrue(mAll.all)
+        val decoded = muteSetDecode(muteSetEncode(mAll))
+        assertEquals(mAll, decoded)
+
+        // Legacy cached JSON without `all` defaults to `all = false`.
+        val legacyDecoded = muteSetDecode("""{"workspaces":[{"producerId":"dev1:env1","workspaceId":"ws1"}],"sessions":[]}""")
+        assertEquals(m1, legacyDecoded)
+        assertFalse(legacyDecoded!!.all)
+
+        // Live WebSocket `ToViewer.Mutes` frame decoding and ViewStore sync.
+        val mutesJson = """{"t":"mutes","all":true,"workspaces":[{"producerId":"dev1:env1","workspaceId":"ws1"}],"sessions":[]}"""
+        val decodedFrame = decodeToViewer(mutesJson)
+        assertTrue(decodedFrame is ToViewer.Mutes)
+        assertEquals(mAll, (decodedFrame as ToViewer.Mutes).mutes)
+
+        val store = ViewStore()
+        store.setStatus(ConnStatus.OPEN)
+        store.applyFrame(
+            """{"t":"snapshot","producers":[{"producerId":"dev1:env1","deviceId":"dev1","deviceName":"Mac","envId":"env1","envName":"Work","online":true,"control":true,"workspaces":[],"sessions":[{"id":"s1","paneId":"p1","workspaceId":"ws2","agent":"claude","state":"working","startedAt":1,"updatedAt":1}]}]}""",
+        )
+        val mutesRes = store.applyFrame(mutesJson)
+        assertTrue(mutesRes.decoded)
+        assertEquals(mAll, mutesRes.mutesUpdated)
+        assertEquals(mAll, store.mutes())
+        assertTrue(store.isSessionMuted("dev1:env1", "s1"))
+
+        // With `mutes.all == true`, an alert on an unmuted session still has `shouldNotify == false`.
+        val doneRes = store.applyFrame(
+            """{"t":"fwd","producerId":"dev1:env1","msg":{"t":"session","session":{"id":"s1","paneId":"p1","workspaceId":"ws2","agent":"claude","state":"done","startedAt":1,"updatedAt":2}}}""",
+        )
+        assertTrue(doneRes.decoded)
+        assertNotNull(doneRes.alert)
+        assertFalse(doneRes.shouldNotify)
+
+        // Unmuting all via a live frame re-enables notifications.
+        val unmuteRes = store.applyFrame("""{"t":"mutes","all":false,"workspaces":[],"sessions":[]}""")
+        assertTrue(unmuteRes.decoded)
+        assertEquals(m0, unmuteRes.mutesUpdated)
+        assertFalse(store.isSessionMuted("dev1:env1", "s1"))
+        val waitRes = store.applyFrame(
+            """{"t":"fwd","producerId":"dev1:env1","msg":{"t":"session","session":{"id":"s1","paneId":"p1","workspaceId":"ws2","agent":"claude","state":"waiting","startedAt":1,"updatedAt":3}}}""",
+        )
+        assertNotNull(waitRes.alert)
+        assertTrue(waitRes.shouldNotify)
     }
 
     @Test

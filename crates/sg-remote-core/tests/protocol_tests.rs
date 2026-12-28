@@ -7,8 +7,9 @@ use sg_remote_core::protocol::{
     SlashCommand, ToViewer, ViewerMsg, decode_to_viewer, encode_viewer_msg, viewer_msg_command,
 };
 use sg_remote_core::push::{
-    MuteSet, NativePushInfo, PushRoute, apns_environment, decode_push_answer, device_token_hex, encode_push_device_register,
-    encode_push_device_unregister, encode_push_mute, mute_set_decode, mute_set_encode, push_url,
+    MuteSet, NativePushInfo, PushRoute, SessionMute, WorkspaceMute, apns_environment, decode_push_answer, device_token_hex,
+    encode_push_device_register, encode_push_device_unregister, encode_push_mute, encode_push_mute_all, mute_set_decode, mute_set_encode,
+    mute_set_set_all, push_url,
 };
 use sg_remote_core::relay::relay_target;
 use sg_remote_core::slash::{filter_models, model_choices, model_matches, model_query, with_model};
@@ -498,6 +499,8 @@ fn push_register_apns_and_fcm() {
         encode_push_mute("workspace".to_string(), "d:e".to_string(), "w1".to_string(), true),
         r#"{"id":"w1","kind":"workspace","muted":true,"producerId":"d:e"}"#
     );
+    assert_eq!(encode_push_mute_all(true), r#"{"kind":"all","muted":true}"#);
+    assert_eq!(encode_push_mute_all(false), r#"{"kind":"all","muted":false}"#);
 }
 
 #[test]
@@ -578,8 +581,51 @@ fn push_urls_answers_tokens_and_mutes() {
     ms.set_workspace("d:e".to_string(), "w1".to_string(), true);
     ms.set_session("d:e".to_string(), "s1".to_string(), true);
     ms.set_session("d:e".to_string(), "s1".to_string(), false);
-    assert!(ms.workspace_muted("d:e", "w1") && !ms.session_muted("d:e", "s1"));
-    assert_eq!(mute_set_decode(mute_set_encode(ms.clone())), Some(ms));
+    assert!(!ms.all && ms.workspace_muted("d:e", "w1") && !ms.session_muted("d:e", "s1"));
+    assert_eq!(mute_set_decode(mute_set_encode(ms.clone())), Some(ms.clone()));
+
+    // Legacy cached JSON without `all` defaults to `all: false`.
+    let legacy = mute_set_decode(r#"{"workspaces":[{"producerId":"d:e","workspaceId":"w1"}],"sessions":[]}"#.to_string()).unwrap();
+    assert_eq!(legacy, ms);
+    assert!(!legacy.all);
+
+    // `all: true` mutes every session regardless of producer/workspace and round-trips through JSON + decode_push_answer.
+    let ms_all = mute_set_set_all(ms.clone(), true);
+    assert!(ms_all.all);
+    assert!(ms_all.is_muted("x:y", &common::sess_with("any", |s| s.workspace_id = "other".to_string())));
+    assert_eq!(mute_set_decode(mute_set_encode(ms_all.clone())), Some(ms_all.clone()));
+    let ans_all = decode_push_answer(
+        r#"{"ok":true,"mutes":{"all":true,"workspaces":[{"producerId":"d:e","workspaceId":"w1"}],"sessions":[]}}"#.to_string(),
+    )
+    .unwrap();
+    assert_eq!(ans_all.ok, Some(true));
+    assert_eq!(ans_all.mutes, Some(ms_all));
+
+    // WebSocket `ToViewer::Mutes` frame decoding (both with and without `all`).
+    let mutes_frame = r#"{"t":"mutes","all":true,"workspaces":[{"producerId":"d:e","workspaceId":"w1"}],"sessions":[{"producerId":"d:e","sessionId":"s9"}]}"#;
+    assert_eq!(
+        decode_to_viewer(mutes_frame.to_string()),
+        Some(ToViewer::Mutes {
+            mutes: MuteSet {
+                all: true,
+                workspaces: vec![WorkspaceMute {
+                    producer_id: "d:e".to_string(),
+                    workspace_id: "w1".to_string(),
+                }],
+                sessions: vec![SessionMute {
+                    producer_id: "d:e".to_string(),
+                    session_id: "s9".to_string(),
+                }],
+            },
+        })
+    );
+    let mutes_legacy = r#"{"t":"mutes","workspaces":[],"sessions":[]}"#;
+    assert_eq!(
+        decode_to_viewer(mutes_legacy.to_string()),
+        Some(ToViewer::Mutes {
+            mutes: MuteSet::default(),
+        })
+    );
 }
 
 #[test]

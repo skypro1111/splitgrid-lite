@@ -14,6 +14,7 @@ import uniffi.sg_remote_core.decodePushAnswer
 import uniffi.sg_remote_core.encodePushDeviceRegister
 import uniffi.sg_remote_core.encodePushDeviceUnregister
 import uniffi.sg_remote_core.encodePushMute
+import uniffi.sg_remote_core.encodePushMuteAll
 import uniffi.sg_remote_core.pushUrl
 
 sealed class PushCallResult {
@@ -64,6 +65,18 @@ class PushClient(
         device = false,
         mute = true,
         jsonBody = encodePushMute(kind, producerId, id, muted),
+    )
+
+    suspend fun setMuteAll(
+        target: RelayTarget,
+        muted: Boolean,
+    ): PushCallResult = call(
+        target = target,
+        method = "PUT",
+        test = false,
+        device = false,
+        mute = true,
+        jsonBody = encodePushMuteAll(muted),
     )
 
     suspend fun sendTestPush(target: RelayTarget): PushCallResult =

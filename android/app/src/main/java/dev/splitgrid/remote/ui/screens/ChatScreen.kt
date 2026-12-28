@@ -110,6 +110,7 @@ import dev.splitgrid.remote.ui.components.AgentBadgeIcon
 import dev.splitgrid.remote.ui.components.EmptyStateView
 import dev.splitgrid.remote.ui.components.InlineStatusLine
 import dev.splitgrid.remote.ui.components.MarkdownContent
+import dev.splitgrid.remote.ui.components.MutedAllBanner
 import dev.splitgrid.remote.ui.components.StateDot
 import dev.splitgrid.remote.ui.components.StatePill
 import dev.splitgrid.remote.ui.theme.MonoFontFamily
@@ -401,11 +402,22 @@ fun ChatScreen(
             }
         }
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            if (uiState.mutes.all) {
+                MutedAllBanner(
+                    onUnmute = { viewModel.setMutedAll(false) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -578,6 +590,7 @@ fun ChatScreen(
                 ) {
                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Jump to latest")
                 }
+            }
             }
         }
     }

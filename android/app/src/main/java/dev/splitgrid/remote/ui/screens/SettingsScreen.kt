@@ -302,6 +302,25 @@ fun SettingsScreen(
                 val mutedWorkspaces = uiState.mutes.workspaces
                 val mutedSessions = uiState.mutes.sessions
                 SettingsCard(title = "Muted notifications") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Mute all notifications", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Silence alerts from all workspaces and sessions across your devices.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SgColors.TextSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = uiState.mutes.all,
+                            onCheckedChange = { viewModel.setMutedAll(it) },
+                        )
+                    }
+                    HorizontalDivider(color = SgColors.Border)
                     if (mutedWorkspaces.isEmpty() && mutedSessions.isEmpty()) {
                         Text(
                             "No muted workspaces or sessions.",

@@ -218,7 +218,7 @@ fn apply_msg(mut s: ViewState, msg: ToViewer) -> ViewState {
             s.mark_loaded(k);
             s
         }
-        ToViewer::TermData { .. } => s,
+        ToViewer::TermData { .. } | ToViewer::Mutes { .. } => s,
         ToViewer::Offline { producer_id } => {
             if let Some(p) = s.producers.get_mut(&producer_id) {
                 p.online = false;
@@ -758,6 +758,8 @@ pub struct FrameResult {
     /// True when `alert` is present and the session is neither `watched` on the Mac nor muted.
     pub should_notify: bool,
     pub term_data: Option<TermDataEvent>,
+    /// Present when a `ToViewer::Mutes` frame updated the store's mute set (sync UI & persist without re-PUTting).
+    pub mutes_updated: Option<MuteSet>,
     pub resets: i32,
 }
 
@@ -805,6 +807,7 @@ impl ViewStore {
                 alert: None,
                 should_notify: false,
                 term_data: None,
+                mutes_updated: None,
                 resets: guard.state.resets,
             };
         };
@@ -818,6 +821,13 @@ impl ViewStore {
         let should_notify = alert.as_ref().is_some_and(|a| {
             a.session.watched != Some(true) && !guard.mutes.is_muted(&a.selection.producer_id, &a.session)
         });
+        let mutes_updated = match &msg {
+            ToViewer::Mutes { mutes } => {
+                guard.mutes = mutes.clone();
+                Some(mutes.clone())
+            }
+            _ => None,
+        };
         let term_data = match &msg {
             ToViewer::TermData {
                 producer_id,
@@ -854,6 +864,7 @@ impl ViewStore {
             alert,
             should_notify,
             term_data,
+            mutes_updated,
             resets: guard.state.resets,
         }
     }
@@ -1029,6 +1040,10 @@ impl ViewStore {
         self.inner.lock().expect("ViewStore mutex poisoned").mutes.clone()
     }
 
+    pub fn set_all_muted(&self, muted: bool) {
+        self.inner.lock().expect("ViewStore mutex poisoned").mutes.set_all(muted);
+    }
+
     pub fn set_workspace_muted(&self, producer_id: String, workspace_id: String, muted: bool) {
         self.inner
             .lock()
@@ -1055,7 +1070,7 @@ impl ViewStore {
         {
             guard.mutes.is_muted(&producer_id, sess)
         } else {
-            guard.mutes.session_muted(&producer_id, &session_id)
+            guard.mutes.all || guard.mutes.session_muted(&producer_id, &session_id)
         }
     }
 

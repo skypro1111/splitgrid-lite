@@ -64,6 +64,7 @@ import dev.splitgrid.remote.state.AppViewModel
 import dev.splitgrid.remote.ui.components.AgentBadgeIcon
 import dev.splitgrid.remote.ui.components.EmptyStateView
 import dev.splitgrid.remote.ui.components.InlineStatusLine
+import dev.splitgrid.remote.ui.components.MutedAllBanner
 import dev.splitgrid.remote.ui.components.MutedIcon
 import dev.splitgrid.remote.ui.components.StateDot
 import dev.splitgrid.remote.ui.components.WaitingBadge
@@ -224,6 +225,11 @@ fun WorkspaceScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (uiState.mutes.all) {
+                item(key = "ws_muted_all_banner") {
+                    MutedAllBanner(onUnmute = { viewModel.setMutedAll(false) })
+                }
+            }
             if (!workspace.cwd.isNullOrBlank() || phase != null || spawn != null) {
                 item(key = "ws_info") {
                     Surface(

@@ -25,7 +25,7 @@ interface SettingsStore {
 
 class InMemorySettingsStore(
     private var settings: AppSettingsData = AppSettingsData(),
-    private var mutes: MuteSet = MuteSet(emptyList(), emptyList()),
+    private var mutes: MuteSet = MuteSet(all = false, workspaces = emptyList(), sessions = emptyList()),
 ) : SettingsStore {
     override fun loadSettings(): AppSettingsData = settings
     override fun saveSettings(settings: AppSettingsData) { this.settings = settings }
@@ -77,8 +77,8 @@ class PrefsSettingsStore(context: Context) : SettingsStore {
     }
 
     override fun loadMutes(): MuteSet {
-        val raw = prefs.getString(KEY_MUTES, null) ?: return MuteSet(emptyList(), emptyList())
-        return muteSetDecode(raw) ?: MuteSet(emptyList(), emptyList())
+        val raw = prefs.getString(KEY_MUTES, null) ?: return MuteSet(all = false, workspaces = emptyList(), sessions = emptyList())
+        return muteSetDecode(raw) ?: MuteSet(all = false, workspaces = emptyList(), sessions = emptyList())
     }
 
     override fun saveMutes(mutes: MuteSet) {
