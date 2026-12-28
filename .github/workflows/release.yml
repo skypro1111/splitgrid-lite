@@ -70,12 +70,15 @@ jobs:
           }
 
       - name: Sign and publish latest.json (when SG_UPDATE_SIGNING_KEY is configured)
-        if: ${{ secrets.SG_UPDATE_SIGNING_KEY != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SG_UPDATE_SIGNING_KEY: ${{ secrets.SG_UPDATE_SIGNING_KEY }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:SG_UPDATE_SIGNING_KEY)) {
+            Write-Host "SG_UPDATE_SIGNING_KEY secret is not configured; skipping latest.json signing."
+            exit 0
+          }
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
           $zip = "target/release/SplitGrid-Lite-$ver-windows-x64.zip"
