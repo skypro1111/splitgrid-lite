@@ -92,7 +92,7 @@ pub fn find_agy_transcript(home: &Path, conversation: &str) -> Option<PathBuf> {
         return None;
     }
     APP_DIRS.iter().find_map(|app| {
-        let logs = home.join(".gemini").join(app).join("brain").join(conversation).join(".system_generated/logs");
+        let logs = home.join(".gemini").join(app).join("brain").join(conversation).join(".system_generated").join("logs");
         ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
     })
 }

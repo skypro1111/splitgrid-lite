@@ -990,10 +990,11 @@ fn discovers_main_and_subagent_transcripts() {
 
     let found = discover_transcript_files(root);
     let rel = |f: &TranscriptFile| {
-        f.file
-            .strip_prefix(&format!("{}/", root.display()))
+        std::path::Path::new(&f.file)
+            .strip_prefix(root)
             .unwrap()
-            .to_string()
+            .to_string_lossy()
+            .replace('\\', "/")
     };
     let got: Vec<(String, String, Option<String>)> = found
         .iter()

@@ -485,7 +485,7 @@ const AGY_CONV: &str = "11111111-aaaa-4bbb-8ccc-0000000000f1";
 impl Fx {
     /// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` under the fake home.
     fn agy_file(&self, id: &str) -> PathBuf {
-        self.home.join(".gemini/antigravity-cli/brain").join(id).join(".system_generated/logs/transcript_full.jsonl")
+        self.home.join(".gemini").join("antigravity-cli").join("brain").join(id).join(".system_generated").join("logs").join("transcript_full.jsonl")
     }
 
     /// One Antigravity turn (prompt + reply) as transcript lines; step indexes follow the clock.

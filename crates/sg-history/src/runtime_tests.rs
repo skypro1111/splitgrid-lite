@@ -236,13 +236,13 @@ fn counter() -> (Arc<AtomicUsize>, Arc<dyn Fn() + Send + Sync>) {
 #[test]
 fn idle_fires_once_after_period() {
     let (n, f) = counter();
-    let t = IdleTimer::new(Duration::from_millis(150), f);
+    let t = IdleTimer::new(Duration::from_millis(400), f);
     t.busy();
     t.release();
     assert!(t.armed());
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(n.load(Ordering::SeqCst), 0);
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(n.load(Ordering::SeqCst), 1);
     assert!(!t.armed());
     std::thread::sleep(Duration::from_millis(200));

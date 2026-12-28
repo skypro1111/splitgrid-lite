@@ -225,7 +225,7 @@ impl Home {
     }
 
     fn transcript(&self, app: &str, id: &str, name: &str, content: &str) -> PathBuf {
-        let logs = self.app(app).join("brain").join(id).join(".system_generated/logs");
+        let logs = self.app(app).join("brain").join(id).join(".system_generated").join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let f = logs.join(name);
         std::fs::write(&f, content).unwrap();
