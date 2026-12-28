@@ -293,6 +293,7 @@ impl crate::app::AppView {
         self.attention.sweep(now);
         let focused = window.is_window_active();
         self.window_active = focused;
+        crate::presence::note_lite_window_active(focused);
         let viewing = focused.then(|| self.state.active_workspace_id.clone()).flatten();
         let terms: Vec<Term> = self
             .state

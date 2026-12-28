@@ -117,6 +117,9 @@ pub struct Producer {
     online: bool,
     /// Alerts raised and not yet due ([`ALERT_DELAY`]).
     alerts: Vec<PendingAlert>,
+    /// Returns true when the user interacted with SplitGrid Lite within [`crate::presence::ACTIVE_LITE_PUSH_GATE_SECS`],
+    /// suppressing mobile push notifications (overridden in unit tests so mouse movement never flakes tests).
+    lite_active: fn() -> bool,
     /// Live SSH pane taps currently streaming to viewers.
     term_subs: HashMap<String, Arc<SshTap>>,
     /// Channel carrying raw VT bytes directly from `ssh` tokio tasks to this producer thread.
@@ -261,6 +264,7 @@ impl Producer {
             viewers: 0,
             online: false,
             alerts: Vec::new(),
+            lite_active: crate::presence::lite_recently_active,
             term_subs: HashMap::new(),
             term_tx,
             term_rx,
@@ -779,13 +783,17 @@ impl Producer {
     }
 
     /// The `alert` frames due at `now`: each only if its session is still in the state that raised it, with the
-    /// same pending, and not watched (the person answered meanwhile, or is looking at it).
+    /// same pending, not watched (the person answered meanwhile, or is looking at it), and the user is not
+    /// actively using SplitGrid Lite (last interaction < 15 s ago).
     fn due_alerts(&mut self, now: Instant) -> Vec<Value> {
         if self.alerts.is_empty() {
             return Vec::new();
         }
         let (due, later): (Vec<PendingAlert>, Vec<PendingAlert>) = std::mem::take(&mut self.alerts).into_iter().partition(|a| a.due <= now);
         self.alerts = later;
+        if (self.lite_active)() {
+            return Vec::new();
+        }
         let window = self.hello.as_ref().and_then(|h| h.get("envName")).and_then(Value::as_str).unwrap_or("");
         let mut out = Vec::new();
         for a in due {
@@ -1367,6 +1375,7 @@ mod tests {
         let (etx, _erx) = futures::channel::mpsc::unbounded();
         let mut p = Producer::new(1, "env-a".into(), "ws://127.0.0.1:1/ws/producer".into(), dir.into(), keys, rx, etx);
         p.home = dir.into();
+        p.lite_active = || false;
         p
     }
 
@@ -1505,6 +1514,17 @@ mod tests {
         set(&mut p, session("done", Value::Null));
         set(&mut p, { let mut s = session("done", Value::Null); s["watched"] = true.into(); s });
         assert!(p.due_alerts(later()).is_empty());
+
+        // Actively using SplitGrid Lite (< 15 s since last interaction): mobile push alert is suppressed
+        // even for an unwatched session, and resumes once Lite is idle.
+        p.lite_active = || true;
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("done", Value::Null));
+        assert!(p.due_alerts(later()).is_empty(), "suppressed while user is actively using Lite");
+        p.lite_active = || false;
+        set(&mut p, session("working", Value::Null));
+        set(&mut p, session("done", Value::Null));
+        assert_eq!(p.due_alerts(later()).len(), 1, "fires again once Lite is no longer recently active");
 
         // First seen, a subagent, a session gone by then: nothing.
         let fresh = json!({ "id": "s2", "agent": "claude", "state": "waiting", "pending": perm("k") });

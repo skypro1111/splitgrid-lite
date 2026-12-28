@@ -159,6 +159,7 @@ pub fn watch(window: &mut Window, cx: &mut Context<AppView>) -> Vec<Subscription
         // Fires on deactivation too: only the window becoming active comes in front.
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
+                crate::presence::record_lite_interaction();
                 cx.global_mut::<EnvWindows>().tracker.activated(handle);
                 write_pending(cx);
             }
