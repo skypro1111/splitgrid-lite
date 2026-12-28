@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use sha2::{Digest as _, Sha256};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
 };
@@ -26,7 +26,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW, GetTickCount};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CREATE_NO_WINDOW, CreateMutexW, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -403,6 +403,12 @@ pub struct WinProcRow {
     pub exe: String,
     pub image_path: String,
     pub rss_bytes: u64,
+    pub cpu_seconds: f64,
+}
+
+fn filetime_to_secs(ft: FILETIME) -> f64 {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    ticks as f64 / 10_000_000.0
 }
 
 pub fn snapshot_processes() -> Vec<WinProcRow> {
@@ -417,13 +423,14 @@ pub fn snapshot_processes() -> Vec<WinProcRow> {
             loop {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                let (image_path, rss_bytes) = query_proc_details(entry.th32ProcessID, &exe);
+                let (image_path, rss_bytes, cpu_seconds) = query_proc_details(entry.th32ProcessID, &exe);
                 out.push(WinProcRow {
                     pid: entry.th32ProcessID as i32,
                     ppid: entry.th32ParentProcessID as i32,
                     exe,
                     image_path,
                     rss_bytes,
+                    cpu_seconds,
                 });
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -435,11 +442,11 @@ pub fn snapshot_processes() -> Vec<WinProcRow> {
     out
 }
 
-fn query_proc_details(pid: u32, fallback_exe: &str) -> (String, u64) {
-    // SAFETY: OpenProcess + QueryFullProcessImageNameW + GetProcessMemoryInfo on stack buffers.
+fn query_proc_details(pid: u32, fallback_exe: &str) -> (String, u64, f64) {
+    // SAFETY: OpenProcess + QueryFullProcessImageNameW + GetProcessMemoryInfo + GetProcessTimes on stack buffers.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (fallback_exe.to_owned(), 0);
+            return (fallback_exe.to_owned(), 0, 0.0);
         };
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -450,8 +457,14 @@ fn query_proc_details(pid: u32, fallback_exe: &str) -> (String, u64) {
         };
         let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
         let rss = if GetProcessMemoryInfo(h, &mut pmc, pmc.cb).is_ok() { pmc.WorkingSetSize as u64 } else { 0 };
+        let (mut creation, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let cpu_seconds = if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+            filetime_to_secs(kernel) + filetime_to_secs(user)
+        } else {
+            0.0
+        };
         let _ = CloseHandle(h);
-        (path, rss)
+        (path, rss, cpu_seconds)
     }
 }
 

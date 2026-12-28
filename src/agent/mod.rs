@@ -505,17 +505,17 @@ mod tests {
         assert_eq!(env["SPLITGRID_HOOK_ENDPOINT"], "http://127.0.0.1:19568/hook");
         assert!(!env.contains_key("SPLITGRID_TERMINAL_TOKEN"));
         assert_eq!(env["SPLITGRID_BROWSER_ENDPOINT"], "http://127.0.0.1:19568/browser");
-        assert!(env["SPLITGRID_BROWSER_CLI"].ends_with("splitgrid-browser.sh"));
+        assert!(env["SPLITGRID_BROWSER_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-browser")));
         assert_eq!(env["SPLITGRID_BROWSER_TOKEN"], cfg.token);
         assert_eq!(env["SPLITGRID_PLUGIN_ENDPOINT"], "http://127.0.0.1:19568/plugin");
-        assert!(env["SPLITGRID_PLUGIN_CLI"].ends_with("splitgrid-plugin.sh"));
+        assert!(env["SPLITGRID_PLUGIN_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-plugin")));
         assert!(std::path::Path::new(&env["SPLITGRID_PLUGIN_CLI"]).is_file(), "the helper ships in resources/helpers");
         assert_eq!(env["SPLITGRID_PLUGIN_TOKEN"], cfg.token);
 
         std::fs::write(dir.path().join("app-settings.json"), r#"{"agentIntegrations":true,"agentTerminalControl":true}"#).unwrap();
         let env = cfg.env_for("c-1");
         assert_eq!(env["SPLITGRID_TERMINAL_TOKEN"], cfg.token);
-        assert!(env["SPLITGRID_TERMINAL_CLI"].ends_with("splitgrid-terminal.sh"));
+        assert!(env["SPLITGRID_TERMINAL_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-terminal")));
         assert!(cfg.is_token(&Value::String(cfg.token.clone())));
         assert!(!cfg.is_token(&Value::String("nope".into())));
     }

@@ -762,10 +762,11 @@ const LITE_COLLAPSE: &[(&str, &str)] = &[
 
 /// The sg-terminal skill text for the chosen long-running-process policy.
 pub fn render_terminal_skill(text: &str, long_running_in_panes: bool) -> String {
+    let text = text.replace("\r\n", "\n");
     let text = if long_running_in_panes {
         text.replacen(BACKGROUND_DESCRIPTION, PANES_DESCRIPTION, 1).replacen(BACKGROUND_RULE, PANES_RULE, 1)
     } else {
-        text.to_owned()
+        text
     };
     LITE_COLLAPSE.iter().fold(text, |t, (from, to)| t.replace(from, to))
 }
@@ -1473,7 +1474,11 @@ mod tests {
         let helper = f.inst.helper.to_string_lossy().into_owned();
         // PreToolUse: questions only, answering `allow` (the default policy still decides).
         assert_eq!(v["splitgrid"]["PreToolUse"][0]["matcher"], "ask_question");
-        assert_eq!(v["splitgrid"]["PreToolUse"][0]["hooks"][0]["command"], format!("\"{helper}\" tool; printf '%s\\n' '{{\"decision\":\"allow\"}}'"));
+        #[cfg(windows)]
+        let expected_pre = format!("\"{helper}\" tool & echo {{\"decision\":\"allow\"}}");
+        #[cfg(not(windows))]
+        let expected_pre = format!("\"{helper}\" tool; printf '%s\\n' '{{\"decision\":\"allow\"}}'");
+        assert_eq!(v["splitgrid"]["PreToolUse"][0]["hooks"][0]["command"], expected_pre);
         assert_eq!(v["splitgrid"]["Stop"][0]["command"], format!("\"{helper}\" stop"), "flat handler");
         assert_eq!(v["splitgrid"]["PostToolUse"][0]["matcher"], "*");
         assert_eq!(v["splitgrid"]["PostToolUse"][0]["hooks"][0]["command"], format!("\"{helper}\" tool"));
@@ -1504,7 +1509,11 @@ mod tests {
         f.inst.apply();
         let v = read(&file);
         let helper = f.inst.helper.to_string_lossy().into_owned();
-        assert_eq!(v["title"]["command"], format!("\"{helper}\" status; printf 'agy · %s' \"${{PWD##*/}}\""));
+        #[cfg(windows)]
+        let expected_title = format!("\"{helper}\" status");
+        #[cfg(not(windows))]
+        let expected_title = format!("\"{helper}\" status; printf 'agy · %s' \"${{PWD##*/}}\"");
+        assert_eq!(v["title"]["command"], expected_title);
         assert_eq!((&v["trustedWorkspaces"][0], &v["statusLine"]["command"]), (&json!("/w"), &json!("x")), "the rest is kept");
 
         // Switched off with /title: stays off on the next sync.
@@ -1559,6 +1568,9 @@ mod tests {
         let text = fs::read_to_string(skills_dir().join("sg-terminal/SKILL.md")).unwrap();
         let panes = render_terminal_skill(&text, true);
         assert!(panes.contains(PANES_RULE) && panes.contains(PANES_DESCRIPTION));
+        // CRLF checkouts on Windows render identically to LF.
+        let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(render_terminal_skill(&crlf, true), panes);
         // Lite collapses background panes: no tray left in either policy.
         for rendered in [panes, render_terminal_skill(&text, false)] {
             let left: Vec<&str> = rendered.lines().filter(|l| l.contains("tray")).collect();

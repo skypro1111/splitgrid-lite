@@ -137,13 +137,20 @@ pub fn resolve(raw: &str, cwd: Option<&Path>, home: &Path) -> Option<PathBuf> {
         Some(p) => (p, true),
         None => (raw, false),
     };
+    // RFC 8089 Windows file URL: `file:///C:/...` -> `C:/...`.
+    let plain = if url && cfg!(windows) {
+        let b = plain.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { &plain[1..] } else { plain }
+    } else {
+        plain
+    };
     let decoded = percent_decode(plain);
     // A file URL is always escaped; a bare path is tried as written first (a name may hold a real `%`).
     let tries: Vec<String> = if url { decoded.into_iter().collect() } else { std::iter::once(plain.to_owned()).chain(decoded.filter(|d| d != plain)).collect() };
     tries.iter().find_map(|p| {
-        let path = if let Some(r) = p.strip_prefix("~/") {
+        let path = if let Some(r) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
             home.join(r)
-        } else if p.starts_with('/') {
+        } else if p.starts_with('/') || Path::new(p).is_absolute() {
             PathBuf::from(p)
         } else {
             cwd?.join(p)

@@ -1271,7 +1271,7 @@ mod tests {
         let frames = p.read_allowed("s1".into(), "claude".into(), path, false);
         let items = frames.iter().find(|f| f["t"] == "items").expect("items");
         let listed = items["items"][0]["files"][0]["path"].as_str().expect("the file is listed").to_owned();
-        assert!(listed.ends_with("out/plot.png"));
+        assert!(Path::new(&listed).ends_with("out/plot.png"));
 
         let ask = |path: &str, sid: &str| json!({ "t": "cmd", "id": "f1", "sessionId": sid, "action": "file", "path": path, "offset": 0 });
         assert_eq!(p.file_chunk(&ask(&listed, "s1")), Err("files_disabled"));

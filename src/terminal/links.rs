@@ -111,11 +111,12 @@ pub fn hyperlink_at<T: EventListener>(term: &Term<T>, point: Point) -> Option<Li
     Some(Link { target, start, end, rows })
 }
 
-/// URLs, absolute or ~ paths, and words that may be relative paths, at the
+/// URLs, absolute (POSIX or Windows drive) or ~ paths, and words that may be relative paths, at the
 /// start of the text or after a space, quote, bracket or comma. A path stops at a `:`
-/// so `file.rs:12:3` opens file.rs.
+/// so `file.rs:12:3` and `C:\src\file.rs:12:3` open the file.
 static TEXT_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s'"`(\[<{=,])((?:https?|file)://[^\s<>"'`]+|~?/[^\s<>"'`:|]+|[\w.][^\s<>"'`:|(){}\[\],]*)"#).expect("link regex")
+    Regex::new(r#"(?:^|[\s'"`(\[<{=,])((?:https?|file)://[^\s<>"'`]+|[A-Za-z]:[\\/][^\s<>"'`:|]+|(?:~[\\/]|/)[^\s<>"'`:|]+|[\w.][^\s<>"'`:|(){}\[\],]*)"#)
+        .expect("link regex")
 });
 
 /// How many rows either side a path broken by the program itself is looked for.
@@ -309,6 +310,11 @@ fn path_len(l: &Link) -> usize {
     }
 }
 
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
 /// What a link's text or OSC 8 URI points at.
 pub fn target(raw: &str) -> Option<Target> {
     if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -317,10 +323,13 @@ pub fn target(raw: &str) -> Option<Target> {
     let path = if let Some(rest) = raw.strip_prefix("file://") {
         // file://host/path: the host (usually empty or localhost) is dropped.
         let path = &rest[rest.find('/')?..];
-        PathBuf::from(percent_decode(path))
-    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let decoded = percent_decode(path);
+        #[cfg(windows)]
+        let decoded = if decoded.starts_with('/') && is_windows_drive_path(&decoded[1..]) { decoded[1..].to_owned() } else { decoded };
+        PathBuf::from(decoded)
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         std::env::home_dir()?.join(rest)
-    } else if raw.starts_with('/') {
+    } else if raw.starts_with('/') || is_windows_drive_path(raw) {
         PathBuf::from(raw)
     } else {
         return None;
@@ -334,15 +343,15 @@ fn relative(raw: &str, bases: &Bases) -> Option<Target> {
     if !may_be_relative(raw) {
         return None;
     }
-    let raw = raw.strip_prefix("./").unwrap_or(raw);
+    let raw = raw.strip_prefix("./").or_else(|| raw.strip_prefix(".\\")).unwrap_or(raw);
     bases.iter().map(|b| b.join(raw)).find(|p| p.exists()).map(Target::File)
 }
 
 /// A bare word ("src", "and") isn't taken for a path: a folder, an extension
 /// or a leading dot (`.env`) must show; dots alone ("...") aren't one.
 fn may_be_relative(raw: &str) -> bool {
-    let raw = raw.strip_prefix("./").unwrap_or(raw);
-    !raw.contains("://") && raw.contains(['/', '.']) && !raw.chars().all(|c| c == '.')
+    let raw = raw.strip_prefix("./").or_else(|| raw.strip_prefix(".\\")).unwrap_or(raw);
+    !raw.contains("://") && raw.contains(['/', '\\', '.']) && !raw.chars().all(|c| c == '.')
 }
 
 fn percent_decode(s: &str) -> String {
@@ -409,8 +418,9 @@ mod tests {
 
     #[test]
     fn a_line_number_suffix_is_not_part_of_the_path() {
-        let t = term(40, "src/x at /repo/src/main.rs:12:3");
+        let t = term(60, r"src/x at /repo/src/main.rs:12:3 and C:\repo\src\main.rs:12:3");
         assert_eq!(link_at(&t, at(0, 12), &[]).unwrap().target, Target::File("/repo/src/main.rs".into()));
+        assert_eq!(link_at(&t, at(0, 42), &[]).unwrap().target, Target::File(r"C:\repo\src\main.rs".into()));
     }
 
     #[test]
@@ -473,7 +483,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"x").unwrap();
         let shown = file.to_string_lossy().into_owned();
-        let (head, tail) = shown.split_at(shown.rfind("/main.rs").unwrap());
+        let (head, tail) = shown.split_at(shown.rfind(['/', '\\']).unwrap());
         let t = term(120, &format!("  Out: {head}\r\n  {tail}"));
         for click in [at(0, 9), at(1, 3)] {
             assert_eq!(link_at(&t, click, &[]).unwrap().target, Target::File(file.clone()), "clicked {click:?}");

@@ -740,7 +740,7 @@ mod tests {
         let mut env = Default::default();
         add_env(&cfg, &mut env);
         assert_eq!(env["SPLITGRID_SFTP_ENDPOINT"], "http://127.0.0.1:19568/sftp");
-        assert!(env["SPLITGRID_SFTP_CLI"].ends_with("splitgrid-sftp.sh"));
+        assert!(env["SPLITGRID_SFTP_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-sftp")));
         assert_eq!(env["SPLITGRID_SFTP_TOKEN"], cfg.token);
         assert!(!env.contains_key("SPLITGRID_SFTP_WRITE"));
         set(r#"{"agentIntegrations":true,"agentSftpControl":true,"agentSftpWrite":true}"#);

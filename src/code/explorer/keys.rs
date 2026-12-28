@@ -224,11 +224,11 @@ mod tests {
     const CMD: Mods = Mods { cmd: true, shift: false, alt: false };
 
     fn sel(t: &FileTree) -> Vec<String> {
-        t.selected.iter().map(|p| p.strip_prefix(&t.root).unwrap().to_string_lossy().into_owned()).collect()
+        t.selected.iter().map(|p| p.strip_prefix(&t.root).unwrap().to_string_lossy().replace('\\', "/")).collect()
     }
 
     fn focus(t: &FileTree) -> String {
-        t.focused.as_ref().map(|p| p.strip_prefix(&t.root).unwrap().to_string_lossy().into_owned()).unwrap_or_default()
+        t.focused.as_ref().map(|p| p.strip_prefix(&t.root).unwrap().to_string_lossy().replace('\\', "/")).unwrap_or_default()
     }
 
     fn press(t: &mut FileTree, k: &str, m: Mods) -> KeyAction {

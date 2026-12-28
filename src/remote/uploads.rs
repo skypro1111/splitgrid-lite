@@ -73,7 +73,11 @@ impl Uploads {
     pub fn own_file(&self, session: &str, path: &str) -> Option<PathBuf> {
         let listed = PathBuf::from(path);
         let dir = self.root().join(session).canonicalize().ok()?;
-        (session_ok(session) && listed.parent() == Some(dir.as_path())).then_some(listed)
+        // Reject embedded separators or traversal in the final component (on Windows, verbatim `\\?\` paths treat
+        // `/` as part of the filename rather than a separator).
+        let name = listed.file_name()?.to_str()?;
+        let plain_name = !name.contains(['/', '\\']) && name != "." && name != "..";
+        (session_ok(session) && plain_name && listed.parent() == Some(dir.as_path())).then_some(listed)
     }
 
     /// How many uploads are in progress.

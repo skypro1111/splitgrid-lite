@@ -1427,7 +1427,7 @@ mod tests {
         settings(r#"{"agentIntegrations":true,"agentSqlControl":true}"#);
         let e = env();
         assert_eq!(e["SPLITGRID_SQL_ENDPOINT"], "http://127.0.0.1:19568/sql");
-        assert!(e["SPLITGRID_SQL_CLI"].ends_with("splitgrid-sql.sh"));
+        assert!(e["SPLITGRID_SQL_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-sql")));
         assert_eq!(e["SPLITGRID_SQL_TOKEN"], cfg.token);
         assert!(!e.contains_key("SPLITGRID_SQL_WRITE"));
         settings(r#"{"agentIntegrations":true,"agentSqlControl":true,"agentSqlWrite":true}"#);

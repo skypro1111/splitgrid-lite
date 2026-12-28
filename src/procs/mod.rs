@@ -338,7 +338,7 @@ fn scan_ps(fresh: bool) -> (bool, Instant, Arc<Vec<Row>>) {
 fn list_windows_rows() -> Vec<Row> {
     crate::platform::snapshot_processes()
         .into_iter()
-        .map(|r| Row { pid: r.pid, ppid: r.ppid, rss_bytes: r.rss_bytes, cpu_seconds: 0., cpu_percent: 0., command: r.image_path })
+        .map(|r| Row { pid: r.pid, ppid: r.ppid, rss_bytes: r.rss_bytes, cpu_seconds: r.cpu_seconds, cpu_percent: 0., command: r.image_path })
         .collect()
 }
 
@@ -725,8 +725,18 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let me = std::process::id() as i32;
-        let s = summarize(&scan(true), me);
+        #[allow(unused_mut)]
+        let mut s = summarize(&scan(true), me);
         assert!(s.ports.iter().any(|p| p.port == port && p.pids == [me]), "{port} not in {:?}", s.ports);
+        // Windows GetProcessTimes updates on ~15.6ms kernel ticks; burn a tick if a fast standalone test read 0.
+        #[cfg(windows)]
+        if s.cpu_seconds == 0. {
+            let until = Instant::now() + Duration::from_millis(30);
+            while Instant::now() < until {
+                std::hint::black_box(0u64);
+            }
+            s = summarize(&scan(true), me);
+        }
         assert!(s.cpu_seconds > 0.);
     }
 

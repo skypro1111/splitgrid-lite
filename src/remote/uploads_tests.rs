@@ -201,7 +201,18 @@ fn old_files_are_pruned() {
     let root = data.path().join("remote-uploads");
     let now = SystemTime::now();
     let old = now - KEEP - Duration::from_secs(60);
-    let age = |p: &Path, t: SystemTime| File::open(p).unwrap().set_modified(t).unwrap();
+    let age = |p: &Path, t: SystemTime| {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).unwrap()
+        };
+        #[cfg(not(windows))]
+        let file = File::open(p).unwrap();
+        file.set_modified(t).unwrap();
+    };
 
     std::fs::create_dir_all(root.join("s1")).unwrap();
     std::fs::create_dir_all(root.join("s2")).unwrap();

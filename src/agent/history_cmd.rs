@@ -724,7 +724,7 @@ mod tests {
             assert_eq!(env.contains_key("SPLITGRID_HISTORY_CLI"), on);
             if on {
                 assert_eq!(env["SPLITGRID_HISTORY_ENDPOINT"], "http://127.0.0.1:19568/history");
-                assert!(env["SPLITGRID_HISTORY_CLI"].ends_with("splitgrid-history.sh"));
+                assert!(env["SPLITGRID_HISTORY_CLI"].ends_with(&crate::platform::helper_script_name("splitgrid-history")));
                 assert_eq!(env["SPLITGRID_HISTORY_TOKEN"], cfg.token);
             } else {
                 assert!(!env.contains_key("SPLITGRID_HISTORY_TOKEN") && !env.contains_key("SPLITGRID_HISTORY_ENDPOINT"));
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn the_helper_it_points_at_is_bundled() {
-        assert!(crate::agent::helpers_dir().join("splitgrid-history.sh").is_file());
+        assert!(crate::agent::helpers_dir().join(crate::platform::helper_script_name("splitgrid-history")).is_file());
     }
 
     // ── Caller ──
