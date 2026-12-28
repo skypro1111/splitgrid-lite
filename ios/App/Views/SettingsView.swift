@@ -119,6 +119,20 @@ private struct NotifySection: View {
         Section {
             Toggle("Notify me", isOn: $settings.notify)
                 .onChange(of: settings.notify) { Task { await model.syncDevice() } }
+            Toggle(
+                isOn: Binding(
+                    get: { model.mutes.all },
+                    set: { model.setMutedAll($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mute all notifications")
+                    Text("Syncs with SplitGrid Lite and your other devices.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(model.target == nil)
             if model.pushRoute == .native {
                 LabeledContent("Push notifications", value: "On")
                 Button("Send a test push") {
@@ -139,6 +153,8 @@ private struct NotifySection: View {
                 }
             }
             if let m = message { Text(m.text).font(.footnote).foregroundStyle(m.error ? .red : .secondary) }
+        } header: {
+            Text("Notifications")
         } footer: {
             Text(footer)
         }

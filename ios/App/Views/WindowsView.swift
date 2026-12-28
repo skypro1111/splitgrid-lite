@@ -8,6 +8,11 @@ struct WindowsView: View {
     var body: some View {
         let devices = model.devices
         List {
+            if model.mutes.all {
+                Section {
+                    MutedAllBanner { model.setMutedAll(false) }
+                }
+            }
             if !model.outdatedDevices.isEmpty {
                 Section {
                     OutdatedLiteBanner(devices: model.outdatedDevices)
@@ -42,6 +47,13 @@ struct WindowsView: View {
         .tabBarOnScroll()
         .sgScreen()
         .navigationTitle("Devices")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                MuteButton(muted: model.mutes.all, what: "all notifications") {
+                    model.setMutedAll(!model.mutes.all)
+                }
+            }
+        }
     }
 }
 

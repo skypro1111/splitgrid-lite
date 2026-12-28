@@ -24,22 +24,42 @@ public struct NativePushInfo: Decodable, Equatable, Sendable {
     }
 }
 
-/// What the person muted: no push and no notification for these sessions, or for any session of these workspaces;
-/// they still show and count as waiting as usual. Kept by the relay (`/api/push/mute`), so every phone agrees.
+/// What the person muted: no push and no notification for these sessions, for any session of these workspaces,
+/// or for everything (`all`); they still show and count as waiting as usual. Kept by the relay (`/api/push/mute`),
+/// so SplitGrid Lite and every phone agree.
 public struct MuteSet: Codable, Equatable, Sendable {
+    public var all: Bool = false
     public private(set) var workspaces: Set<String> = []
     public private(set) var sessions: Set<String> = []
 
-    public init() {}
+    public init(all: Bool = false) {
+        self.all = all
+    }
+
+    private enum CodingKeys: String, CodingKey { case all, workspaces, sessions }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        all = c.lenient(Bool.self, .all) ?? false
+        workspaces = (try? c.decodeIfPresent(Set<String>.self, forKey: .workspaces)) ?? []
+        sessions = (try? c.decodeIfPresent(Set<String>.self, forKey: .sessions)) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(all, forKey: .all)
+        try c.encode(workspaces, forKey: .workspaces)
+        try c.encode(sessions, forKey: .sessions)
+    }
 
     private static func key(_ producerId: String, _ id: String) -> String { "\(producerId)\n\(id)" }
 
     public func workspaceMuted(_ producerId: String, _ workspaceId: String) -> Bool { workspaces.contains(Self.key(producerId, workspaceId)) }
     public func sessionMuted(_ producerId: String, _ sessionId: String) -> Bool { sessions.contains(Self.key(producerId, sessionId)) }
 
-    /// Muted itself or through its workspace.
+    /// Muted globally (`all`), itself, through its workspace, or through its parent session.
     public func muted(_ producerId: String, _ s: Session) -> Bool {
-        sessionMuted(producerId, s.id) || workspaceMuted(producerId, s.workspaceId) || s.parentId.map { sessionMuted(producerId, $0) } == true
+        all || sessionMuted(producerId, s.id) || workspaceMuted(producerId, s.workspaceId) || s.parentId.map { sessionMuted(producerId, $0) } == true
     }
 
     public mutating func setWorkspace(_ producerId: String, _ workspaceId: String, muted: Bool) {
@@ -50,17 +70,55 @@ public struct MuteSet: Codable, Equatable, Sendable {
         if muted { sessions.insert(Self.key(producerId, sessionId)) } else { sessions.remove(Self.key(producerId, sessionId)) }
     }
 
-    /// The relay's `mutes`: `{workspaces: [{producerId, workspaceId}], sessions: [{producerId, sessionId}]}`.
-    struct Wire: Decodable {
-        struct W: Decodable { var producerId: String; var workspaceId: String }
-        struct S: Decodable { var producerId: String; var sessionId: String }
-        var workspaces: [W]?
-        var sessions: [S]?
+    /// The relay's `mutes`: `{all, workspaces: [{producerId, workspaceId}], sessions: [{producerId, sessionId}]}`.
+    public struct Wire: Decodable, Sendable {
+        public struct W: Decodable, Sendable { public var producerId: String; public var workspaceId: String }
+        public struct S: Decodable, Sendable { public var producerId: String; public var sessionId: String }
+        public var all: Bool?
+        public var workspaces: [W]?
+        public var sessions: [S]?
+
+        private enum CodingKeys: String, CodingKey { case all, workspaces, sessions }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            all = c.lenient(Bool.self, .all)
+            workspaces = c.lossyList(W.self, .workspaces)
+            sessions = c.lossyList(S.self, .sessions)
+        }
     }
 
-    init(wire: Wire) {
+    public init(wire: Wire) {
+        all = wire.all ?? false
         for w in wire.workspaces ?? [] { workspaces.insert(Self.key(w.producerId, w.workspaceId)) }
         for s in wire.sessions ?? [] { sessions.insert(Self.key(s.producerId, s.sessionId)) }
+    }
+}
+
+/// Request body for `PUT /api/push/mute`.
+public enum MuteRequest: Equatable, Sendable, Encodable {
+    case workspace(producerId: String, id: String, muted: Bool)
+    case session(producerId: String, id: String, muted: Bool)
+    case all(muted: Bool)
+
+    private enum CodingKeys: String, CodingKey { case kind, producerId, id, muted }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .workspace(let producerId, let id, let muted):
+            try c.encode("workspace", forKey: .kind)
+            try c.encode(producerId, forKey: .producerId)
+            try c.encode(id, forKey: .id)
+            try c.encode(muted, forKey: .muted)
+        case .session(let producerId, let id, let muted):
+            try c.encode("session", forKey: .kind)
+            try c.encode(producerId, forKey: .producerId)
+            try c.encode(id, forKey: .id)
+            try c.encode(muted, forKey: .muted)
+        case .all(let muted):
+            try c.encode("all", forKey: .kind)
+            try c.encode(muted, forKey: .muted)
+        }
     }
 }
 

@@ -7,6 +7,7 @@ import UserNotifications
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: ((Selection) -> Void)?
+    var isMutedAll: (() -> Bool)?
     var appActive = true
     private var asked = false
     private var allowed = false
@@ -19,6 +20,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// Laid out like the relay's pushes: the agent and what happened, then window › workspace, then the
     /// session's title and what it is about.
     func post(_ alert: SessionAlert, session: Session, windowName: String, workspaceName: String, selection: Selection) {
+        guard isMutedAll?() != true else { return }
         let content = UNMutableNotificationContent()
         let agent = agentLabel(session.agent)
         var what = ""
@@ -78,7 +80,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
     ) {
-        DispatchQueue.main.async { completionHandler([.banner, .list, .sound]) }
+        let info = notification.request.content.userInfo
+        let isSessionAlert = (info["producerId"] as? String)?.isEmpty == false && (info["sessionId"] as? String)?.isEmpty == false
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if isSessionAlert && self.isMutedAll?() == true {
+                    completionHandler([])
+                } else {
+                    completionHandler([.banner, .list, .sound])
+                }
+            }
+        }
     }
 
     nonisolated func userNotificationCenter(

@@ -145,6 +145,7 @@ final class AppModel {
             })
         // A tap may launch the app: the session then opens once the relay shows it.
         notifier.onOpen = { [weak self] sel in self?.open(sel) }
+        notifier.isMutedAll = { [weak self] in self?.settings.mutes.all == true }
         RemotePush.shared.onChange = { [weak self] in Task { await self?.syncDevice() } }
         files.model = self
         FileFetcher.removeLeftovers()
@@ -177,8 +178,10 @@ final class AppModel {
 
     // ── Pushes ──────────────────────────────────────────────────────────────
 
+    private func encodeJSON(_ value: some Encodable) -> Data? { try? JSONEncoder().encode(value) }
+
     /// One `/api/push` call; nil on success, else what went wrong in words.
-    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, mute: Bool = false, body: [String: String]? = nil) async -> String? {
+    private func pushCall(_ method: String, test: Bool = false, device: Bool = false, mute: Bool = false, body: (any Encodable)? = nil) async -> String? {
         guard let url = target?.pushURL(test: test, device: device, mute: mute) else { return "Not connected to a relay." }
         for attempt in 0..<2 {
             guard var req = await signed(url, forceRefresh: attempt > 0) else { return "Sign in again." }
@@ -186,7 +189,7 @@ final class AppModel {
             req.timeoutInterval = 20
             if let body {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try? JSONEncoder().encode(body)
+                req.httpBody = encodeJSON(body)
             }
             let data: Data
             let status: Int
@@ -203,12 +206,14 @@ final class AppModel {
                 if status == 404 { return "This relay doesn't send pushes yet." }
                 return answer?.error ?? "The relay answered HTTP \(status)."
             }
-            // Every answer tells the whole state, but a test answer from an older relay is only `{ok}`.
-            if let answer, !test || answer.native != nil {
-                nativePush = answer.native
-                pushRoute = answer.route
-                settings.relayPushes = answer.relayPushes
-                if let m = answer.mutes { settings.mutes = m }
+            // GET and device calls carry the full push state; test and mute answers may only return `{ok, mutes}`.
+            if let answer {
+                if (!test && !mute) || answer.native != nil || answer.route != nil {
+                    nativePush = answer.native
+                    pushRoute = answer.route
+                    settings.relayPushes = answer.relayPushes
+                }
+                if let m = answer.mutes, settings.mutes != m { settings.mutes = m }
             }
             return nil
         }
@@ -220,28 +225,37 @@ final class AppModel {
 
     // ── Mutes ───────────────────────────────────────────────────────────────
 
-    /// The session (or its workspace) is muted: no push and no notification, though it still shows and counts.
+    /// Current synced mute state (all, workspaces, sessions).
+    var mutes: MuteSet { settings.mutes }
+
+    /// The session (or its workspace, or all notifications) is muted: no push and no notification, though it still shows and counts.
     func isMuted(_ producerId: String, _ s: Session) -> Bool { settings.mutes.muted(producerId, s) }
     func isMuted(workspace producerId: String, _ workspaceId: String) -> Bool { settings.mutes.workspaceMuted(producerId, workspaceId) }
     func isMuted(session producerId: String, _ sessionId: String) -> Bool { settings.mutes.sessionMuted(producerId, sessionId) }
+
+    /// Mutes or unmutes all notifications at once here, then at the relay; put back if the relay refuses.
+    func setMutedAll(_ muted: Bool) {
+        let before = settings.mutes
+        settings.mutes.all = muted
+        saveMute(.all(muted: muted), before)
+    }
 
     /// Mutes or unmutes a workspace at once here, then at the relay; put back if the relay refuses.
     func setMuted(workspace producerId: String, _ workspaceId: String, _ muted: Bool) {
         let before = settings.mutes
         settings.mutes.setWorkspace(producerId, workspaceId, muted: muted)
-        saveMute(kind: "workspace", producerId, workspaceId, muted, before)
+        saveMute(.workspace(producerId: producerId, id: workspaceId, muted: muted), before)
     }
 
     func setMuted(session producerId: String, _ sessionId: String, _ muted: Bool) {
         let before = settings.mutes
         settings.mutes.setSession(producerId, sessionId, muted: muted)
-        saveMute(kind: "session", producerId, sessionId, muted, before)
+        saveMute(.session(producerId: producerId, id: sessionId, muted: muted), before)
     }
 
-    private func saveMute(kind: String, _ producerId: String, _ id: String, _ muted: Bool, _ before: MuteSet) {
+    private func saveMute(_ request: MuteRequest, _ before: MuteSet) {
         Task {
-            let body = ["kind": kind, "producerId": producerId, "id": id, "muted": muted ? "true" : "false"]
-            if let error = await pushCall("PUT", mute: true, body: body) {
+            if let error = await pushCall("PUT", mute: true, body: request) {
                 settings.mutes = before
                 muteError = error
             }
@@ -509,6 +523,11 @@ final class AppModel {
         case .message(let m):
             if case .termData(let pid, let paneId, let data, let reset, let cols, let rows) = m {
                 termSinks["\(pid)\n\(paneId)"]?(TermChunk(data: data, reset: reset, cols: cols, rows: rows))
+                return
+            }
+            if case .mutes(let mutes) = m {
+                // Authoritative sync from relay (from Lite or another phone): update and persist locally, never echo back.
+                if settings.mutes != mutes { settings.mutes = mutes }
                 return
             }
             // Judged on the state before the message: never for a session a window re-sends while it syncs (PROTOCOL.md),

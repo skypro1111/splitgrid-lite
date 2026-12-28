@@ -8,6 +8,11 @@ struct HomeView: View {
     var body: some View {
         let recent = recentSessions(model.view.producers)
         List {
+            if model.mutes.all {
+                Section {
+                    MutedAllBanner { model.setMutedAll(false) }
+                }
+            }
             if !recent.isEmpty && !model.outdatedDevices.isEmpty && !model.outdatedBannerDismissed {
                 Section {
                     OutdatedLiteBanner(devices: model.outdatedDevices) {
@@ -43,6 +48,11 @@ struct HomeView: View {
         .toolbar {
             if model.authPhase == .dev {
                 ToolbarItem(placement: .topBarLeading) { Tag(text: "DEV", color: .purple).dynamicTypeSize(...DynamicTypeSize.large) }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                MuteButton(muted: model.mutes.all, what: "all notifications") {
+                    model.setMutedAll(!model.mutes.all)
+                }
             }
         }
     }

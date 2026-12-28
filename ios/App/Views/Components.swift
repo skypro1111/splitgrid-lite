@@ -211,7 +211,32 @@ extension View {
     }
 }
 
-/// The toolbar's bell: mutes or unmutes notifications for this screen's workspace or session.
+/// Shown in lists when global "Mute all notifications" is active, with a 1-tap Unmute action.
+struct MutedAllBanner: View {
+    let onUnmute: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bell.slash.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("All notifications muted")
+                    .font(.subheadline.weight(.semibold))
+                Text("Synced across SplitGrid Lite and your devices.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button("Unmute", action: onUnmute)
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// The toolbar's bell: mutes or unmutes notifications for this screen's workspace, session, or all notifications.
 struct MuteButton: View {
     let muted: Bool
     let what: String
@@ -219,8 +244,9 @@ struct MuteButton: View {
 
     var body: some View {
         Button(action: toggle) {
-            Label(muted ? "Unmute \(what)" : "Mute \(what)", systemImage: muted ? "bell.slash" : "bell")
+            Label(muted ? "Unmute \(what)" : "Mute \(what)", systemImage: muted ? "bell.slash.fill" : "bell")
         }
+        .tint(muted ? .orange : nil)
         .accessibilityHint(muted ? "Notifications come again." : "No notifications from it; it still shows here.")
     }
 }

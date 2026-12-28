@@ -139,6 +139,9 @@ public func viewReducer(_ s: ViewState, _ a: ViewAction) -> ViewState {
         case .termData:
             // Raw SSH VT bytes go directly to the open terminal view, not into ViewState.
             return s
+        case .mutes:
+            // Mute sync frames live in AppSettings and are applied directly by AppModel.
+            return s
         case .offline(let pid):
             s.producers[pid]?.online = false
             s.syncing[pid] = nil

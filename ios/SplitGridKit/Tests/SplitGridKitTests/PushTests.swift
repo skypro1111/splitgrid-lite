@@ -68,7 +68,54 @@ import Testing
         m.setWorkspace("d:e", "w1", muted: true)
         m.setSession("d:e", "s1", muted: true)
         m.setSession("d:e", "s1", muted: false)
-        #expect(m.workspaceMuted("d:e", "w1") && !m.sessionMuted("d:e", "s1"))
+        m.all = true
+        #expect(m.workspaceMuted("d:e", "w1") && !m.sessionMuted("d:e", "s1") && m.all)
         #expect(try JSONDecoder().decode(MuteSet.self, from: JSONEncoder().encode(m)) == m)
+    }
+
+    @Test func muteAllDecodesWithAndWithoutAllFieldAndOverridesEffectiveMute() throws {
+        // Explicit `all: true` in PushAnswer (including minimal PUT /api/push/mute response).
+        let onJson = #"{"ok":true,"mutes":{"all":true,"workspaces":[],"sessions":[]}}"#
+        let on = try #require(try JSONDecoder().decode(PushAnswer.self, from: Data(onJson.utf8)).mutes)
+        #expect(on.all)
+        let s = Session(id: "s1", paneId: "p", workspaceId: "w1")
+        #expect(on.muted("d:e", s), "all == true mutes every session")
+        #expect(!on.workspaceMuted("d:e", "w1"), "direct workspace mute remains false")
+        #expect(!on.sessionMuted("d:e", "s1"), "direct session mute remains false")
+
+        // Explicit `all: false`.
+        let offJson = #"{"ok":true,"mutes":{"all":false,"workspaces":[],"sessions":[]}}"#
+        let off = try #require(try JSONDecoder().decode(PushAnswer.self, from: Data(offJson.utf8)).mutes)
+        #expect(!off.all)
+        #expect(!off.muted("d:e", s))
+
+        // Omitted `all` from an older relay defaults to false.
+        let legacyWire = #"{"route":"native","mutes":{"workspaces":[],"sessions":[]}}"#
+        let legacy = try #require(try JSONDecoder().decode(PushAnswer.self, from: Data(legacyWire.utf8)).mutes)
+        #expect(!legacy.all)
+        #expect(!legacy.muted("d:e", s))
+
+        // Omitted `all` in locally cached MuteSet JSON (UserDefaults) defaults to false.
+        let legacyCache = #"{"workspaces":["d:e\nw1"],"sessions":[]}"#
+        let cached = try JSONDecoder().decode(MuteSet.self, from: Data(legacyCache.utf8))
+        #expect(!cached.all)
+        #expect(cached.workspaceMuted("d:e", "w1"))
+    }
+
+    @Test func muteRequestEncodesAllWorkspaceAndSessionWithBooleanMuted() throws {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+
+        let allOn = try enc.encode(MuteRequest.all(muted: true))
+        #expect(String(decoding: allOn, as: UTF8.self) == #"{"kind":"all","muted":true}"#)
+
+        let allOff = try enc.encode(MuteRequest.all(muted: false))
+        #expect(String(decoding: allOff, as: UTF8.self) == #"{"kind":"all","muted":false}"#)
+
+        let ws = try enc.encode(MuteRequest.workspace(producerId: "d:e", id: "w1", muted: true))
+        #expect(String(decoding: ws, as: UTF8.self) == #"{"id":"w1","kind":"workspace","muted":true,"producerId":"d:e"}"#)
+
+        let sess = try enc.encode(MuteRequest.session(producerId: "d:e", id: "s1", muted: false))
+        #expect(String(decoding: sess, as: UTF8.self) == #"{"id":"s1","kind":"session","muted":false,"producerId":"d:e"}"#)
     }
 }

@@ -110,6 +110,21 @@ import Testing
         #expect(ToViewer.decode(#"{"t":"fwd","producerId":"p","msg":{"t":"control","control":false}}"#) == .fwd(producerId: "p", msg: .control(false)))
         #expect(ToViewer.decode(#"{"t":"fwd","producerId":"p","msg":{"t":"gone","sessionId":"s"}}"#) == .fwd(producerId: "p", msg: .gone(sessionId: "s")))
     }
+
+    @Test func decodesMutesFrame() {
+        let full = #"{"t":"mutes","all":true,"workspaces":[{"producerId":"d:e","workspaceId":"w1"}],"sessions":[{"producerId":"d:e","sessionId":"s9"}]}"#
+        guard case .mutes(let m)? = ToViewer.decode(full) else { Issue.record("not a mutes frame"); return }
+        #expect(m.all)
+        #expect(m.workspaceMuted("d:e", "w1"))
+        #expect(m.sessionMuted("d:e", "s9"))
+        #expect(m.muted("other:env", Session(id: "s0", paneId: "p", workspaceId: "w0")))
+
+        let withoutAll = #"{"t":"mutes","workspaces":[{"producerId":"d:e","workspaceId":"w1"},{"bad":1}],"sessions":[]}"#
+        guard case .mutes(let m2)? = ToViewer.decode(withoutAll) else { Issue.record("not a mutes frame"); return }
+        #expect(!m2.all)
+        #expect(m2.workspaceMuted("d:e", "w1"))
+        #expect(!m2.muted("d:e", Session(id: "s1", paneId: "p", workspaceId: "w2")))
+    }
 }
 
 @Suite struct EncodingTests {

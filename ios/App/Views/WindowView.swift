@@ -79,7 +79,7 @@ struct WindowView: View {
                 ForEach(shown) { w in
                     VStack(alignment: .leading, spacing: 6) {
                         let muted = model.isMuted(workspace: producerId, w.id)
-                        NavigationLink(value: Route.workspace(producerId: producerId, workspaceId: w.id)) { WorkspaceRow(w: w, muted: muted) }
+                        NavigationLink(value: Route.workspace(producerId: producerId, workspaceId: w.id)) { WorkspaceRow(w: w, muted: muted || model.mutes.all) }
                             .muteActions(muted: muted) { model.setMuted(workspace: producerId, w.id, !muted) }
                         WsCmdLine(tracked: tracked[w.id]) { tracked[w.id] = nil }
                         if let sp = model.spawnStatus(producerId: producerId, workspaceId: w.id) {

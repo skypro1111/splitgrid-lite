@@ -102,6 +102,14 @@ import Testing
         s = viewReducer(s, .status(.open))
         #expect(s.opens == 2)
     }
+
+    @Test func mutesFrameIsANoOpInViewReducerAndDoesNotAlert() {
+        let s = run([.snapshot([producer()])])
+        var m = MuteSet(all: true)
+        m.setWorkspace("d:e", "w1", muted: true)
+        #expect(viewReducer(s, .msg(.mutes(m))) == s)
+        #expect(viewAlert(before: s, .mutes(m)) == nil)
+    }
 }
 
 @Suite struct TreeGroupingTests {

@@ -704,6 +704,7 @@ public enum ToViewer: Sendable, Equatable {
     case offline(producerId: String)
     case removed(producerId: String)
     case cmdResult(id: String, ok: Bool, error: String?, data: CmdData?)
+    case mutes(MuteSet)
 }
 
 extension ToViewer {
@@ -752,6 +753,8 @@ extension ToViewer {
                 value = .cmdResult(
                     id: try c.decode(String.self, forKey: .id), ok: c.lenient(Bool.self, .ok) == true, error: c.lenient(String.self, .error),
                     data: c.lenient(CmdData.self, .data))
+            case "mutes":
+                value = .mutes(MuteSet(wire: try MuteSet.Wire(from: decoder)))
             default:
                 value = nil
             }
