@@ -23,6 +23,7 @@ import {
   type Hello,
   type ProducerMsg,
   type ProducerState,
+  type PushPlatform,
   type RelayCmd,
   type RelayToProducer,
   type Session,
@@ -56,6 +57,10 @@ export interface RelayOptions {
   maxUploads?: number;
   /** A window says a session needs the person (or finished), and no app of theirs is in front: push it. */
   onAlert?: (userId: string, alert: AlertEvent) => void;
+  /** A viewer registered a native push device over WebSocket (`pushRegister`). */
+  onPushRegister?: (userId: string, device: PushRegisterEvent) => void;
+  /** A viewer unregistered a native push device over WebSocket (`pushUnregister`). */
+  onPushUnregister?: (userId: string, device: PushUnregisterEvent) => void;
   /** How long an app's `focus` (active) counts without being repeated. */
   focusTtlMs?: number;
   /** Runs `fn` after `ms` (tests pass their own). Only v1 windows' alerts use it. */
@@ -80,6 +85,15 @@ export interface AlertEvent {
   producerId: string;
   windowName: string;
   alert: Alert;
+}
+
+export type PushRegisterEvent =
+  | { platform: 'apns'; token: string; env: 'production' | 'sandbox' }
+  | { platform: 'fcm'; token: string };
+
+export interface PushUnregisterEvent {
+  platform: PushPlatform;
+  token: string;
 }
 
 
@@ -273,6 +287,8 @@ export class Relay {
   private readonly maxPulls: number;
   private readonly maxUploads: number;
   private readonly onAlert: ((userId: string, alert: AlertEvent) => void) | null;
+  private readonly onPushRegister: ((userId: string, device: PushRegisterEvent) => void) | null;
+  private readonly onPushUnregister: ((userId: string, device: PushUnregisterEvent) => void) | null;
   private readonly focusTtlMs: number;
   private readonly schedule: (fn: () => void, ms: number) => void;
   private readonly legacyAlertDelayMs: number;
@@ -296,6 +312,8 @@ export class Relay {
     this.maxPulls = opts.maxPulls ?? 3;
     this.maxUploads = opts.maxUploads ?? 3;
     this.onAlert = opts.onAlert ?? null;
+    this.onPushRegister = opts.onPushRegister ?? null;
+    this.onPushUnregister = opts.onPushUnregister ?? null;
     this.focusTtlMs = opts.focusTtlMs ?? 70_000;
     this.schedule = opts.schedule ?? ((fn, ms) => void setTimeout(fn, ms).unref?.());
     this.legacyAlertDelayMs = opts.legacyAlertDelayMs ?? 2_000;
@@ -687,6 +705,31 @@ export class Relay {
     const msg = parsed.msg;
     if (msg.t === 'focus') {
       v.focusUntil = msg.active ? this.now() + this.focusTtlMs : 0;
+      return;
+    }
+    if (msg.t === 'pushRegister') {
+      if (!this.onPushRegister) return;
+      const platform = msg.platform ?? 'apns';
+      const event: PushRegisterEvent =
+        platform === 'fcm'
+          ? { platform: 'fcm', token: msg.token }
+          : { platform: 'apns', token: msg.token.toLowerCase(), env: msg.env ?? 'production' };
+      try {
+        this.onPushRegister(v.room.userId, event);
+      } catch (e) {
+        this.log(`pushRegister failed: ${(e as Error).message}`);
+      }
+      return;
+    }
+    if (msg.t === 'pushUnregister') {
+      if (!this.onPushUnregister) return;
+      const platform = msg.platform ?? 'apns';
+      const token = platform === 'apns' ? msg.token.toLowerCase() : msg.token;
+      try {
+        this.onPushUnregister(v.room.userId, { platform, token });
+      } catch (e) {
+        this.log(`pushUnregister failed: ${(e as Error).message}`);
+      }
       return;
     }
     if (msg.t === 'open') {

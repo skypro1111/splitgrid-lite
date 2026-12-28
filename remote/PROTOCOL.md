@@ -476,7 +476,10 @@ type ViewerCmd = { t: "cmd"; id: string; producerId: string; sessionId: string;
                    text?: string; key?: string; option?: number; answers?: Answer[];
                    workspaceId?: string; launcher?: string; paneId?: string;
                    name?: string; cwd?: string; path?: string };   // spawn: sessionId is ""
-type Focus = { t: "focus"; active: boolean };   // the iPhone app: in front or not (see "Push")
+type Focus = { t: "focus"; active: boolean };   // the mobile app: in front or not (see "Push")
+type PushRegister = { t: "pushRegister"; platform?: "apns" | "fcm" /* default "apns" */; token: string;
+                      env?: "production" | "sandbox" /* APNs only; default "production" */ };
+type PushUnregister = { t: "pushUnregister"; platform?: "apns" | "fcm" /* default "apns" */; token: string };
 ```
 
 Viewers apply `fwd items` deltas only to sessions whose backlog they loaded (after `open`), merging by item
@@ -498,9 +501,9 @@ itself. Commands are rate limited (10 per 10 s per viewer).
 ## Push
 
 The relay pushes an alert to the person's phone when a session needs them while no app of theirs is in front.
-Only natively (APNs), to the phones the app registered, when the relay has an APNs key and the app is signed by a
-paid Apple team; without either there are no pushes. Tapping one opens its session (`producerId`, `sessionId` in
-the payload).
+Only natively (APNs for iOS, FCM HTTP v1 for Android), to the phones the app registered, when the relay has an APNs
+key and/or a Firebase service account configured; without either there are no pushes. Tapping one opens its session
+(`producerId`, `sessionId` in the payload; FCM `data` also carries `workspaceId` and `kind`).
 
 - **When.** Lite decides, and sends `alert`, with the same rules as the app's local notifications: a known main
   session (not one Lite sees for the first time, never a subagent) started waiting for a permission, an answer or
@@ -526,21 +529,36 @@ the payload).
   per session (a newer push replaces the older: `apns-collapse-id`, and `thread-id` groups them); a permission or a
   question is time-sensitive (`interruption-level`). The app's own notifications are laid out the same way.
 - **Settings** (`/api/push`, native viewers only: a bearer token, as for files). Every answer is
-  `{native: {available, devices}, route: "native" | null, mutes}` (`available`: the relay has an APNs key;
-  `devices`: phones registered for this user; `route`: how an alert would go now). `GET` reads it; `PUT` and
-  `DELETE` on `/api/push` (an older app's Bark settings) answer 410. `PUT /api/push/device {token, env}` registers the phone (`token`:
-  the APNs device token in hex; `env`: `production` or `sandbox`, as the app's signing says), and `DELETE
-  /api/push/device {token}` removes it (the app signs out). A token belongs to the user who registered it last; up
-  to 10 phones per user. `PUT /api/push/mute {kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one (at most 1000 of
+  `{native: {available, devices, apns, fcm}, route: "native" | null, mutes}` (`available`: the relay has an APNs key
+  or an FCM service account; `apns` / `fcm`: per-platform availability; `devices`: phones registered for this user;
+  `route`: how an alert would go now, `"native"` when at least one registered device's platform is configured). `GET`
+  reads it; `PUT` and `DELETE` on `/api/push` (an older app's Bark settings) answer 410.
+  `PUT /api/push/device {token, env?, platform?}` registers a phone (`platform`: `"apns"` or `"fcm"`, default
+  `"apns"`; for `"apns"`, `token` is the APNs device token in hex and `env` is `"production"` or `"sandbox"`, as the
+  app's signing says; for `"fcm"`, `token` is the Firebase registration token, 20–4096 printable non-whitespace
+  characters, and `env` is omitted), and `DELETE /api/push/device {token, platform?}` removes it (the app signs out).
+  Clients may also send `pushRegister` / `pushUnregister` frames over the viewer WebSocket with the same fields.
+  A `(platform, token)` pair belongs to the user who registered it last; up to 10 phones per user across platforms.
+  `PUT /api/push/mute {kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one (at most 1000 of
   each kind per user, the oldest dropped); every answer carries `mutes: {workspaces: [{producerId, workspaceId}],
   sessions: [{producerId, sessionId}]}`. `POST /api/push/test` sends a test push to the user's phones: 502 with the
   refusal if none took it, 409 if nothing is set up. Kept per user in `$DATA_DIR/push.json` (mode 600); without
-  `DATA_DIR`, in memory only. A file from a relay that still pushed through Bark has its `users` (the Bark keys)
-  dropped and is written again at start.
+  `DATA_DIR`, in memory only. Older saved device entries without `platform` default to `"apns"`. A file from a relay
+  that still pushed through Bark has its `users` (the Bark keys) dropped and is written again at start.
 - **APNs.** HTTP/2 to `api.push.apple.com` or `api.sandbox.push.apple.com` with an ES256 provider token from the
   team's `.p8` key (`APNS_KEY_FILE`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`), remade every 50 minutes. On
   `BadDeviceToken` the other environment is tried once and remembered if it takes the push; a token neither knows,
   or one APNs calls `Unregistered` (410), is forgotten. The text goes through Apple's push service in the clear.
+- **FCM (Android).** HTTP v1 POST to `https://fcm.googleapis.com/v1/projects/<project_id>/messages:send`, authorized
+  with a Google OAuth2 bearer token obtained by exchanging an RS256 JWT assertion signed by the Firebase service
+  account (`FCM_SERVICE_ACCOUNT_JSON` as raw JSON or base64, or `FCM_SERVICE_ACCOUNT_FILE` as a path to the JSON
+  file; scope `https://www.googleapis.com/auth/firebase.messaging`). The access token is cached in memory until 60 s
+  before expiry (and refreshed once on HTTP 401). Each message sends `notification: {title, body}`,
+  `data: {producerId, workspaceId, sessionId, kind}` (all strings), and
+  `android: {priority: "HIGH", notification: {channel_id: "splitgrid_alerts", tag: <thread>}}` so newer alerts for
+  the same session replace older ones. Tokens FCM refuses with `UNREGISTERED` or `INVALID_ARGUMENT` (invalid
+  registration token) are forgotten automatically; transient errors keep the token. The text goes through Firebase
+  in the clear.
 
 ## Grouping in the UI
 

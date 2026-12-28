@@ -11,7 +11,9 @@ export interface AlertText {
   urgent: boolean;
   /** The session, for a native push (the app opens it when the push is tapped); empty for a test. */
   producerId: string;
+  workspaceId?: string;
   sessionId: string;
+  kind?: string;
   /** The same for every alert of one session, so a newer one replaces the older. */
   thread: string;
 }
@@ -27,7 +29,9 @@ export function alertText(alert: Alert, producerId: string): AlertText {
     body: alert.body,
     urgent: alert.kind === 'permission' || alert.kind === 'question',
     producerId,
+    workspaceId: alert.workspaceId,
     sessionId: alert.sessionId,
+    kind: alert.kind,
     thread,
   };
 }

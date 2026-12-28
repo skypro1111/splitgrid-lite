@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item, Session, ToViewer } from '../lib/protocol';
-import { CLOSE, Relay, type AlertEvent, type Conn, type FileSink } from '../lib/relay';
+import { CLOSE, Relay, type AlertEvent, type Conn, type FileSink, type PushRegisterEvent, type PushUnregisterEvent } from '../lib/relay';
 
 class FakeConn implements Conn {
   sent: unknown[] = [];
@@ -1331,6 +1331,59 @@ describe('ssh terminals', () => {
     expect(v1.conn.take()).toEqual([{ t: 'cmdResult', id: 's2', ok: false, error: 'unknown_connection' }]);
     p.send({ t: 'cmdResult', id: 'r1', ok: true, data: { paneId: 'c-new' } });
     expect(v1.conn.take()).toEqual([{ t: 'cmdResult', id: 's1', ok: true, data: { paneId: 'c-new' } }]);
+  });
+});
+
+describe('pushRegister and pushUnregister', () => {
+  const APNS_HEX = 'A'.repeat(64);
+  const FCM_TOKEN = 'fcmToken_AbCdEf0123456789:APA91bHun4MxP5egoKMwt2KZFBaFUH-1RYqx';
+
+  it('accepts APNs (default platform) and FCM registration/unregistration frames and validates tokens', () => {
+    const registered: Array<{ user: string; device: PushRegisterEvent }> = [];
+    const unregistered: Array<{ user: string; device: PushUnregisterEvent }> = [];
+    const logs: string[] = [];
+    const { relay } = setup({
+      log: (m) => logs.push(m),
+      onPushRegister: (user, device) => registered.push({ user, device }),
+      onPushUnregister: (user, device) => unregistered.push({ user, device }),
+    });
+    const v = connectViewer(relay, 'user_a');
+
+    // Backward-compatible APNs without platform: defaults to apns, lowercases token, defaults env to production.
+    v.send({ t: 'pushRegister', token: APNS_HEX });
+    v.send({ t: 'pushRegister', platform: 'apns', token: APNS_HEX, env: 'sandbox' });
+    // FCM without env: preserves case sensitivity.
+    v.send({ t: 'pushRegister', platform: 'fcm', token: FCM_TOKEN });
+    // Unregister both platforms.
+    v.send({ t: 'pushUnregister', token: APNS_HEX });
+    v.send({ t: 'pushUnregister', platform: 'fcm', token: FCM_TOKEN });
+
+    expect(registered).toEqual([
+      { user: 'user_a', device: { platform: 'apns', token: APNS_HEX.toLowerCase(), env: 'production' } },
+      { user: 'user_a', device: { platform: 'apns', token: APNS_HEX.toLowerCase(), env: 'sandbox' } },
+      { user: 'user_a', device: { platform: 'fcm', token: FCM_TOKEN } },
+    ]);
+    expect(unregistered).toEqual([
+      { user: 'user_a', device: { platform: 'apns', token: APNS_HEX.toLowerCase() } },
+      { user: 'user_a', device: { platform: 'fcm', token: FCM_TOKEN } },
+    ]);
+
+    // Invalid payloads are rejected cleanly without closing the socket.
+    const bad = [
+      { t: 'pushRegister', token: 'not-hex' },
+      { t: 'pushRegister', platform: 'apns', token: FCM_TOKEN },
+      { t: 'pushRegister', platform: 'apns', token: APNS_HEX, env: 'staging' },
+      { t: 'pushRegister', platform: 'fcm', token: 'short' },
+      { t: 'pushRegister', platform: 'fcm', token: 'token with spaces inside 12345' },
+      { t: 'pushRegister', platform: 'web', token: FCM_TOKEN },
+      { t: 'pushUnregister', platform: 'fcm', token: 'short' },
+      { t: 'pushUnregister', token: 'bad' },
+    ];
+    for (const m of bad) v.send(m);
+    expect(registered).toHaveLength(3);
+    expect(unregistered).toHaveLength(2);
+    expect(logs.length).toBe(bad.length);
+    expect(v.conn.closed).toBeNull();
   });
 });
 

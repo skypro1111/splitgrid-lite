@@ -10,7 +10,8 @@ import { loadServerConfig } from './lib/config';
 import { MAX_FRAME_BYTES } from './lib/protocol';
 import { alertText } from './lib/alerts';
 import { Apns, loadApnsConfig, TOKEN_RE, type ApnsEnv } from './lib/apns';
-import { PushStore, Pusher } from './lib/push';
+import { Fcm, FCM_TOKEN_RE } from './lib/fcm';
+import { PushStore, Pusher, type PushPlatform } from './lib/push';
 import { CLOSE, Relay } from './lib/relay';
 import { chunkSource, parseUploadRequest } from './lib/upload';
 
@@ -33,17 +34,26 @@ let apns: Apns | null = null;
 try {
   const c = loadApnsConfig();
   if (c) apns = new Apns(c);
-  log(c ? `APNs on (topic ${c.topic})` : 'APNs off: no APNS_* settings, so no pushes');
+  log(c ? `APNs on (topic ${c.topic})` : 'APNs off: no APNS_* settings');
 } catch (e) {
   console.error(`[remote] ${(e as Error).message}`);
   process.exit(1);
 }
-const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), { log, apns });
+const fcm = config.fcm ? new Fcm(config.fcm) : null;
+log(config.fcm ? `FCM on (project ${config.fcm.projectId})` : 'FCM off: no FCM_SERVICE_ACCOUNT_* settings');
+const pusher = new Pusher(new PushStore(dataDir && join(dataDir, 'push.json'), log), { log, apns, fcm });
 const relay = new Relay({
   log,
   onAlert: (userId, { producerId, alert }) => {
     // Muted in the app (the session or its workspace): it still shows there, only the push is left out.
     if (!pusher.store.isMuted(userId, producerId, alert.workspaceId, alert.sessionId)) void pusher.notify(userId, alertText(alert, producerId));
+  },
+  onPushRegister: (userId, device) => {
+    if (device.platform === 'fcm') pusher.store.addDevice(userId, { platform: 'fcm', token: device.token, at: Date.now() });
+    else pusher.store.addDevice(userId, device.token, device.env, Date.now());
+  },
+  onPushUnregister: (userId, device) => {
+    pusher.store.removeDevice(userId, device.token, device.platform);
   },
 });
 const deps: AuthDeps = { config, verify: createWorkosVerifier(config.acceptedClientIds) };
@@ -172,9 +182,10 @@ async function readJson(req: IncomingMessage, max = 4096): Promise<unknown> {
 }
 
 /**
- * `/api/push` (PROTOCOL.md, "Push"): the user's push settings, from the iPhone app (a bearer token, like files).
+ * `/api/push` (PROTOCOL.md, "Push"): the user's push settings, from a native mobile app (a bearer token, like files).
  * GET tells what is set. PUT and DELETE (once Bark's settings) answer 410: pushes are native only.
- * PUT `/api/push/device` `{token, env}` registers the phone for native pushes, DELETE `{token}` removes it.
+ * PUT `/api/push/device` `{token, env?, platform?}` registers a phone for native pushes (platform defaults to `apns`),
+ * DELETE `{token, platform?}` removes it.
  * POST `/api/push/test` sends a test push to the user's phones now.
  * PUT `/api/push/mute` `{kind: "workspace"|"session", producerId, id, muted}` mutes or unmutes one.
  */
@@ -188,7 +199,7 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
   if (!userId) return;
   const store = pusher.store;
   const state = () => ({
-    native: { available: !!pusher.apns, devices: store.devices(userId).length },
+    native: { available: !!(pusher.apns || pusher.fcm), devices: store.devices(userId).length, apns: !!pusher.apns, fcm: !!pusher.fcm },
     route: pusher.route(userId),
     mutes: store.mutes(userId),
   });
@@ -209,7 +220,9 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
       body: 'Notifications from your windows come here.',
       urgent: false,
       producerId: '',
+      workspaceId: '',
       sessionId: '',
+      kind: 'test',
       thread: 'test',
     };
     if (!pusher.route(userId)) return answer(409, 'Pushes are not set up');
@@ -229,10 +242,22 @@ async function servePush(req: IncomingMessage, res: ServerResponse, path: string
     if (req.method !== 'PUT' && req.method !== 'DELETE') return answer(405, 'PUT or DELETE');
     const b = await body();
     if (!b) return;
+    if (b.platform !== undefined && b.platform !== 'apns' && b.platform !== 'fcm') return answer(400, 'platform: apns or fcm');
+    const platform: PushPlatform = b.platform === 'fcm' ? 'fcm' : 'apns';
+    if (platform === 'fcm') {
+      const token = typeof b.token === 'string' ? b.token : '';
+      if (!FCM_TOKEN_RE.test(token)) return answer(400, 'token: a valid FCM registration token');
+      if (req.method === 'DELETE') {
+        store.removeDevice(userId, token, 'fcm');
+        return send(200, state());
+      }
+      store.addDevice(userId, { platform: 'fcm', token, at: Date.now() });
+      return send(200, state());
+    }
     const token = typeof b.token === 'string' ? b.token.toLowerCase() : '';
     if (!TOKEN_RE.test(token)) return answer(400, 'token: the device token in hex');
     if (req.method === 'DELETE') {
-      store.removeDevice(userId, token);
+      store.removeDevice(userId, token, 'apns');
       return send(200, state());
     }
     const env: ApnsEnv = b.env === 'sandbox' ? 'sandbox' : 'production';

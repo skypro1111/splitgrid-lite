@@ -1,4 +1,7 @@
 // Server configuration from the environment. Read lazily (not at import) so `next build` works without a .env.
+import { loadFcmConfig, type FcmConfig } from './fcm';
+
+export { loadFcmConfig, type FcmConfig };
 
 export interface ServerConfig {
   port: number;
@@ -12,6 +15,8 @@ export interface ServerConfig {
   fakeAuth: boolean;
   /** A demo window's producer (`Bearer demo:<key>`, e.g. the fake producer for App Review) for one user; null: none. */
   demo: { key: string; userId: string } | null;
+  /** Firebase Cloud Messaging service account config (from FCM_SERVICE_ACCOUNT_JSON or FCM_SERVICE_ACCOUNT_FILE); null: off. */
+  fcm: FcmConfig | null;
 }
 
 const list = (v: string | undefined) =>
@@ -63,5 +68,6 @@ export function loadServerConfig(env: Record<string, string | undefined> = proce
     allowedUserIds: allowed,
     fakeAuth,
     demo: demoKey ? { key: demoKey, userId: demoUser } : null,
+    fcm: loadFcmConfig(env),
   };
 }

@@ -1,15 +1,21 @@
 // Push notifications when a session needs the person while no app of theirs is in front, natively through APNs
-// (`apns.ts`) to the phones the app registered, when the relay has an APNs key. Tapping one opens the session in
-// SplitGrid. The device tokens and the mutes are set from the iPhone app and kept per user in DATA_DIR.
+// (`apns.ts`) for iOS and FCM (`fcm.ts`) for Android to the phones the app registered, when configured. Tapping one
+// opens the session in SplitGrid. The device tokens and the mutes are set from the mobile apps and kept per user in DATA_DIR.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AlertText } from './alerts';
 import { TOKEN_RE, type Apns, type ApnsEnv } from './apns';
+import { FCM_TOKEN_RE, type Fcm } from './fcm';
 
-/** A phone of the user's that takes native pushes. */
+export type PushPlatform = 'apns' | 'fcm';
+
+/** A phone of the user's that takes native pushes (APNs for iOS, FCM for Android). */
 export interface Device {
+  /** Push platform; omitted in older saved files, which default to `'apns'`. */
+  platform?: PushPlatform;
   token: string;
-  env: ApnsEnv;
+  /** APNs environment (`'production' | 'sandbox'`); omitted for FCM devices. */
+  env?: ApnsEnv;
   /** When the app last sent it (ms). */
   at: number;
 }
@@ -17,9 +23,18 @@ export interface Device {
 /** Most phones per user: an older token is dropped for a newer one. */
 export const MAX_DEVICES = 10;
 
+export const devicePlatform = (d: Pick<Device, 'platform'>): PushPlatform => d.platform ?? 'apns';
+
+export const isValidDeviceToken = (platform: PushPlatform, token: string): boolean =>
+  platform === 'fcm' ? FCM_TOKEN_RE.test(token) : TOKEN_RE.test(token);
+
 const isDevice = (d: unknown): d is Device => {
+  if (typeof d !== 'object' || d === null) return false;
   const x = d as Device;
-  return typeof x?.token === 'string' && TOKEN_RE.test(x.token) && (x.env === 'production' || x.env === 'sandbox') && typeof x.at === 'number';
+  if (typeof x.token !== 'string' || typeof x.at !== 'number' || !Number.isFinite(x.at)) return false;
+  if (x.platform === 'fcm') return FCM_TOKEN_RE.test(x.token);
+  if (x.platform !== undefined && x.platform !== 'apns') return false;
+  return TOKEN_RE.test(x.token) && (x.env === 'production' || x.env === 'sandbox');
 };
 
 /** What a user muted in the app: no push for these, though they still show (and count) there as usual. */
@@ -81,26 +96,48 @@ export class PushStore {
   }
 
   /** The app's token for this user; taken away from any other user (the phone signed in as someone else). */
-  addDevice(userId: string, token: string, env: ApnsEnv, at: number) {
-    this.forget(token);
-    const list = [...this.devices(userId), { token, env, at }].slice(-MAX_DEVICES);
+  addDevice(userId: string, token: string, env: ApnsEnv, at: number): void;
+  addDevice(userId: string, device: { platform: 'fcm'; token: string; at: number }): void;
+  addDevice(userId: string, device: { platform?: 'apns'; token: string; env: ApnsEnv; at: number }): void;
+  addDevice(userId: string, device: Device): void;
+  addDevice(userId: string, tokenOrDevice: string | Device, env?: ApnsEnv, at?: number) {
+    let device: Device;
+    if (typeof tokenOrDevice === 'string') {
+      device = { token: tokenOrDevice, env: env ?? 'production', at: at ?? Date.now() };
+    } else if (tokenOrDevice.platform === 'fcm') {
+      device = { platform: 'fcm', token: tokenOrDevice.token, at: tokenOrDevice.at };
+    } else {
+      device = {
+        ...(tokenOrDevice.platform ? { platform: tokenOrDevice.platform } : {}),
+        token: tokenOrDevice.token,
+        env: tokenOrDevice.env ?? 'production',
+        at: tokenOrDevice.at,
+      };
+    }
+    const platform = devicePlatform(device);
+    this.forget(platform, device.token);
+    const list = [...this.devices(userId), device].slice(-MAX_DEVICES);
     this.phones.set(userId, list);
     this.save();
   }
 
   /** Removes a token from this user (the app signed out); false if it wasn't theirs. */
-  removeDevice(userId: string, token: string): boolean {
+  removeDevice(userId: string, token: string, platform: PushPlatform = 'apns'): boolean {
     const list = this.devices(userId);
-    if (!list.some((d) => d.token === token)) return false;
-    this.setDevices(userId, list.filter((d) => d.token !== token));
+    if (!list.some((d) => devicePlatform(d) === platform && d.token === token)) return false;
+    this.setDevices(
+      userId,
+      list.filter((d) => !(devicePlatform(d) === platform && d.token === token)),
+    );
     this.save();
     return true;
   }
 
-  /** After a push: a dead token goes, and one that worked in the other environment keeps that one. */
-  updateDevice(userId: string, token: string, change: { gone: true } | { env: ApnsEnv }) {
+  /** After a push: a dead token goes, and an APNs token that worked in the other environment keeps that one. */
+  updateDevice(userId: string, token: string, change: { gone: true } | { env: ApnsEnv }, platform: PushPlatform = 'apns') {
     const list = this.devices(userId);
-    const next = 'gone' in change ? list.filter((d) => d.token !== token) : list.map((d) => (d.token === token ? { ...d, env: change.env } : d));
+    const match = (d: Device) => devicePlatform(d) === platform && d.token === token;
+    const next = 'gone' in change ? list.filter((d) => !match(d)) : list.map((d) => (match(d) ? { ...d, env: change.env } : d));
     if (JSON.stringify(next) === JSON.stringify(list)) return;
     this.setDevices(userId, next);
     this.save();
@@ -138,9 +175,14 @@ export class PushStore {
     return !!m && (m.sessions.has(muteKey(producerId, sessionId)) || m.workspaces.has(muteKey(producerId, workspaceId)));
   }
 
-  private forget(token: string) {
+  private forget(platform: PushPlatform, token: string) {
     for (const [id, list] of this.phones) {
-      if (list.some((d) => d.token === token)) this.setDevices(id, list.filter((d) => d.token !== token));
+      if (list.some((d) => devicePlatform(d) === platform && d.token === token)) {
+        this.setDevices(
+          id,
+          list.filter((d) => !(devicePlatform(d) === platform && d.token === token)),
+        );
+      }
     }
   }
 
@@ -165,8 +207,10 @@ export interface PusherOptions {
   log?: (msg: string) => void;
   /** Pushes per user, so a session flapping between states can't flood the phone. */
   rateLimit?: { count: number; windowMs: number };
-  /** Native pushes (null: APNs not configured). */
+  /** Native pushes to iOS (null: APNs not configured). */
   apns?: Apns | null;
+  /** Native pushes to Android (null: FCM not configured). */
+  fcm?: Fcm | null;
 }
 
 export type PushResult = { ok: true } | { ok: false; error: string };
@@ -177,6 +221,7 @@ export class Pusher {
   private readonly rate: { count: number; windowMs: number };
   private readonly sent = new Map<string, number[]>();
   readonly apns: Apns | null;
+  readonly fcm: Fcm | null;
 
   constructor(
     readonly store: PushStore,
@@ -186,14 +231,19 @@ export class Pusher {
     this.log = opts.log ?? (() => {});
     this.rate = opts.rateLimit ?? { count: 30, windowMs: 60_000 };
     this.apns = opts.apns ?? null;
+    this.fcm = opts.fcm ?? null;
+  }
+
+  private canDeliver(d: Device): boolean {
+    return devicePlatform(d) === 'fcm' ? !!this.fcm : !!this.apns;
   }
 
   /** How the user's alerts would go now: to their phones natively, or not at all. */
   route(userId: string): 'native' | null {
-    return this.apns && this.store.devices(userId).length ? 'native' : null;
+    return this.store.devices(userId).some((d) => this.canDeliver(d)) ? 'native' : null;
   }
 
-  /** An alert from the relay, within the rate, to the user's phones (APNs configured, a phone registered). Never throws. */
+  /** An alert from the relay, within the rate, to the user's phones (APNs/FCM configured, a phone registered). Never throws. */
   notify(userId: string, t: AlertText): Promise<PushResult> {
     if (!this.route(userId)) return Promise.resolve({ ok: false, error: 'not set up' });
     const now = this.now();
@@ -207,22 +257,45 @@ export class Pusher {
     return this.sendNative(userId, t);
   }
 
-  /** One push to each of the user's phones, whatever the rate; ok if any took it. Dead tokens are forgotten. */
+  /** One push to each of the user's deliverable phones, whatever the rate; ok if any took it. Dead tokens are forgotten. */
   async sendNative(userId: string, t: AlertText): Promise<PushResult> {
     const apns = this.apns;
+    const fcm = this.fcm;
     const devices = this.store.devices(userId);
-    if (!apns) return { ok: false, error: 'This relay has no APNs key.' };
+    if (!apns && !fcm) return { ok: false, error: 'This relay has no APNs key.' };
     if (!devices.length) return { ok: false, error: 'No phone is registered for pushes.' };
-    const results = await Promise.all(devices.map((d) => apns.send(d.token, d.env, t).then((r) => ({ d, r }))));
+    const deliverable = devices.filter((d) => this.canDeliver(d));
+    if (!deliverable.length) {
+      const onlyFcm = devices.every((d) => devicePlatform(d) === 'fcm');
+      return { ok: false, error: onlyFcm ? 'This relay has no FCM service account.' : 'This relay has no APNs key.' };
+    }
+    const results = await Promise.all(
+      deliverable.map(async (d) => {
+        const platform = devicePlatform(d);
+        if (platform === 'fcm') {
+          const r = await fcm!.send(d.token, t);
+          return { d, platform, r } as const;
+        }
+        const r = await apns!.send(d.token, d.env ?? 'production', t);
+        return { d, platform, r } as const;
+      }),
+    );
     const errors: string[] = [];
-    for (const { d, r } of results) {
-      if (r.ok) {
-        if (r.env !== d.env) this.store.updateDevice(userId, d.token, { env: r.env });
-        continue;
+    for (const item of results) {
+      if (item.platform === 'fcm') {
+        if (item.r.ok) continue;
+        errors.push(item.r.error);
+        this.log(`fcm push failed (…${item.d.token.slice(-6)}): ${item.r.error}`);
+        if (item.r.gone) this.store.updateDevice(userId, item.d.token, { gone: true }, 'fcm');
+      } else {
+        if (item.r.ok) {
+          if (item.r.env !== item.d.env) this.store.updateDevice(userId, item.d.token, { env: item.r.env }, 'apns');
+          continue;
+        }
+        errors.push(item.r.error);
+        this.log(`apns push failed (…${item.d.token.slice(-6)}): ${item.r.error}`);
+        if (item.r.gone) this.store.updateDevice(userId, item.d.token, { gone: true }, 'apns');
       }
-      errors.push(r.error);
-      this.log(`apns push failed (…${d.token.slice(-6)}): ${r.error}`);
-      if (r.gone) this.store.updateDevice(userId, d.token, { gone: true });
     }
     return errors.length < results.length ? { ok: true } : { ok: false, error: errors[0] };
   }

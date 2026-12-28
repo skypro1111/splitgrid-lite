@@ -379,8 +379,45 @@ export const ViewerCmdSchema = z.object({
   cwd: fsPath.optional(), // wsCreate, wsFolder: absolute or `~/…`
   path: fsPath.optional(), // listDir: absolute or `~/…`; default the home folder
 });
-// The iPhone app says whether it is in front (and repeats it while it is): pushes wait while it is (see "Push").
+// The mobile app says whether it is in front (and repeats it while it is): pushes wait while it is (see "Push").
 export const FocusSchema = z.object({ t: z.literal('focus'), active: z.boolean() });
+export const PushPlatformSchema = z.enum(['apns', 'fcm']);
+export const ApnsEnvSchema = z.enum(['production', 'sandbox']);
+const APNS_WIRE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+const FCM_WIRE_TOKEN_RE = /^[\x21-\x7e]{20,4096}$/;
+export const PushRegisterSchema = z
+  .object({
+    t: z.literal('pushRegister'),
+    platform: PushPlatformSchema.optional(),
+    token: z.string().min(1).max(4096),
+    env: ApnsEnvSchema.optional(),
+  })
+  .superRefine((v, ctx) => {
+    const platform = v.platform ?? 'apns';
+    if (platform === 'apns') {
+      if (!APNS_WIRE_TOKEN_RE.test(v.token)) {
+        ctx.addIssue({ code: 'custom', path: ['token'], message: 'invalid APNs device token' });
+      }
+    } else if (!FCM_WIRE_TOKEN_RE.test(v.token)) {
+      ctx.addIssue({ code: 'custom', path: ['token'], message: 'invalid FCM registration token' });
+    }
+  });
+export const PushUnregisterSchema = z
+  .object({
+    t: z.literal('pushUnregister'),
+    platform: PushPlatformSchema.optional(),
+    token: z.string().min(1).max(4096),
+  })
+  .superRefine((v, ctx) => {
+    const platform = v.platform ?? 'apns';
+    if (platform === 'apns') {
+      if (!APNS_WIRE_TOKEN_RE.test(v.token)) {
+        ctx.addIssue({ code: 'custom', path: ['token'], message: 'invalid APNs device token' });
+      }
+    } else if (!FCM_WIRE_TOKEN_RE.test(v.token)) {
+      ctx.addIssue({ code: 'custom', path: ['token'], message: 'invalid FCM registration token' });
+    }
+  });
 const viewerSchemas = {
   open: OpenSchema,
   termOpen: TermOpenSchema,
@@ -389,6 +426,8 @@ const viewerSchemas = {
   termResize: TermResizeSchema,
   cmd: ViewerCmdSchema,
   focus: FocusSchema,
+  pushRegister: PushRegisterSchema,
+  pushUnregister: PushUnregisterSchema,
 } as const;
 
 export type Pane = z.infer<typeof PaneSchema>;
@@ -437,7 +476,10 @@ export type TermInput = z.infer<typeof TermInputSchema>;
 export type TermResize = z.infer<typeof TermResizeSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
 export type Focus = z.infer<typeof FocusSchema>;
-export type ViewerMsg = Open | TermOpen | TermClose | TermInput | TermResize | ViewerCmd | Focus;
+export type PushPlatform = z.infer<typeof PushPlatformSchema>;
+export type PushRegister = z.infer<typeof PushRegisterSchema>;
+export type PushUnregister = z.infer<typeof PushUnregisterSchema>;
+export type ViewerMsg = Open | TermOpen | TermClose | TermInput | TermResize | ViewerCmd | Focus | PushRegister | PushUnregister;
 
 export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
