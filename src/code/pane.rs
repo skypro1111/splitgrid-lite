@@ -744,8 +744,12 @@ impl CodePane {
                 self.tree.reveal(dir);
             }
         }
+        let scroll_ix = inline_scroll_index(&self.view_rows(), &self.tree.root, &what);
         self.menu = None;
         self.inline = Some(what);
+        if let Some(ix) = scroll_ix {
+            self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
         self.inline_input.update(cx, |i, cx| {
             i.set_placeholder(ph, window, cx);
             i.set_value(value, window, cx);
@@ -1165,13 +1169,7 @@ impl CodePane {
         });
 
         // Where a new file or folder's name is typed: a row just inside its folder.
-        let inline_at = match &self.inline {
-            Some(Inline::NewFile(dir) | Inline::NewFolder(dir)) if dir != &self.tree.root => {
-                view.iter().position(|r| &r.row.node.path == dir).map_or((0, 0), |i| (i + 1, view[i].row.depth + 1))
-            }
-            Some(Inline::NewFile(_) | Inline::NewFolder(_)) => (0, 0),
-            _ => (usize::MAX, 0),
-        };
+        let inline_at = inline_insert_at(&view, &self.tree.root, self.inline.as_ref()).unwrap_or((usize::MAX, 0));
         let inline_folder = matches!(self.inline, Some(Inline::NewFolder(_)));
         let focused_tree = self.tree_focus.is_focused(window);
         // What dragging a selected row drags (once per frame, not per row).
@@ -1249,14 +1247,16 @@ impl CodePane {
     fn render_inline_field(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
+            .min_w_0()
             .px(px(2.))
             .rounded(px(2.))
             .bg(hex(0x1e1e1e))
             .border_1()
-            .border_color(border())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .border_color(ACCENT)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     this.inline = None;
+                    this.tree_focus.focus(window, cx);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1273,6 +1273,7 @@ impl CodePane {
         };
         div()
             .id("ide-inline-new")
+            .w_full()
             .h(px(row_h))
             .pl(px(4. + 17. * depth as f32))
             .pr(px(8.))
@@ -1333,6 +1334,7 @@ impl CodePane {
             });
         div()
             .id(SharedString::from(format!("node-{}", node.path.display())))
+            .w_full()
             .h(px(row_h))
             .pl(px(4. + 17. * row.depth as f32))
             .pr(px(8.))
@@ -1355,12 +1357,14 @@ impl CodePane {
                         .map(|r| (r.clone(), HighlightStyle { color: Some(c(ACCENT)), font_weight: Some(FontWeight::BOLD), ..Default::default() }))
                         .collect();
                     let name = StyledText::new(node.name.clone()).with_highlights(marks);
-                    d.child(div().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(name))
+                    d.child(div().flex_1().min_w_0().truncate().when(synced, |d| d.text_color(hexa(SYNCED, 0.95))).child(name))
                 }
             })
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), ev, window, cx)))
-            // Not while renaming: selecting the name's text would pick the row up.
-            .when(!renaming, |d| d.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone())))
+            // Not while renaming: clicking inside the field would move focus back to the tree or open the file.
+            .when(!renaming, |d| {
+                d.on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_node(p_click.clone(), ev, window, cx)))
+                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+            })
             .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedRows>, _, cx| {
                 let over = ev.bounds.contains(&ev.event.position);
                 if !over && this.drag_hover.as_ref() != Some(&row_move.node.path) {
@@ -1654,9 +1658,30 @@ impl CodePane {
     }
 }
 
+/// `(list_index, depth)` where an inline New File / New Folder row is inserted into `view`.
+fn inline_insert_at(view: &[FindRow], root: &Path, inline: Option<&Inline>) -> Option<(usize, usize)> {
+    match inline? {
+        Inline::NewFile(dir) | Inline::NewFolder(dir) if dir != root => {
+            Some(view.iter().position(|r| &r.row.node.path == dir).map_or((0, 0), |i| (i + 1, view[i].row.depth + 1)))
+        }
+        Inline::NewFile(_) | Inline::NewFolder(_) => Some((0, 0)),
+        Inline::Rename(_) => None,
+    }
+}
+
+/// The `uniform_list` index to scroll into view so an active inline input is mounted and visible.
+fn inline_scroll_index(view: &[FindRow], root: &Path, inline: &Inline) -> Option<usize> {
+    match inline {
+        Inline::NewFile(_) | Inline::NewFolder(_) => inline_insert_at(view, root, Some(inline)).map(|(i, _)| i),
+        Inline::Rename(path) => view.iter().position(|r| &r.row.node.path == path),
+    }
+}
+
 #[cfg(test)]
 mod load_tests {
-    use super::{Loaded, NO_WRAP_BYTES, NO_WRAP_LINE, READONLY_LINE, load, write_file};
+    use std::path::PathBuf;
+
+    use super::{FindRow, Inline, Loaded, NO_WRAP_BYTES, NO_WRAP_LINE, READONLY_LINE, Row, inline_insert_at, inline_scroll_index, load, tree::Node, write_file};
 
     fn loaded(text: &str) -> Loaded {
         let dir = std::env::temp_dir().join(format!("sg-code-load-{}-{}", std::process::id(), text.len()));
@@ -1738,5 +1763,30 @@ mod load_tests {
     fn many_short_lines_past_the_size_turn_wrap_off() {
         let l = loaded(&"short line\n".repeat(NO_WRAP_BYTES / 11 + 1));
         assert!(!l.wrap && l.readonly.is_none() && !l.plain);
+    }
+
+    #[test]
+    fn inline_row_positions_for_root_subfolder_and_rename() {
+        let root = PathBuf::from("/proj");
+        let row = |rel: &str, is_dir: bool, depth: usize| FindRow {
+            row: Row { depth, node: Node { path: root.join(rel), name: rel.into(), is_dir }, nest_parent: false },
+            hits: None,
+        };
+        let view = vec![
+            row("docs", true, 0),
+            row("src", true, 0),
+            row("src/main.rs", false, 1),
+            row("README.md", false, 0),
+        ];
+
+        assert_eq!(inline_insert_at(&view, &root, Some(&Inline::NewFile(root.clone()))), Some((0, 0)));
+        assert_eq!(inline_scroll_index(&view, &root, &Inline::NewFile(root.clone())), Some(0));
+
+        assert_eq!(inline_insert_at(&view, &root, Some(&Inline::NewFolder(root.join("src")))), Some((2, 1)));
+        assert_eq!(inline_scroll_index(&view, &root, &Inline::NewFolder(root.join("src"))), Some(2));
+
+        let rename = Inline::Rename(root.join("README.md"));
+        assert_eq!(inline_insert_at(&view, &root, Some(&rename)), None);
+        assert_eq!(inline_scroll_index(&view, &root, &rename), Some(3));
     }
 }
