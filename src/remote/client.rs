@@ -73,6 +73,8 @@ pub enum ToProducer {
     Control(bool),
     MuteAll(bool),
     MuteWorkspace { workspace_id: String, muted: bool },
+    /// Extra folders allowed for agent transcripts (Settings → Remote → Transcript folders).
+    TranscriptDirs(Vec<String>),
     /// A hook came for a session: read what its transcript gained (the path already passed the gate).
     /// `settle`: it was a Stop that reported no background work left, so nothing of the session still runs.
     Transcript { session_id: String, agent: String, path: PathBuf, settle: bool },
@@ -109,8 +111,10 @@ pub struct Producer {
     /// Transcripts and slash commands are read only under this folder's agent homes (the user's home; a temp
     /// dir in tests).
     home: PathBuf,
-    /// Cached canonicalized `[.claude, .gemini, .codex]` roots for `home` (avoids 3× `canonicalize` per hook).
+    /// Cached canonicalized transcript roots for `home` + `extra_transcript_dirs`.
     agent_roots: Option<(PathBuf, Vec<PathBuf>)>,
+    /// User-configured extra transcript folders from Settings → Remote.
+    extra_transcript_dirs: Vec<String>,
     /// Attachments being uploaded (`cmd` `upload`), in the data dir.
     uploads: Uploads,
     /// The relay's last `viewers` count on this socket (0 until it says): changes go out only while it is above 0.
@@ -266,6 +270,7 @@ impl Producer {
             resume_cache,
             home,
             agent_roots,
+            extra_transcript_dirs: Vec::new(),
             uploads,
             viewers: 0,
             online: false,
@@ -293,20 +298,17 @@ impl Producer {
     fn allowed_transcript(&mut self, path: &Path) -> Option<PathBuf> {
         let stale = self.agent_roots.as_ref().is_none_or(|(h, _)| h != &self.home);
         if stale {
-            self.agent_roots = Some((self.home.clone(), tail::agent_roots(&self.home)));
+            self.agent_roots = Some((self.home.clone(), tail::agent_roots_with_extra(&self.home, &self.extra_transcript_dirs)));
         }
         let roots = &self.agent_roots.as_ref().expect("populated").1;
         if let Some(ok) = tail::allowed_transcript_in(path, roots) {
             return Some(ok);
         }
-        // If one of the three agent homes was created after caching, refresh once and retry.
-        if roots.len() < 3 {
-            let refreshed = tail::agent_roots(&self.home);
-            let res = tail::allowed_transcript_in(path, &refreshed);
-            self.agent_roots = Some((self.home.clone(), refreshed));
-            return res;
-        }
-        None
+        // Refresh once on miss in case an agent config dir or symlink was created after startup.
+        let refreshed = tail::agent_roots_with_extra(&self.home, &self.extra_transcript_dirs);
+        let res = tail::allowed_transcript_in(path, &refreshed);
+        self.agent_roots = Some((self.home.clone(), refreshed));
+        res
     }
 
     fn status(&self, s: ConnStatus) {
@@ -461,6 +463,11 @@ impl Producer {
                 }
                 vec![messages::mute_set_workspace(&workspace_id, muted)]
             }
+            ToProducer::TranscriptDirs(dirs) => {
+                self.extra_transcript_dirs = dirs;
+                self.agent_roots = None;
+                Vec::new()
+            }
             ToProducer::Transcript { session_id, agent, path, settle } => {
                 let id = session_id.clone();
                 let mut out = self.read_transcript(session_id, agent, path, settle);
@@ -528,7 +535,7 @@ impl Producer {
     /// `<id>.jsonl`, else the project folder of its cwd (`~/.claude/projects/<cwd with each other char as '-'>`)
     /// when there is one.
     fn claude_folder(&self, id: &str, cwd: Option<&str>) -> Option<PathBuf> {
-        if let Some(path) = messages::find_transcript("claude", id, &self.home) {
+        if let Some(path) = messages::find_transcript_with_extra("claude", id, &self.home, &self.extra_transcript_dirs) {
             return path.parent().map(Path::to_path_buf);
         }
         let slug: String = cwd.filter(|c| c.starts_with('/'))?.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -682,7 +689,10 @@ impl Producer {
     fn read_transcript(&mut self, id: String, agent: String, path: PathBuf, settle: bool) -> Vec<Value> {
         // The path came from a hook (no token) and what is read leaves the machine.
         let Some(path) = self.allowed_transcript(&path) else {
-            log::debug!("[remote] not reading a transcript outside the agents' folders: {} (agent={agent}, id={id})", path.display());
+            log::warn!(
+                "[remote] not reading transcript outside allowed folders: {} (agent={agent}, id={id}) — add its folder in Settings → Remote → Transcript folders",
+                path.display()
+            );
             return Vec::new();
         };
         self.read_allowed(id, agent, path, settle)

@@ -18,9 +18,125 @@ use serde_json::Value;
 use super::messages::{self, BACKLOG};
 use super::tasks::Tasks;
 
-/// Canonicalized agent home folders (`~/.claude`, `~/.gemini`, `~/.codex`) that currently exist under `home`.
-pub fn agent_roots(home: &Path) -> Vec<PathBuf> {
-    [".claude", ".gemini", ".codex"].iter().filter_map(|d| home.join(d).canonicalize().ok()).collect()
+/// Expand a leading `~` or `~/` against `home`.
+pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Collapse a path under `home` back to `~/...` for display/storage in Settings.
+pub fn contract_tilde(path: &Path, home: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(home) {
+        let s = rel.to_string_lossy();
+        if s.is_empty() { "~".into() } else { format!("~/{s}") }
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Built-in default transcript roots shown in Settings → Remote (always includes the three standard agent
+/// homes, plus any auto-discovered `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `~/.config/claude`, or `~/.claude*`
+/// sibling folders that have a `projects/` directory).
+pub fn default_agent_root_labels(home: &Path) -> Vec<String> {
+    let mut labels = vec!["~/.claude".to_owned(), "~/.gemini".to_owned(), "~/.codex".to_owned()];
+    let mut push = |label: String| {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    };
+    if let Ok(v) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !v.trim().is_empty()
+    {
+        push(contract_tilde(&expand_tilde(&v, home), home));
+    }
+    if let Ok(v) = std::env::var("CODEX_HOME")
+        && !v.trim().is_empty()
+    {
+        push(contract_tilde(&expand_tilde(&v, home), home));
+    }
+    if home.join(".config/claude").is_dir() {
+        push("~/.config/claude".into());
+    }
+    for dir in discovered_claude_siblings(home) {
+        push(contract_tilde(&dir, home));
+    }
+    labels
+}
+
+/// Sibling `~/.claude*` folders under `home` (e.g. `~/.claude-work` for multi-account setups) that contain `projects/`.
+fn discovered_claude_siblings(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            if name != ".claude" && name.starts_with(".claude") {
+                let p = e.path();
+                if p.join("projects").is_dir() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Canonicalized agent transcript roots: built-in defaults (`~/.claude`, `~/.config/claude`, `~/.claude*` with
+/// `projects/`, `~/.gemini`, `~/.codex`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, plus canonicalized `projects/`
+/// subdirectories in case `projects` is symlinked) combined with user-configured `extra` folders.
+pub fn agent_roots_with_extra(home: &Path, extra: &[String]) -> Vec<PathBuf> {
+    let claude_env = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v| !v.trim().is_empty());
+    let codex_env = std::env::var("CODEX_HOME").ok().filter(|v| !v.trim().is_empty());
+    agent_roots_inner(home, extra, claude_env.as_deref(), codex_env.as_deref())
+}
+
+fn agent_roots_inner(home: &Path, extra: &[String], claude_env: Option<&str>, codex_env: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add_dir = |dir: PathBuf, with_projects: bool| {
+        if let Ok(canon) = dir.canonicalize()
+            && !out.contains(&canon)
+        {
+            out.push(canon);
+        }
+        if with_projects
+            && let Ok(canon_proj) = dir.join("projects").canonicalize()
+            && !out.contains(&canon_proj)
+        {
+            out.push(canon_proj);
+        }
+    };
+
+    add_dir(home.join(".claude"), true);
+    add_dir(home.join(".config/claude"), true);
+    add_dir(home.join(".gemini"), false);
+    add_dir(home.join(".codex"), false);
+
+    if let Some(v) = claude_env {
+        add_dir(expand_tilde(v, home), true);
+    }
+    if let Some(v) = codex_env {
+        add_dir(expand_tilde(v, home), false);
+    }
+    for sibling in discovered_claude_siblings(home) {
+        add_dir(sibling, true);
+    }
+    for raw in extra {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        add_dir(expand_tilde(trimmed, home), true);
+    }
+    out
 }
 
 /// The transcript at `path`, checked against pre-canonicalized agent home roots.
@@ -33,8 +149,14 @@ pub fn allowed_transcript_in(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> 
 }
 
 /// The transcript at `path`, when it is one Lite may read: canonical, a `.jsonl`, under an agent's home folder.
+#[cfg(test)]
 pub fn allowed_transcript(path: &Path, home: &Path) -> Option<PathBuf> {
-    allowed_transcript_in(path, &agent_roots(home))
+    allowed_transcript_with_extra(path, home, &[])
+}
+
+/// Like [`allowed_transcript`], also allowing user-configured extra transcript folders.
+pub fn allowed_transcript_with_extra(path: &Path, home: &Path, extra: &[String]) -> Option<PathBuf> {
+    allowed_transcript_in(path, &agent_roots_with_extra(home, extra))
 }
 
 pub struct Tail {

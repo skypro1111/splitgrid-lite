@@ -1159,20 +1159,61 @@ pub fn pending_matches(agent: &str, state: &str, pending: &Value, action: &Actio
 /// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`).
 /// Codex sends no items, so none. The producer still checks the path before reading it.
 pub fn find_transcript(agent: &str, session_id: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+    find_transcript_with_extra(agent, session_id, home, &[])
+}
+
+/// Locate a transcript file by agent and session id across default agent homes and user-configured `extra` folders.
+pub fn find_transcript_with_extra(agent: &str, session_id: &str, home: &std::path::Path, extra: &[String]) -> Option<std::path::PathBuf> {
     // The id becomes a path component: nothing but an id's characters.
     if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return None;
     }
+    let filename = format!("{session_id}.jsonl");
     match agent {
-        "claude" => std::fs::read_dir(home.join(".claude/projects"))
-            .ok()?
-            .flatten()
-            .map(|d| d.path().join(format!("{session_id}.jsonl")))
-            .find(|p| p.is_file()),
-        "antigravity" => ["antigravity-cli", "antigravity", "antigravity-ide"].iter().find_map(|app| {
-            let logs = home.join(".gemini").join(app).join("brain").join(session_id).join(".system_generated/logs");
-            ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
-        }),
+        "claude" => {
+            let search_projects_dir = |projects: &std::path::Path| -> Option<std::path::PathBuf> {
+                std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(&filename)).find(|p| p.is_file())
+            };
+            if let Some(hit) = search_projects_dir(&home.join(".claude/projects")) {
+                return Some(hit);
+            }
+            // Check every canonicalized root (covers ~/.config/claude, $CLAUDE_CONFIG_DIR,
+            // ~/.claude* siblings, symlinked projects/, and user-configured extra folders).
+            let roots = super::tail::agent_roots_with_extra(home, extra);
+            for root in &roots {
+                if let Some(hit) = search_projects_dir(&root.join("projects")) {
+                    return Some(hit);
+                }
+                if let Some(hit) = search_projects_dir(root) {
+                    return Some(hit);
+                }
+                let direct = root.join(&filename);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+            None
+        }
+        "antigravity" => {
+            if let Some(hit) = ["antigravity-cli", "antigravity", "antigravity-ide"].iter().find_map(|app| {
+                let logs = home.join(".gemini").join(app).join("brain").join(session_id).join(".system_generated/logs");
+                ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file())
+            }) {
+                return Some(hit);
+            }
+            for raw in extra {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let root = super::tail::expand_tilde(raw, home);
+                for logs in [root.join("brain").join(session_id).join(".system_generated/logs"), root.join(session_id).join(".system_generated/logs")] {
+                    if let Some(hit) = ["transcript_full.jsonl", "transcript.jsonl"].iter().map(|n| logs.join(n)).find(|p| p.is_file()) {
+                        return Some(hit);
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     }
 }

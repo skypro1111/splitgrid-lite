@@ -11,7 +11,7 @@ use gpui_kit::*;
 use super::{card, ghost_button, toggle};
 use crate::app::AppView;
 use crate::remote::ConnStatus;
-use crate::remote::launch;
+use crate::remote::{launch, tail};
 use crate::theme::*;
 use crate::ui::px;
 
@@ -28,17 +28,49 @@ pub struct RemoteDraft {
     pub launchers: Option<Option<Vec<String>>>,
     pub(crate) launchers_input: Option<Entity<InputState>>,
     _launchers_sub: Option<Subscription>,
+    /// Extra folders allowed for agent transcripts (Settings → Remote → Transcript folders).
+    pub transcript_dirs: Option<Vec<String>>,
+    pub(crate) transcript_input: Option<Entity<InputState>>,
+    _transcript_sub: Option<Subscription>,
 }
 
 impl RemoteDraft {
     pub fn len(&self) -> usize {
-        [self.stream.is_some(), self.control.is_some(), self.files.is_some(), self.relay_url.is_some(), self.launchers.is_some()].iter().filter(|b| **b).count()
+        [
+            self.stream.is_some(),
+            self.control.is_some(),
+            self.files.is_some(),
+            self.relay_url.is_some(),
+            self.launchers.is_some(),
+            self.transcript_dirs.is_some(),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count()
     }
 
     /// Drop the staged values (the field keeps its entity).
     pub fn clear(&mut self) {
-        (self.stream, self.control, self.files, self.relay_url, self.launchers) = (None, None, None, None, None);
+        (self.stream, self.control, self.files, self.relay_url, self.launchers, self.transcript_dirs) = (None, None, None, None, None, None);
     }
+}
+
+/// Normalize a user-typed or picked folder path: trim whitespace, strip trailing slashes (except root `/`),
+/// and collapse `$HOME` prefix to `~/...`.
+fn normalize_transcript_dir(raw: &str, home: Option<&std::path::Path>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = if trimmed.len() > 1 { trimmed.trim_end_matches(['/', '\\']) } else { trimmed };
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(home) = home {
+        let expanded = tail::expand_tilde(clean, home);
+        return Some(tail::contract_tilde(&expanded, home));
+    }
+    Some(clean.to_owned())
 }
 
 /// The launch-commands field as typed, as it is saved: the defaults' list is "not set" (so it keeps following the
@@ -69,6 +101,63 @@ impl AppView {
         self.store.settings().remote.launchers
     }
 
+    fn transcript_dirs_saved(&self) -> Vec<String> {
+        self.store.settings().remote.transcript_dirs
+    }
+
+    fn transcript_dirs_current(&self) -> Vec<String> {
+        self.manager.remote.transcript_dirs.clone().unwrap_or_else(|| self.transcript_dirs_saved())
+    }
+
+    fn add_transcript_dir(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let home = std::env::home_dir();
+        let Some(norm) = normalize_transcript_dir(raw, home.as_deref()) else { return };
+        let mut next = self.transcript_dirs_current();
+        if next.iter().any(|d| d == &norm) {
+            return;
+        }
+        next.push(norm);
+        let saved = self.transcript_dirs_saved();
+        stage_value(&mut self.manager.remote.transcript_dirs, next, &saved);
+        cx.notify();
+    }
+
+    fn remove_transcript_dir(&mut self, path: &str, cx: &mut Context<Self>) {
+        let mut next = self.transcript_dirs_current();
+        next.retain(|d| d != path);
+        let saved = self.transcript_dirs_saved();
+        stage_value(&mut self.manager.remote.transcript_dirs, next, &saved);
+        cx.notify();
+    }
+
+    fn add_transcript_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.manager.remote.transcript_input.clone() else { return };
+        let value = input.read(cx).value().to_string();
+        if value.trim().is_empty() {
+            return;
+        }
+        self.add_transcript_dir(&value, cx);
+        input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+    }
+
+    fn pick_transcript_dir(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add transcript folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                for path in paths {
+                    this.add_transcript_dir(&path.to_string_lossy(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn launchers_defaults(&self) -> Vec<String> {
         self.remote_default_launchers().into_iter().map(|l| l.cmd).collect()
     }
@@ -78,8 +167,17 @@ impl AppView {
         list.map_or_else(|| self.launchers_defaults(), <[String]>::to_vec).join(", ")
     }
 
-    /// The relay and launch-commands fields: every edit is staged (Save applies it).
+    /// The relay, launch-commands, and transcript-folder fields: every edit is staged (Save applies it).
     pub(crate) fn ensure_relay_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manager.remote.transcript_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("~/.claude-work or /path/to/transcripts"));
+            self.manager.remote._transcript_sub = Some(cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_transcript_from_input(window, cx);
+                }
+            }));
+            self.manager.remote.transcript_input = Some(input);
+        }
         if self.manager.remote.launchers_input.is_none() {
             let text = self.launchers_text(self.launchers_saved().as_deref());
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("ccc, claude, agy, codex").default_value(text));
@@ -117,7 +215,8 @@ impl AppView {
         if d.len() == 0 {
             return;
         }
-        let (stream, control, files, url, launchers) = (d.stream.take(), d.control.take(), d.files.take(), d.relay_url.take(), d.launchers.take());
+        let (stream, control, files, url, launchers, transcript_dirs) =
+            (d.stream.take(), d.control.take(), d.files.take(), d.relay_url.take(), d.launchers.take(), d.transcript_dirs.take());
         let env = self.env_id.clone();
         let saved = self.store.update_remote(|r| {
             if let Some(u) = url {
@@ -125,6 +224,9 @@ impl AppView {
             }
             if let Some(l) = launchers {
                 r.launchers = l;
+            }
+            if let Some(dirs) = transcript_dirs {
+                r.transcript_dirs = dirs;
             }
             let e = r.envs.entry(env).or_default();
             if let Some(s) = stream {
@@ -154,9 +256,13 @@ impl AppView {
         if let Some(input) = &self.manager.remote.launchers_input {
             input.update(cx, |i, cx| i.set_value(text, window, cx));
         }
+        if let Some(input) = &self.manager.remote.transcript_input {
+            input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
         // Their Change staged the saved values, which stage_value drops again.
         self.manager.remote.relay_url = None;
         self.manager.remote.launchers = None;
+        self.manager.remote.transcript_dirs = None;
     }
 
     /// "Use the defaults": the field shows them, which stages "not set".
@@ -298,6 +404,88 @@ impl AppView {
             )
         });
 
+        let home = std::env::home_dir();
+        let default_roots = home.as_deref().map(tail::default_agent_root_labels).unwrap_or_else(|| vec!["~/.claude".into(), "~/.gemini".into(), "~/.codex".into()]);
+        let custom_dirs = self.transcript_dirs_current();
+        let transcripts_card = card(
+            "Transcript folders",
+            Some("Folders where Lite is allowed to read agent dialog transcripts (.jsonl). Standard agent homes and detected ~/.claude* folders are included by default; add extra folders here if you use a custom CLAUDE_CONFIG_DIR or symlinked projects."),
+        )
+        .child(
+            div()
+                .mt(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT_MUTED).child("Built-in defaults"))
+                .child(
+                    div().flex().flex_wrap().gap(px(6.)).children(default_roots.into_iter().map(|label| {
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(bg_primary())
+                            .border_1()
+                            .border_color(border())
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .text_color(TEXT_MUTED)
+                            .child(label)
+                    })),
+                ),
+        )
+        .when(!custom_dirs.is_empty(), |c| {
+            c.child(
+                div()
+                    .mt(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(TEXT_MUTED).child("Custom folders"))
+                    .children(custom_dirs.iter().enumerate().map(|(ix, path)| {
+                        let exists = home.as_deref().map(|h| tail::expand_tilde(path, h)).unwrap_or_else(|| std::path::PathBuf::from(path)).is_dir();
+                        let remove_path = path.clone();
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(bg_primary())
+                            .border_1()
+                            .border_color(border())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(6.)).flex_none().rounded_full().bg(if exists { ACCENT_GREEN } else { ACCENT_AMBER }))
+                            .child(div().flex_1().min_w_0().truncate().font_family("Menlo").text_size(px(11.5)).text_color(TEXT_PRIMARY).child(path.clone()))
+                            .when(!exists, |d| d.child(div().flex_none().text_size(px(10.5)).text_color(ACCENT_AMBER).child("not found")))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("remote-transcript-rm-{ix}")))
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .text_size(px(11.))
+                                    .text_color(TEXT_MUTED)
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY))
+                                    .child("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_transcript_dir(&remove_path, cx))),
+                            )
+                    })),
+            )
+        })
+        .child(
+            div()
+                .mt(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().children(d.transcript_input.as_ref().map(Input::new)))
+                .child(ghost_button("remote-transcript-add", "Add").on_click(cx.listener(|this, _, window, cx| this.add_transcript_from_input(window, cx))))
+                .child(ghost_button("remote-transcript-pick", "Choose folder…").on_click(cx.listener(|this, _, _, cx| this.pick_transcript_dir(cx)))),
+        );
+
         div()
             .id("settings-remote")
             .size_full()
@@ -308,13 +496,25 @@ impl AppView {
             .child(streaming)
             .child(relay)
             .child(launchers)
+            .child(transcripts_card)
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{launchers_value, stage_value};
+    use std::path::Path;
+
+    use super::{launchers_value, normalize_transcript_dir, stage_value};
+
+    #[test]
+    fn normalizes_and_contracts_transcript_dirs() {
+        let home = Path::new("/Users/valentin");
+        assert_eq!(normalize_transcript_dir("  /Users/valentin/.claude-work/  ", Some(home)), Some("~/.claude-work".into()));
+        assert_eq!(normalize_transcript_dir("~/.config/claude/", Some(home)), Some("~/.config/claude".into()));
+        assert_eq!(normalize_transcript_dir("/Volumes/Work/claude/", Some(home)), Some("/Volumes/Work/claude".into()));
+        assert_eq!(normalize_transcript_dir("   ", Some(home)), None);
+    }
 
     #[test]
     fn a_value_back_to_its_saved_one_leaves_the_draft() {

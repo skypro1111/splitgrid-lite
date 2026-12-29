@@ -110,6 +110,10 @@ pub struct RemoteSettings {
     /// set, so each window uses its defaults (crate::remote::launch); empty: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launchers: Option<Vec<String>>,
+    /// Extra folders allowed for agent transcripts (e.g. custom `$CLAUDE_CONFIG_DIR` like `~/.claude-work`),
+    /// in addition to the built-in defaults (`~/.claude`, `~/.gemini`, `~/.codex`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_dirs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

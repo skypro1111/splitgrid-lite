@@ -236,6 +236,8 @@ struct Running {
     sent: HashMap<String, Value>,
     /// The `updatedAt` each was last sent with.
     updated: HashMap<String, u64>,
+    /// Extra transcript folders last sent to the producer.
+    transcript_dirs: Vec<String>,
 }
 
 /// A window's Remote state (on AppView).
@@ -256,6 +258,9 @@ pub struct WindowRemote {
     pane_sessions: HashMap<String, Vec<String>>,
     /// Each session's transcript, as its hooks named it (checked by the producer before it is read).
     transcripts: HashMap<String, PathBuf>,
+    /// Last raw `transcript_path` reported by a hook per session (even if outside allowed folders), so adding
+    /// a custom folder in Settings → Remote immediately unlocks existing sessions without restarting the agent.
+    raw_hook_transcripts: HashMap<String, (String, String)>,
     /// Sessions taken from a pane's saved `agentResume` while its agent runs but sent no hook yet (an agent that
     /// was idle since Lite started): shown as ready until a hook says more.
     seeded: std::collections::HashSet<String>,
@@ -317,8 +322,12 @@ impl AppView {
         } else {
             "claude"
         };
+        let extra_dirs = self.remote.cfg.transcript_dirs.clone();
+        if let Some(raw) = transcript {
+            self.remote.raw_hook_transcripts.insert(sid.to_owned(), (raw.to_owned(), real.to_owned()));
+        }
         let transcript_path = std::env::home_dir().and_then(|home| {
-            resolve_hook_transcript(transcript, self.remote.transcripts.get(sid).map(PathBuf::as_path), agent, real, &home)
+            resolve_hook_transcript(transcript, self.remote.transcripts.get(sid).map(PathBuf::as_path), agent, real, &home, &extra_dirs)
         });
         let r = &mut self.remote;
         if let Some(t) = &transcript_path {
@@ -372,6 +381,7 @@ impl AppView {
         let kept: std::collections::HashSet<&String> = r.pane_sessions.values().flatten().collect();
         r.sessions.retain(|id, _| kept.contains(id));
         r.transcripts.retain(|id, _| kept.contains(id));
+        r.raw_hook_transcripts.retain(|id, _| kept.contains(id));
         r.seeded.retain(|id| kept.contains(id));
         r.drafts.retain(|_, id| kept.contains(id));
         r.aliases.retain(|_, id| kept.contains(id));
@@ -533,7 +543,7 @@ impl AppView {
             r.sessions.insert(sid.clone(), Known { pane: pane.clone(), agent: agent.clone(), cwd, started_at: now_ms() });
             r.pane_sessions.insert(pane, vec![sid.clone()]);
             r.seeded.insert(sid.clone());
-            let Some(path) = messages::find_transcript(&agent, &sid, &home) else { continue };
+            let Some(path) = messages::find_transcript_with_extra(&agent, &sid, &home, &r.cfg.transcript_dirs) else { continue };
             r.transcripts.insert(sid.clone(), path.clone());
             if let Some(run) = &r.running {
                 let _ = run.tx.send(ToProducer::Transcript { session_id: sid, agent, path, settle: false });
@@ -697,6 +707,7 @@ impl AppView {
             self.remote.sessions.clear();
             self.remote.pane_sessions.clear();
             self.remote.transcripts.clear();
+            self.remote.raw_hook_transcripts.clear();
             self.remote.seeded.clear();
             self.remote.drafts.clear();
             self.remote.aliases.clear();
@@ -721,7 +732,34 @@ impl AppView {
         let wanted = self.remote.cfg.env(&self.env_id).stream && self.remote.user.is_some();
         let keys = KEYS.get().cloned().flatten();
         match (&self.remote.running, wanted, url, keys) {
-            (Some(run), true, Some(url), _) if run.url == url && run.env == self.env_id => {}
+            (Some(run), true, Some(url), _) if run.url == url && run.env == self.env_id => {
+                if run.transcript_dirs != self.remote.cfg.transcript_dirs {
+                    let dirs = self.remote.cfg.transcript_dirs.clone();
+                    let tx = run.tx.clone();
+                    let _ = tx.send(ToProducer::TranscriptDirs(dirs.clone()));
+                    self.remote.running.as_mut().expect("matched").transcript_dirs = dirs.clone();
+                    // Re-resolve any active sessions that previously had no usable transcript path.
+                    if let Some(home) = std::env::home_dir() {
+                        let missing: Vec<(String, String)> = self
+                            .remote
+                            .sessions
+                            .iter()
+                            .filter(|(id, _)| !self.remote.transcripts.contains_key(*id))
+                            .map(|(id, k)| (id.clone(), k.agent.clone()))
+                            .collect();
+                        for (sid, agent) in missing {
+                            let (raw, real) = match self.remote.raw_hook_transcripts.get(&sid) {
+                                Some((r, real)) => (Some(r.as_str()), real.as_str()),
+                                None => (None, sid.as_str()),
+                            };
+                            if let Some(path) = resolve_hook_transcript(raw, None, &agent, real, &home, &dirs) {
+                                self.remote.transcripts.insert(sid.clone(), path.clone());
+                                let _ = tx.send(ToProducer::Transcript { session_id: sid, agent, path, settle: false });
+                            }
+                        }
+                    }
+                }
+            }
             (_, true, Some(url), Some(keys)) => {
                 self.remote_stop();
                 if self.remote.device.is_empty() {
@@ -736,7 +774,21 @@ impl AppView {
                     return;
                 }
                 log::info!("[remote] env={}: streaming", self.env_id);
-                self.remote.running = Some(Running { id, env: self.env_id.clone(), url, tx, hello: None, tree: None, sent: HashMap::new(), updated: HashMap::new() });
+                let dirs = self.remote.cfg.transcript_dirs.clone();
+                if !dirs.is_empty() {
+                    let _ = tx.send(ToProducer::TranscriptDirs(dirs.clone()));
+                }
+                self.remote.running = Some(Running {
+                    id,
+                    env: self.env_id.clone(),
+                    url,
+                    tx,
+                    hello: None,
+                    tree: None,
+                    sent: HashMap::new(),
+                    updated: HashMap::new(),
+                    transcript_dirs: dirs,
+                });
                 self.remote.status = ConnStatus::Connecting;
                 // What the hooks told us before: each known session's transcript.
                 for (id, k) in &self.remote.sessions {
@@ -1392,12 +1444,16 @@ fn device_name_cached() -> String {
 /// it up by agent and real session id ([`messages::find_transcript`]).
 /// For Antigravity, when a hook points at the compact `transcript.jsonl` (which truncates long replies with
 /// `<truncated N bytes>`), prefer its sibling `transcript_full.jsonl` whenever it exists.
-fn resolve_hook_transcript(hook_path: Option<&str>, cached: Option<&Path>, agent: &str, real_session_id: &str, home: &Path) -> Option<PathBuf> {
+fn resolve_hook_transcript(
+    hook_path: Option<&str>,
+    cached: Option<&Path>,
+    agent: &str,
+    real_session_id: &str,
+    home: &Path,
+    extra_dirs: &[String],
+) -> Option<PathBuf> {
     if let Some(raw) = hook_path {
-        let mut candidate = match raw.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(raw),
-        };
+        let mut candidate = tail::expand_tilde(raw, home);
         if agent == "antigravity" && candidate.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
             let full = candidate.with_file_name("transcript_full.jsonl");
             if full.is_file() {
@@ -1407,17 +1463,19 @@ fn resolve_hook_transcript(hook_path: Option<&str>, cached: Option<&Path>, agent
         if cached.is_some_and(|c| c == candidate) && candidate.is_file() {
             return Some(candidate);
         }
-        if let Some(ok) = tail::allowed_transcript(&candidate, home) {
+        if let Some(ok) = tail::allowed_transcript_with_extra(&candidate, home, extra_dirs) {
             return Some(ok);
         }
         if cached.is_none() {
-            log::debug!("[remote] hook transcript_path unusable ({raw}); falling back (agent={agent}, id={real_session_id})");
+            log::warn!(
+                "[remote] hook transcript_path outside allowed folders ({raw}); falling back (agent={agent}, id={real_session_id}) — add its folder in Settings → Remote → Transcript folders"
+            );
         }
     }
     if let Some(c) = cached.filter(|p| p.is_file()) {
         return Some(c.to_path_buf());
     }
-    messages::find_transcript(agent, real_session_id, home)
+    messages::find_transcript_with_extra(agent, real_session_id, home, extra_dirs)
 }
 
 /// Patch `app-settings.json` `"muteAll"` only when it differs from the saved value; returns true if written.
@@ -1509,23 +1567,35 @@ mod tests {
         let outside = home.join("outside.jsonl");
         std::fs::write(&outside, "{}\n").unwrap();
         for bad in [db.to_str().unwrap(), missing.to_str().unwrap(), outside.to_str().unwrap()] {
-            let resolved = resolve_hook_transcript(Some(bad), None, "antigravity", "conv-1", home).unwrap();
+            let resolved = resolve_hook_transcript(Some(bad), None, "antigravity", "conv-1", home, &[]).unwrap();
             assert_eq!(resolved.canonicalize().unwrap(), real_canon, "bad={bad}");
         }
 
         // An existing cached path is kept without being overwritten by a bad hook path.
-        let kept = resolve_hook_transcript(Some(db.to_str().unwrap()), Some(&real_canon), "antigravity", "conv-1", home).unwrap();
+        let kept = resolve_hook_transcript(Some(db.to_str().unwrap()), Some(&real_canon), "antigravity", "conv-1", home, &[]).unwrap();
         assert_eq!(kept, real_canon);
 
         // Leading `~/` pointing at a valid agent transcript is expanded and accepted.
         let tilde = "~/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl";
-        let resolved = resolve_hook_transcript(Some(tilde), None, "antigravity", "conv-1", home).unwrap();
+        let resolved = resolve_hook_transcript(Some(tilde), None, "antigravity", "conv-1", home, &[]).unwrap();
         assert_eq!(resolved, real_canon);
 
         // Compact `transcript.jsonl` (which truncates long replies) upgrades to sibling `transcript_full.jsonl`.
         let compact = logs.join("transcript.jsonl");
         std::fs::write(&compact, "{\"truncated_fields\":[\"content\"]}\n").unwrap();
-        let upgraded = resolve_hook_transcript(Some(compact.to_str().unwrap()), None, "antigravity", "conv-1", home).unwrap();
+        let upgraded = resolve_hook_transcript(Some(compact.to_str().unwrap()), None, "antigravity", "conv-1", home, &[]).unwrap();
         assert_eq!(upgraded, real_canon);
+
+        // User-configured extra transcript folder unlocks a custom Claude config directory.
+        let custom_dir = home.join("custom-claude");
+        let custom_proj = custom_dir.join("projects/diamant");
+        std::fs::create_dir_all(&custom_proj).unwrap();
+        let custom_jsonl = custom_proj.join("sess-42.jsonl");
+        std::fs::write(&custom_jsonl, "{}\n").unwrap();
+        let custom_canon = custom_jsonl.canonicalize().unwrap();
+        assert!(resolve_hook_transcript(Some(custom_jsonl.to_str().unwrap()), None, "claude", "sess-42", home, &[]).is_none());
+        let extra = vec!["~/custom-claude".to_owned()];
+        assert_eq!(resolve_hook_transcript(Some(custom_jsonl.to_str().unwrap()), None, "claude", "sess-42", home, &extra).unwrap(), custom_canon);
+        assert_eq!(resolve_hook_transcript(None, None, "claude", "sess-42", home, &extra).unwrap().canonicalize().unwrap(), custom_canon);
     }
 }

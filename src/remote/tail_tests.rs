@@ -125,3 +125,45 @@ fn note_titles_are_unescaped() {
     assert_eq!(note_title("marked_as_unread:false"), None);
     assert_eq!(note_title("title:\"unterminated"), None);
 }
+
+#[test]
+fn extra_sibling_xdg_and_symlinked_projects_roots_are_allowed() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+
+    // Auto-discovered multi-account sibling (`~/.claude-work/projects/...`)
+    let sibling = h.join(".claude-work/projects/-repo");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let sib_file = sibling.join("s2.jsonl");
+    std::fs::write(&sib_file, "{}\n").unwrap();
+    assert!(allowed_transcript(&sib_file, h).is_some());
+
+    // Auto-discovered XDG `~/.config/claude/projects/...`
+    let xdg = h.join(".config/claude/projects/-repo");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let xdg_file = xdg.join("s3.jsonl");
+    std::fs::write(&xdg_file, "{}\n").unwrap();
+    assert!(allowed_transcript(&xdg_file, h).is_some());
+
+    // Arbitrary user-configured extra folder outside standard roots
+    let custom_base = tempfile::tempdir().unwrap();
+    let custom_file = custom_base.path().join("projects/-repo/s4.jsonl");
+    std::fs::create_dir_all(custom_file.parent().unwrap()).unwrap();
+    std::fs::write(&custom_file, "{}\n").unwrap();
+    assert!(allowed_transcript(&custom_file, h).is_none());
+    let extra = vec![custom_base.path().to_string_lossy().into_owned()];
+    assert!(allowed_transcript_with_extra(&custom_file, h, &extra).is_some());
+
+    // Symlinked `~/.claude/projects` pointing to another directory
+    #[cfg(unix)]
+    {
+        let linked_target = tempfile::tempdir().unwrap();
+        let proj_dir = linked_target.path().join("-app");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let linked_file = proj_dir.join("s5.jsonl");
+        std::fs::write(&linked_file, "{}\n").unwrap();
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(linked_target.path(), h.join(".claude/projects")).unwrap();
+        assert!(allowed_transcript(&h.join(".claude/projects/-app/s5.jsonl"), h).is_some());
+    }
+}
