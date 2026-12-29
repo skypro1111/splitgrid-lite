@@ -541,7 +541,8 @@ final class AppModel {
                 if !(appActive && selection == sel) && s.watched != true && !isMuted(pid, s) && settings.notify && (appActive || !settings.relayPushes) {
                     let p = view.producers[pid]
                     let workspace = p?.workspaces.first { $0.id == s.workspaceId }?.name ?? ""
-                    notifier.post(alert, session: s, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)
+                    let lastText = view.items[sel.key]?.last(where: { $0.kind == "assistant" && ($0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) })?.text ?? s.detail ?? ""
+                    notifier.post(alert, session: s, lastText: lastText, windowName: p?.envName ?? "", workspaceName: workspace, selection: sel)
                 }
             }
             if case .snapshot = m { debugScript?.snapshotArrived(self) }

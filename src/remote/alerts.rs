@@ -194,15 +194,22 @@ fn content(alert: &SessionAlert, ctx: &Context) -> String {
 }
 
 /// Title: the agent and what happened ("Claude Code · Permission needed"). Subtitle: where (window › workspace).
-/// Body: the session's title, then what it is about.
+/// Body: what it is about (the latest assistant reply, permission command, or question), falling back to the
+/// session's title only when no message text is available yet.
 pub fn alert_text(alert: &SessionAlert, ctx: &Context) -> AlertText {
     let s = ctx.session;
     let agent = agent_label(str_of(s, "agent"));
     let where_: Vec<&str> = [ctx.window_name, ctx.workspace_name].into_iter().filter(|p| !p.is_empty()).collect();
-    let head = str_of(s, "title").trim();
     let what = content(alert, ctx);
-    let parts: Vec<&str> = [head, what.trim()].into_iter().filter(|p| !p.is_empty()).collect();
-    let body = if parts.is_empty() { format!("{agent} session") } else { parts.join("\n") };
+    let what = what.trim();
+    let head = str_of(s, "title").trim();
+    let body = if !what.is_empty() {
+        what.to_owned()
+    } else if !head.is_empty() {
+        head.to_owned()
+    } else {
+        format!("{agent} session")
+    };
     AlertText {
         title: clip(&format!("{agent} · {}", alert.headline()), TITLE_MAX),
         subtitle: clip(&where_.join(" › "), SUBTITLE_MAX),

@@ -55,15 +55,15 @@ fn ctx<'a>(session: &'a Value, last_text: &'a str) -> Context<'a> {
 fn names_the_agent_the_window_and_the_workspace_and_says_what_is_asked() {
     let s = sess(json!({ "title": "Fix CI" }));
     let t = alert_text(&SessionAlert::Permission { tool: "Bash".into(), summary: "rm -rf build".into() }, &ctx(&s, ""));
-    assert_eq!(t, AlertText { title: "Claude Code · Permission needed".into(), subtitle: "Main › splitgrid-rs".into(), body: "Fix CI\nBash: rm -rf build".into() });
+    assert_eq!(t, AlertText { title: "Claude Code · Permission needed".into(), subtitle: "Main › splitgrid-rs".into(), body: "Bash: rm -rf build".into() });
     let f = frame("s1", "w", &SessionAlert::Waiting, t);
     assert_eq!((f["t"].as_str(), f["kind"].as_str(), f["sessionId"].as_str(), f["workspaceId"].as_str()), (Some("alert"), Some("waiting"), Some("s1"), Some("w")));
     // A tool without a summary is the tool alone.
     let t = alert_text(&SessionAlert::Permission { tool: "Edit".into(), summary: "".into() }, &ctx(&s, ""));
-    assert_eq!(t.body, "Fix CI\nEdit");
+    assert_eq!(t.body, "Edit");
     // A summary without a tool (no tool call read) is the summary alone.
     let t = alert_text(&SessionAlert::Permission { tool: "".into(), summary: "Allow network access?".into() }, &ctx(&s, ""));
-    assert_eq!(t.body, "Fix CI\nAllow network access?");
+    assert_eq!(t.body, "Allow network access?");
 }
 
 #[test]
@@ -85,7 +85,9 @@ fn shows_the_last_message_as_plain_text_when_it_finishes_clipped() {
     let s = sess(json!({ "title": "Fix CI" }));
     let t = alert_text(&SessionAlert::Finished, &ctx(&s, md));
     assert_eq!(t.title, "Claude Code · Finished");
-    assert_eq!(t.body, "Fix CI\nDone\n\nFixed two tests in retry.rs, see the PR.\n\ncargo test");
+    assert_eq!(t.body, "Done\n\nFixed two tests in retry.rs, see the PR.\n\ncargo test");
+    // Falls back to the session title only when no assistant reply text is available yet.
+    assert_eq!(alert_text(&SessionAlert::Finished, &ctx(&s, "")).body, "Fix CI");
 
     let bare = sess(json!({}));
     let long = "x".repeat(5000);

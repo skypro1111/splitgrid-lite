@@ -930,6 +930,15 @@ impl Producer {
                 }
             }
             let now = Instant::now();
+            if self.alerts.iter().any(|a| a.due <= now) {
+                // Flush any freshly appended final assistant reply from disk before composing the alert body.
+                let frames = self.poll_sessions();
+                for frame in frames.into_iter().filter(|f| self.passes(f)) {
+                    if let Err(e) = ws.send(Message::text(frame.to_string())) {
+                        return Exit::Lost(format!("send: {e}"));
+                    }
+                }
+            }
             for frame in self.due_alerts(now) {
                 if let Err(e) = ws.send(Message::text(frame.to_string())) {
                     return Exit::Lost(format!("send: {e}"));
@@ -1534,7 +1543,7 @@ mod tests {
         assert!(p.due_alerts(Instant::now()).is_empty(), "not yet");
         let sent = p.due_alerts(later());
         assert_eq!(sent, [json!({ "t": "alert", "sessionId": "s1", "workspaceId": "w1", "kind": "finished", "title": "Claude Code · Finished",
-                                  "subtitle": "Main › splitgrid-rs", "body": "Fix CI\nAll green." })]);
+                                  "subtitle": "Main › splitgrid-rs", "body": "All green." })]);
         assert!(p.due_alerts(later()).is_empty(), "sent once");
 
         // A permission answered within the 2 s: nothing; a new key while waiting: the newest one only.
@@ -1545,7 +1554,7 @@ mod tests {
         set(&mut p, session("waiting", perm("k2")));
         let sent = p.due_alerts(later());
         assert_eq!(sent.len(), 1);
-        assert_eq!((sent[0]["kind"].as_str(), sent[0]["body"].as_str()), (Some("permission"), Some("Fix CI\nBash: rm -rf build")));
+        assert_eq!((sent[0]["kind"].as_str(), sent[0]["body"].as_str()), (Some("permission"), Some("Bash: rm -rf build")));
 
         // Watched: never raised; watched by the time it is due: not sent.
         set(&mut p, { let mut s = session("working", Value::Null); s["watched"] = true.into(); s });

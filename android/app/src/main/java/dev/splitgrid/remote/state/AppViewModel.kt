@@ -405,6 +405,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun postLocalAlert(sel: Selection, session: Session, alert: SessionAlert) {
         val agent = agentLabel(session.agent)
+        val lastAssistantText = viewStore.items(sel.producerId, sel.sessionId)
+            .lastOrNull { it.kind == "assistant" && !it.text.isNullOrBlank() }
+            ?.text
+            ?: session.detail.orEmpty()
         val (title, detail) = when (alert) {
             is SessionAlert.Permission -> {
                 val what = if (alert.summary.isBlank()) alert.tool else "${alert.tool}: ${alert.summary}"
@@ -421,12 +425,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 "$agent · Question" to what
             }
-            is SessionAlert.Waiting -> "$agent · Waiting for you" to ""
-            is SessionAlert.Finished -> "$agent · Finished" to ""
+            is SessionAlert.Waiting -> "$agent · Waiting for you" to plainAlertText(lastAssistantText)
+            is SessionAlert.Finished -> "$agent · Finished" to plainAlertText(lastAssistantText)
         }
         val head = session.title?.trim().orEmpty()
-        val body = listOf(head, detail).filter { it.isNotBlank() }.joinToString("\n")
-            .ifBlank { "$agent session" }
+        val rawBody = detail.trim().ifBlank { head }.ifBlank { "$agent session" }
+        val body = if (rawBody.length > 400) rawBody.take(399).trimEnd() + "…" else rawBody
         val producer = viewStore.producer(sel.producerId)
         val wsName = producer?.workspaces?.firstOrNull { it.id == session.workspaceId }?.name.orEmpty()
         val subtitle = listOf(producer?.envName.orEmpty(), wsName).filter { it.isNotBlank() }.joinToString(" › ")
@@ -439,6 +443,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             workspaceId = session.workspaceId,
             sessionId = sel.sessionId,
         )
+    }
+
+    private fun plainAlertText(md: String): String {
+        val trimmed = md.trim()
+        if (trimmed.isEmpty()) return ""
+        return trimmed.lines()
+            .filterNot { it.trimStart().startsWith("```") }
+            .joinToString("\n") { line ->
+                line.replace(Regex("^#{1,6}\\s+"), "")
+                    .replace(Regex("\\*\\*([^*\\n]+)\\*\\*"), "$1")
+                    .replace(Regex("`([^`\\n]+)`"), "$1")
+            }
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
     }
 
     private fun publishStoreSnapshot() {

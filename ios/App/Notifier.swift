@@ -18,8 +18,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Laid out like the relay's pushes: the agent and what happened, then window › workspace, then the
-    /// session's title and what it is about.
-    func post(_ alert: SessionAlert, session: Session, windowName: String, workspaceName: String, selection: Selection) {
+    /// latest message / permission / question (falling back to the session title only when there is no text).
+    func post(_ alert: SessionAlert, session: Session, lastText: String = "", windowName: String, workspaceName: String, selection: Selection) {
         guard isMutedAll?() != true else { return }
         let content = UNMutableNotificationContent()
         let agent = agentLabel(session.agent)
@@ -38,12 +38,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             }
         case .waiting:
             content.title = "\(agent) · Waiting for you"
+            what = plainNotificationText(lastText)
         case .finished:
             content.title = "\(agent) · Finished"
+            what = plainNotificationText(lastText)
         }
+        let trimmedWhat = what.trimmingCharacters(in: .whitespacesAndNewlines)
         let head = session.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let body = [head, what].filter { !$0.isEmpty }.joined(separator: "\n")
-        content.body = body.isEmpty ? "\(agent) session" : body
+        let body = !trimmedWhat.isEmpty ? trimmedWhat : !head.isEmpty ? head : "\(agent) session"
+        content.body = body.count > 400 ? String(body.prefix(399)).trimmingCharacters(in: .whitespacesAndNewlines) + "…" : body
         content.subtitle = [windowName, workspaceName].filter { !$0.isEmpty }.joined(separator: " › ")
         content.sound = .default
         content.threadIdentifier = selection.key
@@ -54,6 +57,22 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             guard allowed else { return }
             try? await UNUserNotificationCenter.current().add(req)
         }
+    }
+
+    private func plainNotificationText(_ md: String) -> String {
+        let trimmed = md.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lines = trimmed.components(separatedBy: .newlines).compactMap { line -> String? in
+            let s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("```") { return nil }
+            let strippedHeading = s.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+            return strippedHeading
+                .replacingOccurrences(of: #"\*\*([^*\n]+)\*\*"#, with: "$1", options: .regularExpression)
+                .replacingOccurrences(of: #"`([^`\n]+)`"#, with: "$1", options: .regularExpression)
+        }
+        return lines.joined(separator: "\n")
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Asks for permission if never asked, else reads it (the person may have changed it in iOS Settings).
