@@ -201,6 +201,8 @@ pub struct AppView {
     /// Keyboard focus "on the window itself" (sidebar, title strip): no pane's
     /// key context, so ⌘+/− zoom the window rather than a pane's font.
     pub(crate) root_focus: FocusHandle,
+    /// Keyboard focus inside the Settings modal so Escape always reaches it.
+    pub(crate) settings_focus: FocusHandle,
     /// The pane shown alone over the grid (focus mode), if any.
     pub(crate) focus_mode: Option<String>,
     /// The pane each workspace left lifted in focus mode, restored on coming back.
@@ -432,6 +434,7 @@ impl AppView {
             save_task: None,
             focus_pending: true,
             root_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
             focus_mode: None,
             focus_by_ws: HashMap::new(),
             collapsed_ui: Default::default(),
@@ -486,7 +489,7 @@ impl AppView {
                 Ok("general") => Some(crate::settings::SettingsTab::General),
                 _ => None,
             },
-            manager: Default::default(),
+            manager: crate::settings::ManagerState::with_focus_pending(matches!(std::env::var("SPLITGRID_DEBUG_OPEN").as_deref(), Ok("settings" | "skills" | "general"))),
             agent: shared.agent.clone(),
             attention: Default::default(),
             working_step: 0,
@@ -1928,6 +1931,10 @@ impl Render for AppView {
         if self.settings_tab == Some(crate::settings::SettingsTab::Remote) {
             self.ensure_relay_field(window, cx);
         }
+        if self.settings_tab.is_some() && self.manager.settings_focus_pending && self.editor.is_none() {
+            self.manager.settings_focus_pending = false;
+            self.settings_focus.focus(window, cx);
+        }
         if self.focus_pending && self.renaming.is_none() && self.popover.is_none() && self.editor.is_none() && self.settings_tab.is_none() && self.sync_settings.is_none() && !self.procs.overlay_open() {
             self.focus_pending = false;
             self.focus_active_pane(window, cx);
@@ -1967,6 +1974,11 @@ impl Render for AppView {
             .text_size(px(13.))
             .when(dragging, |d| d.cursor_grabbing())
             .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.settings_tab.is_some() && this.handle_settings_escape(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(|_, _, _| crate::presence::record_lite_interaction())
             .capture_any_mouse_down(|_, _, _| crate::presence::record_lite_interaction())
             .on_scroll(|_, _, _| crate::presence::record_lite_interaction())

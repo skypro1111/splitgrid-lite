@@ -176,6 +176,9 @@ impl AppView {
 
     fn close_editor(&mut self, cx: &mut Context<Self>) {
         self.editor = None;
+        if self.settings_tab.is_some() {
+            self.manager.settings_focus_pending = true;
+        }
         cx.notify();
     }
 

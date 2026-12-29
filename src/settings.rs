@@ -91,6 +91,16 @@ pub struct ManagerState {
     pub(crate) chrome: chrome::ChromeUi,
     /// Settings → Remote: its staged switches and relay address (Lite-only, like `plugins_draft`).
     pub(crate) remote: remote::RemoteDraft,
+    /// Focus the Settings modal on the next frame (set on open / after inner modal closes).
+    pub(crate) settings_focus_pending: bool,
+    /// Showing the Save / Discard / Cancel confirmation before closing with unsaved changes.
+    confirm_close: bool,
+}
+
+impl ManagerState {
+    pub(crate) fn with_focus_pending(focus: bool) -> Self {
+        Self { settings_focus_pending: focus, ..Default::default() }
+    }
 }
 
 // ── General ──────────────────────────────────────────────────────────────────
@@ -895,10 +905,57 @@ fn header_button(id: &'static str, label: &'static str, primary: bool) -> Statef
         .child(label)
 }
 
+/// macOS close traffic light red (matches pane headers in `src/grid.rs`).
+const LIGHT_RED: Rgba = hex(0xff5f57);
+
 /// The widest General gets: its cards stay a readable column in a wide window.
 const MAX_COLUMN: f32 = 980.;
 
+/// What pressing Escape inside Settings should do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeAction {
+    /// Leave Escape for an inner capture (SSH connection editor or hotkey recorder).
+    PassThrough,
+    DismissConfirmClose,
+    CloseSoundMenu,
+    CloseWslMenu,
+    CancelGroupEdit,
+    PromptDiscard,
+    Close,
+}
+
+fn decide_settings_escape(
+    editor_open: bool,
+    recording: bool,
+    confirm_close: bool,
+    sound_menu: bool,
+    wsl_distro_menu: bool,
+    group_edit: bool,
+    dirty: usize,
+) -> EscapeAction {
+    if editor_open || recording {
+        EscapeAction::PassThrough
+    } else if confirm_close {
+        EscapeAction::DismissConfirmClose
+    } else if sound_menu {
+        EscapeAction::CloseSoundMenu
+    } else if wsl_distro_menu {
+        EscapeAction::CloseWslMenu
+    } else if group_edit {
+        EscapeAction::CancelGroupEdit
+    } else if dirty > 0 {
+        EscapeAction::PromptDiscard
+    } else {
+        EscapeAction::Close
+    }
+}
+
 impl AppView {
+    /// Number of staged changes across General, Plugins, and Remote.
+    pub(crate) fn settings_dirty_count(&self) -> usize {
+        self.manager.draft.len() + self.manager.plugins_draft.len() + self.manager.remote.len()
+    }
+
     /// The app settings as Settings shows them: saved, with the unsaved draft over them.
     pub(crate) fn settings_view(&self) -> prefs::Settings {
         overlay(self.store.app_settings(), &self.manager.draft)
@@ -906,6 +963,7 @@ impl AppView {
 
     /// Apply the draft: save it and act on it, as each switch used to at once.
     fn save_settings_draft(&mut self, cx: &mut Context<Self>) {
+        self.manager.confirm_close = false;
         // Plugin switches: Lite-only settings, saved by the registry.
         for (id, on) in std::mem::take(&mut self.manager.plugins_draft) {
             crate::plugin::set_enabled(&id, on, cx);
@@ -926,6 +984,7 @@ impl AppView {
 
     /// Drop the draft and put the controls with state of their own back to what is saved.
     fn discard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.manager.confirm_close = false;
         self.manager.draft.clear();
         self.manager.plugins_draft.clear();
         self.discard_remote_draft(window, cx);
@@ -950,8 +1009,64 @@ impl AppView {
         // Settings → Plugins lists what is in the plugins folder now.
         crate::plugin::rediscover(cx);
         self.settings_tab = Some(tab);
+        self.manager.confirm_close = false;
+        self.manager.settings_focus_pending = true;
         self.ensure_settings_controls(cx);
         cx.notify();
+    }
+
+    fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_dirty_count() > 0 {
+            self.manager.confirm_close = true;
+            cx.notify();
+        } else {
+            self.close_settings(cx);
+        }
+    }
+
+    pub(crate) fn handle_settings_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        match decide_settings_escape(
+            self.editor.is_some(),
+            self.manager.recording,
+            self.manager.confirm_close,
+            self.manager.sound_menu,
+            self.manager.wsl_distro_menu,
+            self.manager.group_edit.is_some(),
+            self.settings_dirty_count(),
+        ) {
+            EscapeAction::PassThrough => false,
+            EscapeAction::DismissConfirmClose => {
+                self.manager.confirm_close = false;
+                cx.notify();
+                true
+            }
+            EscapeAction::CloseSoundMenu => {
+                self.manager.sound_menu = false;
+                cx.notify();
+                true
+            }
+            EscapeAction::CloseWslMenu => {
+                self.manager.wsl_distro_menu = false;
+                cx.notify();
+                true
+            }
+            EscapeAction::CancelGroupEdit => {
+                self.manager.group_edit = None;
+                self.manager.group_input = None;
+                self.manager._group_sub = None;
+                cx.notify();
+                true
+            }
+            EscapeAction::PromptDiscard => {
+                self.manager.confirm_close = true;
+                cx.notify();
+                true
+            }
+            EscapeAction::Close => {
+                self.close_settings(cx);
+                true
+            }
+        }
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -1121,34 +1236,60 @@ impl AppView {
             SettingsTab::Remote => self.render_remote(cx),
         };
 
-        let dirty = self.manager.draft.len() + self.manager.plugins_draft.len() + self.manager.remote.len();
-        // The traffic lights sit over the window's top-left corner (windows.rs).
-        let lights = if window.is_fullscreen() { 20. } else { 84. };
+        let dirty = self.settings_dirty_count();
+        let close_light = div()
+            .group("settings-lights")
+            .flex()
+            .flex_none()
+            .items_center()
+            .pr(px(4.))
+            .child(
+                div()
+                    .id("settings-close")
+                    .size(px(12.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(LIGHT_RED)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(|window, cx| Tooltip::new("Close (Esc)").build(window, cx))
+                    .child(
+                        svg()
+                            .path(crate::assets::icon("light-close"))
+                            .size(px(12.))
+                            .text_color(hexa(0x000000, 0.))
+                            .group_hover("settings-lights", |s| s.text_color(hexa(0x000000, 0.55))),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.request_close_settings(cx))),
+            );
+
         let header = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(12.))
-            .pl(px(lights))
-            .pr(px(20.))
+            .px(px(16.))
             .py(px(12.))
             .border_b_1()
             .border_color(border())
+            .child(close_light)
             .child(
                 div()
-                    .size(px(30.))
+                    .size(px(28.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(9.))
+                    .rounded(px(8.))
                     .bg(hexa(0x228df2, 0.16))
-                    .child(svg().path(crate::assets::icon("gear")).size(px(15.)).text_color(ACCENT)),
+                    .child(svg().path(crate::assets::icon("gear")).size(px(14.)).text_color(ACCENT)),
             )
-            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Settings"))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child("Settings"))
             .child(
                 div()
-                    .ml(px(10.))
+                    .ml(px(8.))
                     .flex()
                     .gap(px(4.))
                     .child(tab_button(SettingsTab::General, "tab-general", "General", cx))
@@ -1157,14 +1298,7 @@ impl AppView {
                     .child(tab_button(SettingsTab::Plugins, "tab-plugins", "Plugins", cx))
                     .child(tab_button(SettingsTab::Remote, "tab-remote", "Remote", cx)),
             )
-            // The empty middle drags the window, as the title strip it covers does.
-            .child(div().flex_1().self_stretch().on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if ev.click_count == 2 {
-                    window.titlebar_double_click();
-                } else {
-                    window.start_window_move();
-                }
-            }))
+            .child(div().flex_1())
             .when(dirty > 0, |d| {
                 d.child(div().text_size(px(12.)).text_color(TEXT_MUTED).child(if dirty == 1 { "1 unsaved change".to_owned() } else { format!("{dirty} unsaved changes") }))
                     .child(header_button("settings-discard", "Discard", false).on_click(cx.listener(|this, _, window, cx| this.discard_settings(window, cx))))
@@ -1173,43 +1307,138 @@ impl AppView {
                 header_button("settings-save", "Save", true)
                     .when(dirty == 0, |d| d.opacity(0.4).cursor_default())
                     .on_click(cx.listener(|this, _, _, cx| this.save_settings_draft(cx))),
-            )
-            .child(
-                div()
-                    .id("settings-close")
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(8.))
-                    .text_size(px(16.))
-                    .text_color(TEXT_MUTED)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(bg_hover()).text_color(TEXT_PRIMARY))
-                    .tooltip(|window, cx| Tooltip::new("Close (unsaved changes are dropped)").build(window, cx))
-                    .child("✕")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
             );
 
-        // The whole window: Settings covers the app until it is closed.
-        Some(
+        let confirm_dialog = self.manager.confirm_close.then(|| {
+            let msg = if dirty == 1 {
+                "You have 1 unsaved change. Save before closing?".to_owned()
+            } else {
+                format!("You have {dirty} unsaved changes. Save before closing?")
+            };
             div()
-                .id("settings")
+                .id("settings-confirm-overlay")
                 .absolute()
                 .inset_0()
                 .flex()
-                .flex_col()
-                .overflow_hidden()
-                .bg(bg_surface())
+                .items_center()
+                .justify_center()
+                .bg(hexa(0, 0.48))
                 .occlude()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.manager.confirm_close = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("settings-confirm-dialog")
+                        .w(px(380.))
+                        .max_w(relative(0.9))
+                        .p(px(20.))
+                        .rounded(px(12.))
+                        .bg(bg_surface())
+                        .border_1()
+                        .border_color(border())
+                        .shadow(vec![BoxShadow {
+                            color: c(hexa(0, 0.55)),
+                            offset: point(px(0.), px(16.)),
+                            blur_radius: px(48.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(TEXT_PRIMARY).child("Unsaved changes"))
+                        .child(div().mt(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(TEXT_MUTED).child(msg))
+                        .child(
+                            div()
+                                .mt(px(18.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("settings-confirm-discard")
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(hexa(0xf14c4c, 0.14))
+                                        .border_1()
+                                        .border_color(hexa(0xf14c4c, 0.35))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ACCENT_RED)
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(hexa(0xf14c4c, 0.22)))
+                                        .child("Discard")
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
+                                )
+                                .child(div().flex_1())
+                                .child(header_button("settings-confirm-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                    this.manager.confirm_close = false;
+                                    cx.notify();
+                                })))
+                                .child(header_button("settings-confirm-save", "Save", true).on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_settings_draft(cx);
+                                    this.close_settings(cx);
+                                }))),
+                        ),
+                )
+        });
+
+        let modal = div()
+            .id("settings")
+            .relative()
+            .w(px(1020.))
+            .max_w(relative(1.))
+            .h(relative(0.88))
+            .max_h(px(780.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(bg_surface())
+            .border_1()
+            .border_color(border())
+            .rounded(px(14.))
+            .shadow(vec![BoxShadow {
+                color: c(hexa(0, 0.58)),
+                offset: point(px(0.), px(24.)),
+                blur_radius: px(70.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(div().flex_1().min_h_0().flex().flex_col().bg(if tab == SettingsTab::Ssh { bg_surface() } else { bg_primary() }).child(body))
+            .children(confirm_dialog);
+
+        // Centered modal over a dimmed backdrop; Escape or clicking outside closes (or prompts when dirty).
+        Some(
+            div()
+                .id("settings-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(28.))
+                .py(px(40.))
+                .bg(hexa(0, 0.58))
+                .occlude()
+                .track_focus(&self.settings_focus)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.manager.confirm_close {
+                        this.manager.confirm_close = false;
+                        cx.notify();
+                    } else {
+                        this.request_close_settings(cx);
+                    }
+                }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" && this.editor.is_none() && !this.manager.recording {
-                        this.close_settings(cx);
+                    if ev.keystroke.key == "escape" && this.handle_settings_escape(cx) {
                         cx.stop_propagation();
                     }
                 }))
-                .child(header)
-                .child(div().flex_1().min_h_0().flex().flex_col().bg(if tab == SettingsTab::Ssh { bg_surface() } else { bg_primary() }).child(body))
+                .child(modal)
                 .into_any_element(),
         )
     }
@@ -1483,7 +1712,7 @@ fn group_field(input: &Entity<InputState>) -> Div {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{overlay, stage};
+    use super::{EscapeAction, decide_settings_escape, overlay, stage};
     use crate::app_settings::Settings;
 
     fn map(v: Value) -> Settings {
@@ -1519,5 +1748,17 @@ mod tests {
         off.push("b".into());
         stage(&mut draft, &saved, &[("skillsOff", Value::Array(off))]);
         assert_eq!(overlay(saved, &draft)["skillsOff"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn escape_respects_inner_overlays_and_unsaved_changes() {
+        assert_eq!(decide_settings_escape(true, false, false, false, false, false, 0), EscapeAction::PassThrough);
+        assert_eq!(decide_settings_escape(false, true, false, false, false, false, 0), EscapeAction::PassThrough);
+        assert_eq!(decide_settings_escape(false, false, true, false, false, false, 2), EscapeAction::DismissConfirmClose);
+        assert_eq!(decide_settings_escape(false, false, false, true, false, false, 1), EscapeAction::CloseSoundMenu);
+        assert_eq!(decide_settings_escape(false, false, false, false, true, false, 1), EscapeAction::CloseWslMenu);
+        assert_eq!(decide_settings_escape(false, false, false, false, false, true, 1), EscapeAction::CancelGroupEdit);
+        assert_eq!(decide_settings_escape(false, false, false, false, false, false, 1), EscapeAction::PromptDiscard);
+        assert_eq!(decide_settings_escape(false, false, false, false, false, false, 0), EscapeAction::Close);
     }
 }
