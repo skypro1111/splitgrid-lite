@@ -177,3 +177,83 @@ struct ToolRow: View, Equatable {
         .background(.background.tertiary, in: RoundedRectangle(cornerRadius: 6))
     }
 }
+
+/// Two or more consecutive tool calls collapsed into a single summary row; tap to expand or collapse.
+struct ToolGroupRow: View, Equatable {
+    let tools: [ToolEntry]
+    @State private var open = false
+
+    nonisolated static func == (a: ToolGroupRow, b: ToolGroupRow) -> Bool { a.tools == b.tools }
+
+    private var runningTool: ToolEntry? { tools.last(where: { $0.result == nil }) }
+    private var errorCount: Int { tools.filter { $0.result?.isError == true }.count }
+    private var preview: String {
+        if let running = runningTool {
+            return "Running \(running.call?.tool?.name ?? "tool")…"
+        }
+        var seen: [String] = []
+        for t in tools {
+            let name = t.call?.tool?.name ?? "Tool"
+            if !seen.contains(name) { seen.append(name) }
+            if seen.count == 3 { break }
+        }
+        return seen.joined(separator: ", ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    statusIcon
+                    Text("\(tools.count) tool calls")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if errorCount > 0 {
+                        Text("· \(errorCount) failed")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.red)
+                    } else if !preview.isEmpty {
+                        Text(preview)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(tools.count) tool calls, \(open ? "expanded" : "collapsed")")
+            .accessibilityHint("Tap to \(open ? "collapse" : "expand") tool calls")
+
+            if open {
+                Divider().padding(.horizontal, 10)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(tools) { entry in
+                        ToolRow(call: entry.call, result: entry.result).equatable()
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder private var statusIcon: some View {
+        if runningTool != nil {
+            ProgressView().controlSize(.mini)
+        } else if errorCount > 0 {
+            Image(systemName: "xmark.circle.fill").foregroundStyle(.red).font(.footnote)
+        } else {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.footnote)
+        }
+    }
+}

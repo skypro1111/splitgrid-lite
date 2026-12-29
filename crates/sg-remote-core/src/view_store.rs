@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use crate::chat_rows::{ChatRow, chat_rows};
+use crate::chat_rows::{ChatRow, chat_rows, grouped_chat_rows};
 use crate::flows::{
     BacklogRequests, PaneFollower, Selection, SessionAlert, SpawnStatus, SpawnTickResult, SpawnTracker, TrackedCmd, TrackedCmdPhase,
     session_alert_ref,
@@ -941,6 +941,11 @@ impl ViewStore {
     pub fn chat_rows(&self, producer_id: String, session_id: String) -> Vec<ChatRow> {
         let list = self.items(producer_id, session_id);
         chat_rows(list)
+    }
+
+    pub fn grouped_chat_rows(&self, producer_id: String, session_id: String) -> Vec<ChatRow> {
+        let list = self.items(producer_id, session_id);
+        grouped_chat_rows(list)
     }
 
     pub fn is_loaded(&self, producer_id: String, session_id: String) -> bool {

@@ -20,14 +20,13 @@ struct Composer: View {
     let working: Bool
 
     @State private var draft = ""
-    /// The menu was opened with the "/" button on a draft that doesn't start with "/".
-    @State private var forced = false
     /// The draft the menu was closed on; the next edit opens it again.
     @State private var dismissed: String?
     @State private var focused = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var stopTick = 0
 
     private var resumable: [Resumable]? { producer.resumable?[session.id] }
     private var commands: [SlashCommand] { withModel(withResume(producer.commands?[session.id] ?? [], resumable), agent: session.agent) }
@@ -40,7 +39,7 @@ struct Composer: View {
         let modelCmd = commands.first { $0.name == modelCommand.name }
         let mq = modelCmd != nil ? modelQuery(draft) : nil
         let modelOpen = canControl && !resumeOpen && mq != nil && dismissed != draft
-        let query = slashQuery(draft) ?? (forced ? "" : nil)
+        let query = slashQuery(draft)
         let matches = query.map { filterCommands(commands, $0) } ?? []
         let menuOpen = canControl && !resumeOpen && !modelOpen && !matches.isEmpty && dismissed != draft
         let lastPrompt = model.lastCmd(for: sel)
@@ -67,57 +66,40 @@ struct Composer: View {
                 if !attachments.isEmpty {
                     AttachmentChips(items: attachments) { model.uploads.remove(key: sel.key, id: $0) } retry: { model.uploads.retry(key: sel.key, id: $0) }
                 }
-                HStack(alignment: .bottom, spacing: 8) {
+                HStack(alignment: .bottom, spacing: 6) {
                     if attachOn {
                         AttachMenu(photos: { showPhotos = true }, files: { showFiles = true }, paste: { model.paste($0, sel) })
                             .disabled(!canControl)
-                    }
-                    if !commands.isEmpty {
-                        Button {
-                            if menuOpen || resumeOpen || modelOpen {
-                                dismissed = draft
-                            } else {
-                                if draft.isEmpty { draft = "/" } else if !draft.hasPrefix("/") { forced = true }
-                                dismissed = nil
-                                focused = true
-                            }
-                        } label: {
-                            Text("/").font(.title3.monospaced().weight(.semibold)).frame(width: 36, height: 36)
-                                .background(Circle().fill(menuOpen || resumeOpen || modelOpen ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15)))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canControl)
-                        .accessibilityLabel("Slash commands")
                     }
                     PromptField(
                         text: $draft, focused: $focused, placeholder: canControl ? "Message \(agentLabel(session.agent))…" : "Sending is disabled",
                         enabled: canControl, onPaste: attachOn && canControl ? { model.paste($0, sel) } : nil
                     )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 18).fill(Color.secondary.opacity(0.12)))
-                    .onChange(of: draft) { _, _ in forced = false }
+                    .padding(.vertical, 6)
+                    .padding(.leading, attachOn ? 2 : 8)
                     // One button: Stop while the agent works and nothing is typed, otherwise Send. Typing while it works
                     // turns it into Send (the prompt queues in the agent); clearing the text brings Stop back.
                     if working && !hasText && attachments.isEmpty && !sending {
                         Button {
+                            stopTick += 1
                             model.sendFromChat(.interrupt, sel)
                         } label: {
-                            Image(systemName: "stop.fill").font(.body.weight(.bold)).frame(width: 36, height: 36)
+                            Image(systemName: "stop.fill").font(.callout.weight(.bold)).frame(width: 32, height: 32)
                                 .foregroundStyle(.white)
                                 .background(Circle().fill(canControl ? Color.red : Color.secondary.opacity(0.4)))
                         }
                         .buttonStyle(.plain)
                         .disabled(!canControl)
+                        .sensoryFeedback(.impact(flexibility: .solid), trigger: stopTick)
                         .accessibilityLabel("Stop")
-                        .accessibilityHint("Interrupts the agent, like Esc")
+                        .accessibilityHint("Interrupts the agent immediately (double Esc)")
                         .transition(.scale.combined(with: .opacity))
                     } else {
                         Button(action: submit) {
                             Group {
-                                if sending { ProgressView().tint(.white) } else { Image(systemName: "arrow.up").font(.body.weight(.bold)) }
+                                if sending { ProgressView().controlSize(.small).tint(.white) } else { Image(systemName: "arrow.up").font(.callout.weight(.bold)) }
                             }
-                            .frame(width: 36, height: 36)
+                            .frame(width: 32, height: 32)
                             .foregroundStyle(.white)
                             .background(Circle().fill(canSend ? Color.accentColor : Color.secondary.opacity(0.4)))
                         }
@@ -127,6 +109,10 @@ struct Composer: View {
                         .transition(.scale.combined(with: .opacity))
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.secondary.opacity(0.11)))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.5))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -198,7 +184,6 @@ struct Composer: View {
         if resume && !next.contains(where: \.isWhitespace) { next += " " }
         draft = next
         dismissed = resume ? nil : next
-        forced = false
         focused = true
     }
 

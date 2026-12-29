@@ -649,6 +649,16 @@ a {
 .tool + .tool {
   margin-top: -3px;
 }
+.tool-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--border);
+}
+.tool-group-list .tool + .tool {
+  margin-top: 0;
+}
 .tool summary {
   display: flex;
   align-items: center;

@@ -97,7 +97,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,6 +140,7 @@ import uniffi.sg_remote_core.Resumable
 import uniffi.sg_remote_core.RowWindow
 import uniffi.sg_remote_core.Session
 import uniffi.sg_remote_core.SlashCommand
+import uniffi.sg_remote_core.ToolEntry
 import uniffi.sg_remote_core.UploadState
 import uniffi.sg_remote_core.agentLabel
 import uniffi.sg_remote_core.answerable
@@ -350,7 +355,7 @@ fun ChatScreen(
         val loaded = remember(uiState.stateVersion, producerId, sessionId) {
             viewModel.viewStore.isLoaded(producerId, sessionId)
         }
-        val allRows = remember(items) { viewModel.viewStore.chatRows(producerId, sessionId) }
+        val allRows = remember(items) { viewModel.viewStore.groupedChatRows(producerId, sessionId) }
 
         var rowWindow by remember(sessionKey) { mutableStateOf(RowWindow(firstId = null, expanded = false)) }
         LaunchedEffect(allRows.firstOrNull()?.let { chatRowId(it) }, loaded) {
@@ -503,6 +508,9 @@ fun ChatScreen(
                         }
                         is ChatRow.Tool -> {
                             ToolCallCard(call = row.call, result = row.result)
+                        }
+                        is ChatRow.ToolGroup -> {
+                            ToolGroupCard(tools = row.tools)
                         }
                     }
                 }
@@ -907,6 +915,87 @@ private fun CollapsibleThinkingCard(text: String, modifier: Modifier = Modifier)
                     color = SgColors.TextSecondary,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolGroupCard(tools: List<ToolEntry>) {
+    var expanded by remember { mutableStateOf(false) }
+    val runningTool = tools.lastOrNull { it.result == null }
+    val errorCount = tools.count { it.result?.isError == true }
+    val preview = remember(tools, runningTool) {
+        if (runningTool != null) {
+            "Running ${runningTool.call?.tool?.name ?: "tool"}…"
+        } else {
+            tools.map { it.call?.tool?.name ?: "Tool" }.distinct().take(3).joinToString(", ")
+        }
+    }
+
+    Surface(
+        color = SgColors.Surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when {
+                    runningTool != null -> CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SgColors.Accent)
+                    errorCount > 0 -> Icon(Icons.Default.Error, contentDescription = "Error", tint = SgColors.Error, modifier = Modifier.size(16.dp))
+                    else -> Icon(Icons.Default.CheckCircle, contentDescription = "Success", tint = SgColors.Done, modifier = Modifier.size(16.dp))
+                }
+                Text(
+                    text = "${tools.size} tool calls",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SgColors.TextPrimary,
+                )
+                if (errorCount > 0) {
+                    Text(
+                        text = "· $errorCount failed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SgColors.Error,
+                    )
+                } else if (preview.isNotEmpty()) {
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SgColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = SgColors.TextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = SgColors.Border, modifier = Modifier.padding(horizontal = 10.dp))
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        tools.forEach { entry ->
+                            ToolCallCard(call = entry.call, result = entry.result)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1363,8 +1452,8 @@ private fun ChatComposer(
     onRetryAttachment: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     var draft by remember(session.id) { mutableStateOf("") }
-    var forcedSlash by remember(session.id) { mutableStateOf(false) }
     var dismissedForDraft by remember(session.id) { mutableStateOf<String?>(null) }
     var showAttachMenu by remember { mutableStateOf(false) }
 
@@ -1395,7 +1484,7 @@ private fun ChatComposer(
     val mq = if (modelCmd != null) modelQuery(draft) else null
     val modelOpen = canControl && !resumeOpen && mq != null && dismissedForDraft != draft
 
-    val sq = slashQuery(draft) ?: if (forcedSlash) "" else null
+    val sq = slashQuery(draft)
     val slashMatches = remember(commands, sq) { sq?.let { filterCommands(commands, it) }.orEmpty() }
     val slashOpen = canControl && !resumeOpen && !modelOpen && slashMatches.isNotEmpty() && dismissedForDraft != draft
 
@@ -1413,7 +1502,6 @@ private fun ChatComposer(
         if (onSendPrompt(draft)) {
             draft = ""
             dismissedForDraft = null
-            forcedSlash = false
         }
     }
 
@@ -1436,7 +1524,6 @@ private fun ChatComposer(
                         if (opensSecondLevel && !next.any { it.isWhitespace() }) next += " "
                         draft = next
                         dismissedForDraft = if (opensSecondLevel) null else next
-                        forcedSlash = false
                     },
                 )
             } else if (resumeOpen) {
@@ -1488,131 +1575,127 @@ private fun ChatComposer(
                     }
                 }
 
-                Row(
+                Surface(
+                    color = SgColors.SurfaceElevated,
+                    shape = RoundedCornerShape(24.dp),
+                    border = BorderStroke(1.dp, SgColors.Border),
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (attachOn) {
-                        Box {
-                            IconButton(
-                                onClick = { showAttachMenu = true },
-                                enabled = canControl,
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = "Attach", tint = SgColors.TextPrimary)
-                            }
-                            DropdownMenu(expanded = showAttachMenu, onDismissRequest = { showAttachMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Photos") },
-                                    leadingIcon = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Files") },
-                                    leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        filePicker.launch(arrayOf("*/*"))
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Paste from clipboard") },
-                                    leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        val clipText = clipboard.getText()?.text
-                                        if (!clipText.isNullOrEmpty()) {
-                                            when (val p = pastedText(clipText)) {
-                                                is PastedText.Insert -> draft += p.text
-                                                is PastedText.Attach -> onAttachLongText(p.data)
-                                            }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    if (commands.isNotEmpty()) {
-                        Surface(
-                            color = if (slashOpen || resumeOpen || modelOpen) SgColors.Accent.copy(alpha = 0.25f) else SgColors.SurfaceElevated,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clickable(enabled = canControl) {
-                                    if (slashOpen || resumeOpen || modelOpen) {
-                                        dismissedForDraft = draft
-                                    } else {
-                                        if (draft.isEmpty()) draft = "/" else if (!draft.startsWith("/")) forcedSlash = true
-                                        dismissedForDraft = null
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (attachOn) {
+                            Box {
+                                Surface(
+                                    color = SgColors.SurfaceHighlight,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clickable(enabled = canControl) { showAttachMenu = true },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Default.Add, contentDescription = "Attach", tint = SgColors.TextSecondary, modifier = Modifier.size(20.dp))
                                     }
-                                },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text("/", fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            }
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = {
-                            draft = it
-                            forcedSlash = false
-                        },
-                        enabled = canControl,
-                        placeholder = {
-                            Text(
-                                text = if (canControl) "Message ${agentLabel(session.agent)}…" else "Sending is disabled",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        maxLines = 5,
-                        shape = RoundedCornerShape(20.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = SgColors.SurfaceElevated,
-                            unfocusedContainerColor = SgColors.SurfaceElevated,
-                            focusedBorderColor = SgColors.Accent.copy(alpha = 0.6f),
-                            unfocusedBorderColor = SgColors.Border,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    if (working && !hasText && attachments.isEmpty() && !sending) {
-                        Surface(
-                            color = if (canControl) SgColors.Error else SgColors.SurfaceHighlight,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clickable(enabled = canControl, onClick = onInterrupt),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    } else {
-                        Surface(
-                            color = if (canSend) SgColors.Accent else SgColors.SurfaceHighlight,
-                            shape = CircleShape,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clickable(enabled = canSend && !sending, onClick = ::submit),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                if (sending) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Send",
-                                        tint = if (canSend) Color(0xFF0A192F) else SgColors.TextSecondary,
-                                        modifier = Modifier.size(19.dp),
+                                }
+                                DropdownMenu(expanded = showAttachMenu, onDismissRequest = { showAttachMenu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Photos") },
+                                        leadingIcon = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        },
                                     )
+                                    DropdownMenuItem(
+                                        text = { Text("Files") },
+                                        leadingIcon = { Icon(Icons.Default.AttachFile, contentDescription = null) },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            filePicker.launch(arrayOf("*/*"))
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Paste from clipboard") },
+                                        leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null) },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            val clipText = clipboard.getText()?.text
+                                            if (!clipText.isNullOrEmpty()) {
+                                                when (val p = pastedText(clipText)) {
+                                                    is PastedText.Insert -> draft += p.text
+                                                    is PastedText.Attach -> onAttachLongText(p.data)
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = if (attachOn) 2.dp else 10.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (draft.isEmpty()) {
+                                Text(
+                                    text = if (canControl) "Message ${agentLabel(session.agent)}…" else "Sending is disabled",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = SgColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                enabled = canControl,
+                                maxLines = 5,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = SgColors.TextPrimary),
+                                cursorBrush = SolidColor(SgColors.Accent),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        if (working && !hasText && attachments.isEmpty() && !sending) {
+                            Surface(
+                                color = if (canControl) SgColors.Error else SgColors.SurfaceHighlight,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clickable(enabled = canControl) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onInterrupt()
+                                    },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        } else {
+                            Surface(
+                                color = if (canSend) SgColors.Accent else SgColors.SurfaceHighlight,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clickable(enabled = canSend && !sending, onClick = ::submit),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (sending) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Send",
+                                            tint = if (canSend) Color(0xFF0A192F) else SgColors.TextSecondary,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
                                 }
                             }
                         }

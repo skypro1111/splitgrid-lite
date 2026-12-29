@@ -185,10 +185,13 @@ fn commands_parse_and_are_gated() {
     assert_eq!(gate(true, true, true, false), Err("session_ended"));
     assert_eq!(gate(true, true, true, true), Ok(()));
 
-    // Submitted with ctrl-m, as the terminal bridge's skill tells agents; interrupted with Esc.
+    // Submitted with ctrl-m, as the terminal bridge's skill tells agents; interrupted with Esc (double-Esc when working).
     let ctrl_m = crate::agent::terminal_cmd::key_bytes("ctrl-m").unwrap();
+    let esc = crate::agent::terminal_cmd::key_bytes("esc").unwrap();
     assert_eq!(keystrokes(&ok.action), (Some("run the tests"), ctrl_m.as_slice()));
-    assert_eq!(keystrokes(&int.action), (None, crate::agent::terminal_cmd::key_bytes("esc").unwrap().as_slice()));
+    assert_eq!(keystrokes(&int.action), (None, esc.as_slice()));
+    assert_eq!(interrupt_steps(false), vec![esc.clone(), esc.clone()]);
+    assert_eq!(interrupt_steps(true), vec![esc]);
 }
 
 #[test]

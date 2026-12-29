@@ -1,14 +1,29 @@
 import Foundation
 
-/// A row of the chat: a message, or a tool call with its result (Chat.tsx `buildRows`).
+/// One paired tool call + optional result inside a tool group.
+public struct ToolEntry: Sendable, Equatable, Identifiable {
+    public var call: Item?
+    public var result: Item?
+
+    public init(call: Item?, result: Item?) {
+        self.call = call
+        self.result = result
+    }
+
+    public var id: String { call?.id ?? result?.id ?? "" }
+}
+
+/// A row of the chat: a message, a single tool call with its result, or a collapsed group of 2+ consecutive tool calls.
 public enum ChatRow: Sendable, Equatable, Identifiable {
     case message(Item)
     case tool(call: Item?, result: Item?)
+    case toolGroup([ToolEntry])
 
     public var id: String {
         switch self {
         case .message(let it): it.id
         case .tool(let call, let result): call?.id ?? result?.id ?? ""
+        case .toolGroup(let tools): tools.first?.id ?? ""
         }
     }
 }
@@ -34,6 +49,36 @@ public func chatRows(_ items: [Item]) -> [ChatRow] {
         }
     }
     return rows
+}
+
+/// Pairs tool calls with results and collapses runs of 2+ consecutive tool calls into a single `.toolGroup` row
+/// so long tool chains stay compact and keep a stable id (`first.id`) as more calls stream in.
+public func groupedChatRows(_ items: [Item]) -> [ChatRow] {
+    let raw = chatRows(items)
+    var out: [ChatRow] = []
+    out.reserveCapacity(raw.count)
+    var run: [ToolEntry] = []
+
+    func flushRun() {
+        guard !run.isEmpty else { return }
+        if run.count == 1 {
+            out.append(.tool(call: run[0].call, result: run[0].result))
+        } else {
+            out.append(.toolGroup(run))
+        }
+        run.removeAll(keepingCapacity: true)
+    }
+
+    for row in raw {
+        if case .tool(let call, let result) = row {
+            run.append(ToolEntry(call: call, result: result))
+        } else {
+            flushRun()
+            out.append(row)
+        }
+    }
+    flushRun()
+    return out
 }
 
 /// A stable fingerprint of what a pending asks, so a form starts over when it changes.

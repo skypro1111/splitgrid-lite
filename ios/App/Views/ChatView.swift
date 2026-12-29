@@ -55,7 +55,7 @@ struct ChatBody: View {
     var body: some View {
         let items = model.view.items[sel.key]
         let loaded = model.view.loaded.contains(sel.key)
-        let rows = chatRows(items ?? [])
+        let rows = groupedChatRows(items ?? [])
         // The prompt just sent, until the transcript has it (the agent writes it once it takes it up).
         let echo = model.sentPrompts[sel.key].flatMap { sp in
             sp.shows(items: items ?? [], cmd: model.view.cmds[sp.cmdId]) ? sp : nil
@@ -105,6 +105,7 @@ struct ChatBody: View {
                             switch row {
                             case .message(let it): MessageRow(item: it, sel: sel).equatable()
                             case .tool(let call, let result): ToolRow(call: call, result: result).equatable()
+                            case .toolGroup(let tools): ToolGroupRow(tools: tools).equatable()
                             }
                         }
                         .id(row.id)

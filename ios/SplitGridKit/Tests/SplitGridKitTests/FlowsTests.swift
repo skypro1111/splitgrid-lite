@@ -182,6 +182,23 @@ import Testing
         #expect(rows[1] == .tool(call: items[1], result: items[3]))
         #expect(rows[2] == .tool(call: items[2], result: nil))
         #expect(rows[3] == .tool(call: nil, result: items[4]))
+
+        let grouped = groupedChatRows(items)
+        #expect(grouped.map(\.id) == ["u", "c1", "a"])
+        if case .toolGroup(let tools) = grouped[1] {
+            #expect(tools.count == 4)
+            #expect(tools[0] == ToolEntry(call: items[1], result: items[3]))
+            #expect(tools[1] == ToolEntry(call: items[2], result: nil))
+            #expect(tools[2] == ToolEntry(call: nil, result: items[4]))
+            #expect(tools[3] == ToolEntry(call: nil, result: items[5]))
+        } else {
+            Issue.record("expected toolGroup")
+        }
+
+        // A single tool call between messages stays a single .tool row, not a group.
+        let single = groupedChatRows([items[0], items[1], items[3], items[6]])
+        #expect(single.count == 3)
+        #expect(single[1] == .tool(call: items[1], result: items[3]))
     }
 
     @Test func pendingSignatureChangesWithWhatIsAsked() {

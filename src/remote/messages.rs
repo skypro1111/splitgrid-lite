@@ -975,13 +975,26 @@ pub fn gate_spawn(control: bool, launcher_known: bool, workspace_exists: bool) -
 }
 
 /// What a command types: a prompt pasted then submitted with ctrl-m (as the terminal bridge tells agents to
-/// submit to TUI agents), an interrupt is Esc.
+/// submit to TUI agents), an interrupt is Esc (single Esc for permission dialogs; double-Esc via
+/// [`interrupt_steps`] for interrupting an active turn).
 pub fn keystrokes(action: &Action) -> (Option<&str>, &'static [u8]) {
     match action {
         Action::Prompt(text) => (Some(text.as_str()), b"\r"),
         Action::Interrupt => (None, b"\x1b"),
         // Typed step by step instead ([`permission_steps`], [`answer_steps`]); a spawn types into a new pane.
         _ => (None, b""),
+    }
+}
+
+/// Keystroke sequence for `Action::Interrupt`:
+/// - When dismissing a waiting permission dialog (`has_pending == true`), a single `Esc` cancels it.
+/// - Otherwise (Stop button while working), double `Esc` interrupts immediately across TUIs
+///   (Antigravity CLI requires double-Esc; Claude Code and Codex also cancel immediately).
+pub fn interrupt_steps(has_pending: bool) -> Vec<Vec<u8>> {
+    if has_pending {
+        vec![b"\x1b".to_vec()]
+    } else {
+        vec![b"\x1b".to_vec(), b"\x1b".to_vec()]
     }
 }
 

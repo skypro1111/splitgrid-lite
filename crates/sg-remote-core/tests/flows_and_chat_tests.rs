@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use common::{hello, item, producer, producer_with, run_msgs, sess, sess_with};
 use sg_remote_core::answer::cmd_error_text;
-use sg_remote_core::chat_rows::{ChatRow, RowWindow, chat_rows, pending_signature, sent_prompt_new, sent_prompt_shows};
+use sg_remote_core::chat_rows::{ChatRow, RowWindow, ToolEntry, chat_rows, grouped_chat_rows, pending_signature, sent_prompt_new, sent_prompt_shows};
 use sg_remote_core::flows::{
     BacklogRequests, PaneFollower, SPAWN_HINT_MS, Selection, SessionAlert, SpawnStatus, SpawnTracker, TRACKED_CMD_WAIT_MS, TrackedCmd,
     TrackedCmdPhase, session_alert, spawn_key, tracked_cmd_error_text,
@@ -486,6 +486,21 @@ fn chat_rows_pending_signature_row_window_recent_and_sent_prompt() {
             result: Some(items[4].clone()),
         }
     );
+
+    let grouped = grouped_chat_rows(items.clone());
+    assert_eq!(grouped.iter().map(ChatRow::id).collect::<Vec<_>>(), vec!["u", "c1", "a"]);
+    match &grouped[1] {
+        ChatRow::ToolGroup { id, tools } => {
+            assert_eq!(id, "c1");
+            assert_eq!(tools.len(), 4);
+            assert_eq!(tools[0], ToolEntry { id: "c1".into(), call: Some(items[1].clone()), result: Some(items[3].clone()) });
+            assert_eq!(tools[1], ToolEntry { id: "c2".into(), call: Some(items[2].clone()), result: None });
+        }
+        other => panic!("expected ToolGroup, got {other:?}"),
+    }
+    let single = grouped_chat_rows(vec![items[0].clone(), items[1].clone(), items[3].clone(), items[6].clone()]);
+    assert_eq!(single.len(), 3);
+    assert!(matches!(single[1], ChatRow::Tool { .. }));
 
     let a = Pending::Permission {
         key: Some("k".to_string()),

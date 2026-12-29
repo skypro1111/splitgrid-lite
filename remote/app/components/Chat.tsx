@@ -9,26 +9,45 @@ import type { CmdAction, CmdState } from '@/lib/viewstore';
 import { agentLabel, clock, StateBadge, TaskIcon } from './bits';
 import { Markdown } from './Markdown';
 
+type ToolEntry = { call: Item | null; result: Item | null; key: string };
+
 type Row =
   | { kind: 'msg'; item: Item }
-  | { kind: 'tool'; call: Item | null; result: Item | null; key: string };
+  | { kind: 'tool'; call: Item | null; result: Item | null; key: string }
+  | { kind: 'toolGroup'; key: string; tools: ToolEntry[] };
 
 function buildRows(items: Item[]): Row[] {
-  const rows: Row[] = [];
+  const flat: (Extract<Row, { kind: 'msg' }> | Extract<Row, { kind: 'tool' }>)[] = [];
   const byCall = new Map<string, Extract<Row, { kind: 'tool' }>>();
   for (const it of items) {
     if (it.kind === 'tool_call') {
       const row = { kind: 'tool' as const, call: it, result: null, key: it.id };
       if (it.callId) byCall.set(it.callId, row);
-      rows.push(row);
+      flat.push(row);
     } else if (it.kind === 'tool_result') {
       const row = it.callId ? byCall.get(it.callId) : undefined;
       if (row && !row.result) row.result = it;
-      else rows.push({ kind: 'tool', call: null, result: it, key: it.id });
+      else flat.push({ kind: 'tool', call: null, result: it, key: it.id });
     } else {
-      rows.push({ kind: 'msg', item: it });
+      flat.push({ kind: 'msg', item: it });
     }
   }
+  const rows: Row[] = [];
+  let run: ToolEntry[] = [];
+  const flush = () => {
+    if (run.length === 0) return;
+    if (run.length === 1) rows.push({ kind: 'tool', ...run[0] });
+    else rows.push({ kind: 'toolGroup', key: run[0].key, tools: run });
+    run = [];
+  };
+  for (const r of flat) {
+    if (r.kind === 'tool') run.push({ call: r.call, result: r.result, key: r.key });
+    else {
+      flush();
+      rows.push(r);
+    }
+  }
+  flush();
   return rows;
 }
 
@@ -80,6 +99,42 @@ const ToolRow = memo(function ToolRow({ call, result }: { call: Item | null; res
   );
 });
 
+const ToolGroupRow = memo(function ToolGroupRow({ tools }: { tools: ToolEntry[] }) {
+  const [open, setOpen] = useState(false);
+  const running = [...tools].reverse().find((t) => !t.result);
+  const errorCount = tools.filter((t) => t.result?.isError).length;
+  const status = running ? 'run' : errorCount > 0 ? 'err' : 'ok';
+  const preview = useMemo(() => {
+    if (running) return `Running ${running.call?.tool?.name ?? 'tool'}…`;
+    const names: string[] = [];
+    for (const t of tools) {
+      const n = t.call?.tool?.name ?? 'Tool';
+      if (!names.includes(n)) names.push(n);
+      if (names.length === 3) break;
+    }
+    return names.join(', ');
+  }, [tools, running]);
+
+  return (
+    <details className={`tool tool-group tool-${status}`} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <span className="tool-icon" aria-hidden="true">
+          {status === 'run' ? '…' : status === 'err' ? '✕' : '✓'}
+        </span>
+        <span className="tool-name">{tools.length} tool calls</span>
+        <span className="tool-sum">{errorCount > 0 ? `· ${errorCount} failed` : preview}</span>
+      </summary>
+      {open && (
+        <div className="tool-group-list">
+          {tools.map((t) => (
+            <ToolRow key={t.key} call={t.call} result={t.result} />
+          ))}
+        </div>
+      )}
+    </details>
+  );
+});
+
 const Message = memo(function Message({ item }: { item: Item }) {
   if (item.kind === 'notice') {
     return <div className="notice">{item.text}</div>;
@@ -110,7 +165,15 @@ const ChatRows = memo(function ChatRows({
     <div className="chat-list">
       {!loaded && !hasItems && <div className="chat-empty">Loading…</div>}
       {loaded && rows.length === 0 && <div className="chat-empty">No messages yet.</div>}
-      {rows.map((r) => (r.kind === 'msg' ? <Message key={r.item.id} item={r.item} /> : <ToolRow key={r.key} call={r.call} result={r.result} />))}
+      {rows.map((r) =>
+        r.kind === 'msg' ? (
+          <Message key={r.item.id} item={r.item} />
+        ) : r.kind === 'toolGroup' ? (
+          <ToolGroupRow key={r.key} tools={r.tools} />
+        ) : (
+          <ToolRow key={r.key} call={r.call} result={r.result} />
+        ),
+      )}
       {working && (
         <div className="typing" aria-label="working">
           <span />
@@ -619,13 +682,12 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
   const ownCommands = main ? producer.commands?.[session.id] : undefined;
   const commands = useMemo(() => withResume(ownCommands ?? [], resumable), [ownCommands, resumable]);
   const hasResume = commands.some((c) => c.name === RESUME_COMMAND.name);
-  const [forced, setForced] = useState(false);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [active, setActive] = useState(0);
   const rq = hasResume ? resumeQuery(draft) : null;
   const resumeOpen = canControl && rq !== null && dismissed !== draft;
   const resumeMatches = useMemo(() => (rq === null ? [] : filterResumable(resumable ?? [], rq)), [resumable, rq]);
-  const query = slashQuery(draft) ?? (forced ? '' : null);
+  const query = slashQuery(draft);
   const matches = useMemo(() => (query === null ? [] : filterCommands(commands, query)), [commands, query]);
   const menuOpen = canControl && !resumeOpen && matches.length > 0 && dismissed !== draft;
   // What the arrow keys move through and Enter picks, in whichever list is open.
@@ -633,12 +695,10 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
   const activeIdx = Math.min(active, Math.max(listLen - 1, 0));
   useEffect(() => setActive(0), [query, rq]);
   useEffect(() => {
-    setForced(false);
     setDismissed(null);
   }, [session.id]);
   const edit = (v: string) => {
     setDraft(v);
-    setForced(false);
   };
   const pick = (c: SlashCommand) => {
     // `/resume` goes on to its list of sessions instead of closing the menu.
@@ -647,7 +707,6 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
     if (resume && !/\s/.test(next)) next += ' ';
     setDraft(next);
     setDismissed(resume ? null : next);
-    setForced(false);
     const el = input.current;
     if (el) {
       el.focus();
@@ -661,12 +720,6 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
       setDismissed(null);
       stick.current = true;
     }
-    input.current?.focus();
-  };
-  const openMenu = () => {
-    if (!draft) setDraft('/');
-    else if (!draft.startsWith('/')) setForced(true);
-    setDismissed(null);
     input.current?.focus();
   };
 
@@ -694,7 +747,6 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
       if (e.key === 'Escape') {
         e.preventDefault();
         setDismissed(draft);
-        setForced(false);
         return;
       }
     }
@@ -803,26 +855,12 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
             <ResumeMenu id={menuId} items={resumeMatches} total={resumable ? resumable.length : null} query={rq ?? ''} active={activeIdx} onPick={pickResume} onHover={setActive} />
           )}
           <div className="composer-row">
-            {commands.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-slash mono"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => (menuOpen || resumeOpen ? setDismissed(draft) : openMenu())}
-                disabled={!canControl}
-                aria-label="Slash commands"
-                aria-expanded={menuOpen || resumeOpen}
-                title="Slash commands"
-              >
-                /
-              </button>
-            )}
             <textarea
               ref={input}
               value={draft}
               onChange={(e) => edit(e.target.value)}
               onKeyDown={onKey}
-              placeholder={canControl ? `Message ${agentLabel(session.agent)}…${commands.length ? ' (/ for commands)' : ''}` : 'Sending is disabled'}
+              placeholder={canControl ? `Message ${agentLabel(session.agent)}…` : 'Sending is disabled'}
               disabled={!canControl}
               rows={1}
               aria-label="Prompt"
@@ -833,7 +871,7 @@ export function Chat({ producer, session, items, loaded, lastCmd, lastCmdId, cmd
               aria-autocomplete={commands.length ? 'list' : undefined}
               aria-activedescendant={listLen > 0 ? `${menuId}-${activeIdx}` : undefined}
             />
-            <button type="button" className="btn btn-stop" onClick={() => onInterrupt()} disabled={!canControl} title="Interrupt (Esc)" data-active={working || undefined}>
+            <button type="button" className="btn btn-stop" onClick={() => onInterrupt()} disabled={!canControl} title="Interrupt (double Esc)" data-active={working || undefined}>
               Stop
             </button>
             <button type="submit" className="btn btn-send" disabled={!canControl || !draft.trim()}>

@@ -56,7 +56,10 @@ const SHELL_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 const SHELL_READY_TICK: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Time between the keys a `permission`/`answer` types.
+/// Gap between two synthetic key presses when driving a TUI dialog (`permission`/`answer`).
 const KEY_GAP: std::time::Duration = std::time::Duration::from_millis(120);
+/// Tight gap between the two Esc presses of an instant Stop interrupt (matches terminal double-Escape).
+const INTERRUPT_ESC_GAP: std::time::Duration = std::time::Duration::from_millis(55);
 
 /// The producer's connection, as Settings shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1057,7 +1060,7 @@ impl AppView {
             return;
         };
         match &cmd.action {
-            Action::Prompt(_) | Action::Interrupt => {
+            Action::Prompt(_) => {
                 let (text, submit) = messages::keystrokes(&cmd.action);
                 log::info!("[remote] env={}: {} into {pane_id}", self.env_id, cmd.action.name());
                 if let Some(pane) = self.panes.get(&pane_id) {
@@ -1067,6 +1070,20 @@ impl AppView {
                         }
                         v.write_input(submit.to_vec());
                     });
+                }
+            }
+            Action::Interrupt => {
+                let has_pending = self.attention.activity(&pane_id).and_then(|a| a.pending.as_ref()).is_some();
+                let steps = messages::interrupt_steps(has_pending);
+                log::info!("[remote] env={}: interrupt into {pane_id} ({} Esc)", self.env_id, steps.len());
+                let mut iter = steps.into_iter();
+                if let (Some(first), Some(pane)) = (iter.next(), self.panes.get(&pane_id)) {
+                    // Send the first Esc synchronously with zero dispatch delay.
+                    pane.view.update(cx, |v, _| v.write_input(first));
+                }
+                let rest: Vec<Vec<u8>> = iter.collect();
+                if !rest.is_empty() {
+                    self.remote_type_steps_with_gap(pane_id, cmd.session_id.clone(), rest, INTERRUPT_ESC_GAP, true, cx);
                 }
             }
             Action::Spawn { .. }
@@ -1290,10 +1307,14 @@ impl AppView {
     /// Type `steps` into a pane ~120 ms apart, as a person would; stops when the pane closes or follows another
     /// session.
     fn remote_type_steps(&self, pane_id: String, session_id: String, steps: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        self.remote_type_steps_with_gap(pane_id, session_id, steps, KEY_GAP, false, cx);
+    }
+
+    fn remote_type_steps_with_gap(&self, pane_id: String, session_id: String, steps: Vec<Vec<u8>>, gap: std::time::Duration, lead_gap: bool, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             for (i, step) in steps.into_iter().enumerate() {
-                if i > 0 {
-                    cx.background_executor().timer(KEY_GAP).await;
+                if lead_gap || i > 0 {
+                    cx.background_executor().timer(gap).await;
                 }
                 let typed = this.update(cx, |view, cx| {
                     let Some(pane) = view.panes.get(&pane_id) else { return false };

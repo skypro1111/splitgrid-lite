@@ -11,8 +11,8 @@ struct AttachMenu: View {
 
     var body: some View {
         Button { open = true } label: {
-            Image(systemName: "plus").font(.body.weight(.semibold)).frame(width: 36, height: 36)
-                .background(Circle().fill(Color.secondary.opacity(0.15)))
+            Image(systemName: "plus").font(.body.weight(.semibold)).foregroundStyle(.secondary).frame(width: 32, height: 32)
+                .background(Circle().fill(Color.secondary.opacity(0.14)))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Attach")

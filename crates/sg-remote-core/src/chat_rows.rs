@@ -4,12 +4,21 @@ use crate::json_util::canonical_json;
 use crate::protocol::{Item, Pending};
 use crate::view_store::{CmdPhase, CmdState};
 
-/// A row of the chat: a message, or a tool call paired with its result.
+/// One paired tool call + optional result inside a tool group.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ToolEntry {
+    pub id: String,
+    pub call: Option<Item>,
+    pub result: Option<Item>,
+}
+
+/// A row of the chat: a message, a single tool call paired with its result, or a collapsed group of 2+ consecutive tools.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum ChatRow {
     Message { item: Item },
     Tool { call: Option<Item>, result: Option<Item> },
+    ToolGroup { id: String, tools: Vec<ToolEntry> },
 }
 
 impl ChatRow {
@@ -17,6 +26,7 @@ impl ChatRow {
         match self {
             ChatRow::Message { item } => &item.id,
             ChatRow::Tool { call, result } => call.as_ref().or(result.as_ref()).map(|i| i.id.as_str()).unwrap_or(""),
+            ChatRow::ToolGroup { id, .. } => id,
         }
     }
 }
@@ -58,6 +68,43 @@ pub fn chat_rows(items: Vec<Item>) -> Vec<ChatRow> {
         }
     }
     rows
+}
+
+/// Pairs tool calls with results and collapses runs of 2+ consecutive tool calls into a single `ChatRow::ToolGroup`
+/// with a stable id (`first.id`) so long tool chains stay compact in the chat list.
+#[uniffi::export]
+pub fn grouped_chat_rows(items: Vec<Item>) -> Vec<ChatRow> {
+    let raw = chat_rows(items);
+    let mut out: Vec<ChatRow> = Vec::with_capacity(raw.len());
+    let mut run: Vec<ToolEntry> = Vec::new();
+
+    let flush = |run: &mut Vec<ToolEntry>, out: &mut Vec<ChatRow>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            let entry = run.remove(0);
+            out.push(ChatRow::Tool { call: entry.call, result: entry.result });
+        } else {
+            let id = run[0].id.clone();
+            out.push(ChatRow::ToolGroup { id, tools: std::mem::take(run) });
+        }
+    };
+
+    for row in raw {
+        match row {
+            ChatRow::Tool { call, result } => {
+                let id = call.as_ref().or(result.as_ref()).map(|i| i.id.clone()).unwrap_or_default();
+                run.push(ToolEntry { id, call, result });
+            }
+            other => {
+                flush(&mut run, &mut out);
+                out.push(other);
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 /// A stable fingerprint of what a pending asks, so a form resets when it changes.
