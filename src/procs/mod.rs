@@ -247,12 +247,15 @@ pub fn summarize(scan: &Scan, root: i32) -> TreeSummary {
 }
 
 /// A program whose listening port is its own plumbing, not something to open:
-/// Claude Code keeps a localhost port for its IDE and hook connections, so
-/// every terminal running it would show a port. What it starts (a dev
-/// server) is a process of its own and still shows.
+/// coding-agent CLIs (`claude`, `agy`, `antigravity`, `codex`) keep a localhost
+/// port for their own IDE/hook/API plumbing, so every terminal running one would
+/// otherwise show a random ephemeral port. What they start (a dev server) is a
+/// process of its own and still shows.
 fn own_port_only(command: &str) -> bool {
     let program = command.split_whitespace().next().unwrap_or_default();
-    program.rsplit('/').next() == Some("claude")
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name);
+    matches!(stem.to_ascii_lowercase().as_str(), "claude" | "agy" | "antigravity" | "codex")
 }
 
 /// Every port of these terminals, once each, ascending (the sidebar's "ports" row).
@@ -653,12 +656,27 @@ mod tests {
     }
 
     #[test]
-    fn claude_codes_own_port_is_left_out_but_what_it_starts_is_not() {
-        let ps = "  100     1   2048   0:00.10   0.0 -zsh\n  101   100  40960   1:02.50   5.0 claude --permission-mode plan\n  102   101   4096   0:03.00   1.5 node server.js\n";
-        let scan = Scan { rows: parse_ps(ps), ports_by_pid: parse_lsof("p101\nn127.0.0.1:57700\np102\nn*:3000\n"), supported: true, at: Instant::now() };
-        assert_eq!(summarize(&scan, 100).ports, [ListenPort { port: 3000, pids: vec![102] }]);
+    fn agent_cli_own_ports_are_left_out_but_what_they_start_is_not() {
+        let ps = "\
+  100     1   2048   0:00.10   0.0 -zsh
+  101   100  40960   1:02.50   5.0 claude --permission-mode plan
+  102   101   4096   0:03.00   1.5 node server.js
+  103   100  32768   0:45.00   2.0 agy --dangerously-skip-permissions
+  104   103   8192   0:01.00   0.5 python3 -m http.server 8000
+";
+        let scan = Scan {
+            rows: parse_ps(ps),
+            ports_by_pid: parse_lsof("p101\nn127.0.0.1:57700\np102\nn*:3000\np103\nn127.0.0.1:54126\np104\nn127.0.0.1:8000\n"),
+            supported: true,
+            at: Instant::now(),
+        };
+        assert_eq!(summarize(&scan, 100).ports, [ListenPort { port: 3000, pids: vec![102] }, ListenPort { port: 8000, pids: vec![104] }]);
         assert!(own_port_only("/Users/me/.local/bin/claude"));
+        assert!(own_port_only("/opt/homebrew/bin/agy --dangerously-skip-permissions"));
+        assert!(own_port_only(r"C:\Users\me\AppData\Local\Programs\codex.exe"));
+        assert!(own_port_only("antigravity"));
         assert!(!own_port_only("node claude.js"));
+        assert!(!own_port_only("node agy-server.js"));
     }
 
     #[test]
