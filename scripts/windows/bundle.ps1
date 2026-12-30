@@ -1,6 +1,9 @@
 # Build and package SplitGrid Lite for Windows (x64 portable zip + installer staging directory).
-# Usage: pwsh -File scripts/windows/bundle.ps1 [-SkipBuild]
+# Usage: pwsh -File scripts/windows/bundle.ps1 [-Channel stable|nightly] [-Version <semver>] [-SkipBuild]
 param(
+    [ValidateSet('stable', 'nightly')]
+    [string]$Channel = 'stable',
+    [string]$Version = '',
     [switch]$SkipBuild
 )
 
@@ -11,14 +14,24 @@ Push-Location $Root
 try {
     $CargoToml = Get-Content (Join-Path $Root 'Cargo.toml') -Raw
     if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-        $Version = $Matches[1]
+        $CargoVersion = $Matches[1]
     } else {
-        $Version = '0.0.0'
+        $CargoVersion = '0.0.0'
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = if ($Channel -eq 'nightly') { "$CargoVersion-nightly" } else { $CargoVersion }
+    } else {
+        $Version = $Version -replace '^v', ''
     }
 
     if (-not $SkipBuild) {
-        Write-Host "Building release binaries (splitgrid, splitgrid-ptyd)..." -ForegroundColor Cyan
-        cargo build --release --bin splitgrid
+        Write-Host "Building release binaries (channel=$Channel version=$Version)..." -ForegroundColor Cyan
+        $env:SPLITGRID_BUILD_VERSION = $Version
+        $BuildArgs = @('build', '--release', '--bin', 'splitgrid')
+        if ($Channel -eq 'nightly') {
+            $BuildArgs += @('--features', 'nightly')
+        }
+        & cargo @BuildArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build splitgrid failed with exit code $LASTEXITCODE" }
         cargo build --release -p sg-ptyd --bin splitgrid-ptyd
         if ($LASTEXITCODE -ne 0) { throw "cargo build splitgrid-ptyd failed with exit code $LASTEXITCODE" }

@@ -81,6 +81,10 @@ png = "0.18"
 ui-agent = { path = "crates/ui-agent", optional = true, features = ["screenshots"] }
 
 [features]
+# Experimental / Nightly channel: enables experimental features living on `main`
+# without compiling them into Stable releases. Add individual `exp-*` features here
+# so `--features nightly` includes every active experiment.
+nightly = []
 ui-agent = ["dep:ui-agent", "gpui-kit/test-support"]
 
 [target.'cfg(unix)'.dependencies]

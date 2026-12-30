@@ -26,11 +26,16 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::model::store::UpdateChannel;
+
 /// Raw 32-byte Ed25519 public key (base64) for verifying official SplitGrid Lite releases.
 pub const RELEASE_PUBLIC_KEY_B64: &str = "hpxTHockqMWkJ47nekW7SHBjSBnJRUaiFJakUzeVRB8=";
 
-/// Public GitHub Releases manifest URL (redirects to latest non-draft release; no API rate limit).
+/// Public GitHub Releases manifest URL for Stable (redirects to latest non-prerelease; no API rate limit).
 pub const DEFAULT_MANIFEST_URL: &str = "https://github.com/skypro1111/splitgrid-lite/releases/latest/download/latest.json";
+
+/// Public GitHub Releases manifest URL for Nightly (rolling `nightly` prerelease tag; no API rate limit).
+pub const NIGHTLY_MANIFEST_URL: &str = "https://github.com/skypro1111/splitgrid-lite/releases/download/nightly/nightly.json";
 
 /// Human-facing GitHub Releases page fallback.
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skypro1111/splitgrid-lite/releases";
@@ -38,9 +43,44 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/skypro1111/splitgrid-lit
 /// Hard upper bound on downloaded update archive size (256 MiB).
 pub const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Currently running SplitGrid Lite package version.
+/// Which release channel this binary was compiled for.
+pub fn build_channel() -> UpdateChannel {
+    #[cfg(feature = "nightly")]
+    { UpdateChannel::Nightly }
+    #[cfg(not(feature = "nightly"))]
+    { UpdateChannel::Stable }
+}
+
+/// Manifest URL for the selected update channel.
+pub fn manifest_url_for(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => DEFAULT_MANIFEST_URL,
+        UpdateChannel::Nightly => NIGHTLY_MANIFEST_URL,
+    }
+}
+
+/// Currently running SplitGrid Lite version (may include `-nightly.N` when built for Nightly).
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    if let Some(v) = option_env!("SPLITGRID_BUILD_VERSION")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    #[cfg(feature = "nightly")]
+    { concat!(env!("CARGO_PKG_VERSION"), "-nightly") }
+    #[cfg(not(feature = "nightly"))]
+    { env!("CARGO_PKG_VERSION") }
+}
+
+/// Whether `ver` belongs to `channel`: Stable has no prerelease; Nightly uses `-nightly` / `-nightly.<n>`.
+pub fn version_matches_channel(ver: &Version, channel: UpdateChannel) -> bool {
+    match channel {
+        UpdateChannel::Stable => ver.pre.is_empty(),
+        UpdateChannel::Nightly => {
+            let pre = ver.pre.as_str();
+            pre == "nightly" || pre.starts_with("nightly.")
+        }
+    }
 }
 
 /// Platform key in `latest.json`'s `platforms` map.
@@ -125,15 +165,34 @@ pub fn verify_ed25519(pubkey_b64: &str, message: &[u8], signature_b64: &str) -> 
     UnparsedPublicKey::new(&ED25519, &pubkey).verify(message, &sig).map_err(|_| anyhow::anyhow!("update signature verification failed"))
 }
 
-/// Validate `manifest` for `platform` against `current_ver` and `pubkey_b64`.
-///
-/// Returns `Ok(None)` when already up to date or no asset exists for this platform,
-/// `Ok(Some(_))` when a newer, validly signed update is available, and `Err(_)`
-/// if the manifest is malformed, uses an insecure URL, or fails signature verification.
+/// Validate `manifest` for `platform` against `current_ver` and `pubkey_b64` on the Stable channel.
+#[cfg(test)]
 pub fn verify_manifest_asset(manifest: &UpdateManifest, platform: &str, current_ver: &str, pubkey_b64: &str) -> Result<Option<VerifiedRelease>> {
+    verify_manifest_asset_for_channel(manifest, platform, current_ver, UpdateChannel::Stable, UpdateChannel::Stable, pubkey_b64)
+}
+
+/// Validate `manifest` for `platform` targeting `target_channel` from a binary built on `build_channel`.
+///
+/// - Same channel (`target_channel == build_channel`): strictly requires `remote > local`.
+/// - Cross-channel switch (`target_channel != build_channel`): allows installing the target channel's
+///   signed release even when SemVer ordering differs (e.g. `0.3.4` -> `0.3.4-nightly.1` or
+///   `0.3.5-nightly.1` -> `0.3.4`).
+/// - Because the signed Ed25519 payload binds `<version>`, checking [`version_matches_channel`]
+///   prevents a Stable release from being replayed as Nightly or vice versa.
+pub fn verify_manifest_asset_for_channel(
+    manifest: &UpdateManifest,
+    platform: &str,
+    current_ver: &str,
+    running_channel: UpdateChannel,
+    target_channel: UpdateChannel,
+    pubkey_b64: &str,
+) -> Result<Option<VerifiedRelease>> {
     let remote = parse_version(&manifest.version)?;
     let local = parse_version(current_ver)?;
-    if remote <= local {
+    if !version_matches_channel(&remote, target_channel) {
+        bail!("manifest version {remote} does not match {} channel", target_channel.label());
+    }
+    if running_channel == target_channel && remote <= local {
         return Ok(None);
     }
     let Some(asset) = manifest.platforms.get(platform) else {
@@ -359,5 +418,42 @@ mod tests {
 
         let mut sink2 = Vec::new();
         assert!(copy_and_hash(&payload[..], &mut sink2, 4, |_| {}).is_err());
+    }
+
+    #[test]
+    fn channel_switching_allows_stable_to_nightly_and_back_while_rejecting_mismatched_channel() {
+        let (pair, pub_b64) = test_keypair();
+        let sha = "f".repeat(64);
+        let nightly = signed_manifest(&pair, "0.3.4-nightly.1", "macos-aarch64", &sha, "https://example.com/nightly.zip");
+        let stable = signed_manifest(&pair, "0.3.4", "macos-aarch64", &sha, "https://example.com/stable.zip");
+
+        // Stable 0.3.4 -> Nightly 0.3.4-nightly.1 (allowed even though SemVer prerelease < release).
+        let to_nightly = verify_manifest_asset_for_channel(&nightly, "macos-aarch64", "0.3.4", UpdateChannel::Stable, UpdateChannel::Nightly, &pub_b64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(to_nightly.version, "0.3.4-nightly.1");
+
+        // Nightly 0.3.5-nightly.1 -> Stable 0.3.4 (explicit downgrade back to Stable allowed).
+        let to_stable = verify_manifest_asset_for_channel(&stable, "macos-aarch64", "0.3.5-nightly.1", UpdateChannel::Nightly, UpdateChannel::Stable, &pub_b64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(to_stable.version, "0.3.4");
+
+        // Same channel Nightly: newer nightly offered, same or older ignored.
+        let nightly2 = signed_manifest(&pair, "0.3.4-nightly.2", "macos-aarch64", &sha, "https://example.com/nightly2.zip");
+        assert!(
+            verify_manifest_asset_for_channel(&nightly2, "macos-aarch64", "0.3.4-nightly.1", UpdateChannel::Nightly, UpdateChannel::Nightly, &pub_b64)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            verify_manifest_asset_for_channel(&nightly, "macos-aarch64", "0.3.4-nightly.1", UpdateChannel::Nightly, UpdateChannel::Nightly, &pub_b64)
+                .unwrap()
+                .is_none()
+        );
+
+        // Channel mismatch rejected even with a valid signature.
+        assert!(verify_manifest_asset_for_channel(&nightly, "macos-aarch64", "0.3.3", UpdateChannel::Stable, UpdateChannel::Stable, &pub_b64).is_err());
+        assert!(verify_manifest_asset_for_channel(&stable, "macos-aarch64", "0.3.4-nightly.1", UpdateChannel::Nightly, UpdateChannel::Nightly, &pub_b64).is_err());
     }
 }

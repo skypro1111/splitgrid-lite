@@ -23,6 +23,8 @@ jobs:
         run: cargo test --workspace
       - name: Run clippy
         run: cargo clippy --workspace --all-targets
+      - name: Run nightly feature tests & clippy
+        run: cargo test --features nightly && cargo clippy --all-targets --features nightly
 
   windows:
     name: Windows (test + clippy + release build)
@@ -38,6 +40,8 @@ jobs:
         run: cargo test --workspace
       - name: Run clippy
         run: cargo clippy --workspace --all-targets
+      - name: Run nightly feature clippy
+        run: cargo clippy --all-targets --features nightly
       - name: Build Windows portable bundle
         shell: pwsh
         run: ./scripts/windows/bundle.ps1

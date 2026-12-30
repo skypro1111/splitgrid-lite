@@ -5,10 +5,19 @@ set -eu
 cd "$(dirname "$0")/.."
 
 NAME="SplitGrid Lite"
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+CHANNEL="${SG_CHANNEL:-stable}"
+CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+if [ "$CHANNEL" = "nightly" ]; then
+  VERSION="${SG_VERSION:-${CARGO_VERSION}-nightly}"
+  CARGO_FEATURES="--features nightly"
+else
+  VERSION="${SG_VERSION:-$CARGO_VERSION}"
+  CARGO_FEATURES=""
+fi
 APP="target/release/$NAME.app"
 
-cargo build --release
+# shellcheck disable=SC2086
+SPLITGRID_BUILD_VERSION="$VERSION" cargo build --release $CARGO_FEATURES
 # The persistent-terminal daemon and its menu-bar helper (src/ptyd.rs installs
 # them from Contents/MacOS into the data dir): a plain build only builds the root package.
 cargo build --release -p sg-ptyd -p sg-sessions

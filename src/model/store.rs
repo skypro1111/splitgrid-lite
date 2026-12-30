@@ -66,6 +66,31 @@ pub struct NativeSettings {
     /// Version dismissed from the status-bar update pill (Settings still shows it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update_version: Option<String>,
+    /// Preferred release channel (`stable` or `nightly`). `None` follows the running build's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<UpdateChannel>,
+}
+
+/// Which release channel the in-app updater tracks (`stable` or `nightly`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+
+    pub fn is_nightly(self) -> bool {
+        matches!(self, Self::Nightly)
+    }
 }
 
 /// Which shell local terminals spawn on Windows (stored in `native-settings.json` only when non-default).
@@ -204,6 +229,7 @@ impl Default for NativeSettings {
             windows_wsl_distro: None,
             auto_check_updates: true,
             skipped_update_version: None,
+            update_channel: None,
         }
     }
 }
@@ -474,9 +500,9 @@ impl Store {
     }
 
     /// Persist auto-update preferences alone (read-modify-write).
-    pub fn update_auto_updates(&self, edit: impl FnOnce(&mut bool, &mut Option<String>)) -> Result<()> {
+    pub fn update_auto_updates(&self, edit: impl FnOnce(&mut bool, &mut Option<String>, &mut Option<UpdateChannel>)) -> Result<()> {
         let mut s = self.settings();
-        edit(&mut s.auto_check_updates, &mut s.skipped_update_version);
+        edit(&mut s.auto_check_updates, &mut s.skipped_update_version, &mut s.update_channel);
         self.save_settings(&s)
     }
 }

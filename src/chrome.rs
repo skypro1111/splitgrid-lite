@@ -147,10 +147,19 @@ impl AppView {
             return None;
         }
         let (label, tip) = match crate::updater::status(cx) {
-            crate::updater::UpdateStatus::Available(avail) => (
-                format!("Update v{}", avail.version),
-                format!("SplitGrid Lite v{} is available — click to review and update", avail.version),
-            ),
+            crate::updater::UpdateStatus::Available(avail) => {
+                if avail.is_channel_switch {
+                    (
+                        format!("{} v{}", avail.channel.label(), avail.version),
+                        format!("Switch to {} v{} — click to review and restart", avail.channel.label(), avail.version),
+                    )
+                } else {
+                    (
+                        format!("Update v{}", avail.version),
+                        format!("SplitGrid Lite v{} is available — click to review and update", avail.version),
+                    )
+                }
+            }
             crate::updater::UpdateStatus::Downloading { version, downloaded, total } => {
                 let pct = total.filter(|t| *t > 0).map(|t| format!(" {:.0}%", (downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0))).unwrap_or_default();
                 (format!("Updating{pct}"), format!("Downloading SplitGrid Lite v{version}…"))

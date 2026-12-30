@@ -8,11 +8,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::ui::px;
 
-use super::{card, ghost_button, toggle};
+use super::{card, control, ghost_button, hint, row, toggle};
 use crate::app::AppView;
+use crate::model::store::UpdateChannel;
 use crate::theme::*;
 use crate::updater::install::InstallEligibility;
-use crate::updater::verify::{current_platform, current_version, format_bytes};
+use crate::updater::verify::{build_channel, current_platform, current_version, format_bytes};
 use crate::updater::{self, UpdateStatus};
 
 fn accent_button(id: &'static str, label: &'static str) -> Stateful<Div> {
@@ -34,7 +35,41 @@ impl AppView {
     pub(crate) fn render_updates(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = updater::status(cx);
         let auto_check = updater::auto_check_enabled(cx);
-        let version_line = format!("SplitGrid Lite v{} ({})", current_version(), current_platform());
+        let selected_channel = updater::channel(cx);
+        let running_channel = build_channel();
+        let busy = matches!(
+            status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. } | UpdateStatus::Installing { .. }
+        );
+        let version_line = format!("SplitGrid Lite v{} · {} ({})", current_version(), running_channel.label(), current_platform());
+
+        let channel_btn = |ch: UpdateChannel, id: &'static str| {
+            let active = selected_channel == ch;
+            control(id, active)
+                .text_color(if active {
+                    if ch.is_nightly() { ACCENT_AMBER } else { ACCENT }
+                } else {
+                    TEXT_PRIMARY
+                })
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .when(busy, |d| d.opacity(0.5).cursor_default())
+                .child(ch.label())
+                .when(!busy, |d| d.on_click(move |_, _, cx| updater::set_channel(ch, cx)))
+        };
+
+        let channel_picker = div()
+            .mt(px(14.))
+            .child(
+                row("Release channel").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(channel_btn(UpdateChannel::Stable, "update-channel-stable"))
+                        .child(channel_btn(UpdateChannel::Nightly, "update-channel-nightly")),
+                ),
+            )
+            .child(hint("Stable receives vetted releases. Nightly enables experimental features from main and switches in place on restart."));
 
         let body = match status {
             UpdateStatus::Idle => div()
@@ -50,7 +85,7 @@ impl AppView {
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(div().text_size(px(12.)).text_color(TEXT_MUTED).child("Checking GitHub Releases…"))
+                .child(div().text_size(px(12.)).text_color(TEXT_MUTED).child(format!("Checking {} releases…", selected_channel.label())))
                 .child(ghost_button("update-checking", "Checking…").opacity(0.5)),
 
             UpdateStatus::UpToDate { checked_at } => div()
@@ -68,6 +103,26 @@ impl AppView {
                 )
                 .child(ghost_button("update-check-again", "Check again").on_click(|_, _, cx| updater::check_now(true, cx))),
 
+            UpdateStatus::NotPublished { channel, checked_at } => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.)).text_color(TEXT_PRIMARY).child(version_line))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(TEXT_MUTED)
+                                .child(format!("No {} release published yet · checked at {checked_at}", channel.label())),
+                        ),
+                )
+                .child(ghost_button("update-check-again", "Check again").on_click(|_, _, cx| updater::check_now(true, cx))),
+
             UpdateStatus::Available(avail) => {
                 let release_url = avail.release_url.clone();
                 let release_url_notes = avail.release_url.clone();
@@ -78,7 +133,19 @@ impl AppView {
                     InstallEligibility::Allowed(_) => None,
                 };
                 let size_text = avail.asset.size.map(|s| format!(" · {}", format_bytes(s))).unwrap_or_default();
-                let header = format!("SplitGrid Lite v{} is available{size_text}", avail.version);
+                let header = if avail.is_channel_switch {
+                    format!("Switch to {} v{}{size_text}", avail.channel.label(), avail.version)
+                } else {
+                    format!("SplitGrid Lite v{} is available{size_text}", avail.version)
+                };
+                let install_label = if avail.is_channel_switch {
+                    match avail.channel {
+                        UpdateChannel::Nightly => "Switch to Nightly & Restart",
+                        UpdateChannel::Stable => "Switch to Stable & Restart",
+                    }
+                } else {
+                    "Update & Restart"
+                };
 
                 div()
                     .flex()
@@ -104,7 +171,7 @@ impl AppView {
                                     .items_center()
                                     .gap(px(8.))
                                     .when(can_self_update, |d| {
-                                        d.child(accent_button("update-install", "Update & Restart").on_click(|_, _, cx| updater::start_update(cx)))
+                                        d.child(accent_button("update-install", install_label).on_click(|_, _, cx| updater::start_update(cx)))
                                     })
                                     .when(!can_self_update, |d| {
                                         d.child(accent_button("update-download", "Download Release").on_click(move |_, _, cx| cx.open_url(&release_url)))
@@ -186,6 +253,7 @@ impl AppView {
             Some("Check for signed SplitGrid Lite releases and update in place. Persistent terminal sessions stay alive across the restart."),
         )
         .child(div().mt(px(14.)).child(body))
+        .child(channel_picker)
         .child(
             div().mt(px(14.)).child(toggle(
                 "auto-check-updates",

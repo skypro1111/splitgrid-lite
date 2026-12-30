@@ -207,7 +207,21 @@ impl AppView {
                         .min_w_0()
                         .child(svg().path(icon("logo")).size(px(28.)).flex_none().text_color(hexa(0xffffff, 0.9)))
                         .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(TEXT_PRIMARY).child("SplitGrid"))
-                        .child(
+                        .child(if cfg!(feature = "nightly") {
+                            div()
+                                .flex_none()
+                                .ml(px(-4.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(hexa(0xe5c07b, 0.14))
+                                .border_1()
+                                .border_color(hexa(0xe5c07b, 0.4))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ACCENT_AMBER)
+                                .child("Nightly")
+                        } else {
                             div()
                                 .flex_none()
                                 .ml(px(-4.))
@@ -219,8 +233,8 @@ impl AppView {
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(TEXT_MUTED)
-                                .child("Lite"),
-                        ),
+                                .child("Lite")
+                        }),
                 )
             })
             .child(toggle)

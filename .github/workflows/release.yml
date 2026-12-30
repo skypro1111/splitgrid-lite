@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Determine tag and version
+      - name: Determine tag, version, and channel
         id: meta
         shell: pwsh
         run: |
@@ -43,15 +43,25 @@ jobs:
           } else {
             throw "Could not parse version from Cargo.toml"
           }
-          if ($cargoVer -ne $ver) {
+          $isNightly = $ver -match '-nightly(\.|$)'
+          $channel = if ($isNightly) { "nightly" } else { "stable" }
+          $baseVer = $ver -replace '-.*$', ''
+          if ($isNightly) {
+            if ($baseVer -ne $cargoVer) {
+              throw "Nightly tag base version ($baseVer) does not match Cargo.toml version ($cargoVer)"
+            }
+          } elseif ($cargoVer -ne $ver) {
             throw "Tag version ($ver) does not match Cargo.toml version ($cargoVer)"
           }
+          $manifestName = if ($isNightly) { "nightly.json" } else { "latest.json" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "manifest=$manifestName" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows portable bundle
         shell: pwsh
-        run: ./scripts/windows/bundle.ps1
+        run: ./scripts/windows/bundle.ps1 -Channel "${{ steps.meta.outputs.channel }}" -Version "${{ steps.meta.outputs.version }}"
 
       - name: Ensure GitHub Release exists and upload Windows zip
         env:
@@ -60,34 +70,41 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
+          $channel = "${{ steps.meta.outputs.channel }}"
           $zip = "target/release/SplitGrid-Lite-$ver-windows-x64.zip"
           if (-not (Test-Path $zip)) { throw "Missing $zip" }
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $zip --title "SplitGrid Lite $ver" --generate-notes
+            if ($channel -eq "nightly") {
+              gh release create $tag $zip --prerelease --title "SplitGrid Lite $ver (Nightly)" --generate-notes
+            } else {
+              gh release create $tag $zip --title "SplitGrid Lite $ver" --generate-notes
+            }
           } else {
             gh release upload $tag $zip --clobber
           }
 
-      - name: Sign and publish latest.json (when SG_UPDATE_SIGNING_KEY is configured)
+      - name: Sign and publish update manifest (when SG_UPDATE_SIGNING_KEY is configured)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SG_UPDATE_SIGNING_KEY: ${{ secrets.SG_UPDATE_SIGNING_KEY }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SG_UPDATE_SIGNING_KEY)) {
-            Write-Host "SG_UPDATE_SIGNING_KEY secret is not configured; skipping latest.json signing."
+            Write-Host "SG_UPDATE_SIGNING_KEY secret is not configured; skipping manifest signing."
             exit 0
           }
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
+          $channel = "${{ steps.meta.outputs.channel }}"
+          $manifestName = "${{ steps.meta.outputs.manifest }}"
           $zip = "target/release/SplitGrid-Lite-$ver-windows-x64.zip"
-          $manifest = "target/release/latest.json"
-          $existing = "target/release/existing-latest.json"
+          $manifest = "target/release/$manifestName"
+          $existing = "target/release/existing-$manifestName"
           $url = "https://github.com/${{ github.repository }}/releases/download/$tag/SplitGrid-Lite-$ver-windows-x64.zip"
 
           # Preserve any already-uploaded platform entries (e.g. macOS) on the same release tag.
-          gh release download $tag -p latest.json -O $existing --clobber *> $null
+          gh release download $tag -p $manifestName -O $existing --clobber *> $null
           if ($LASTEXITCODE -eq 0 -and (Test-Path $existing)) {
             node scripts/sign-manifest.mjs sign --version $ver --platform windows-x86_64 --file $zip --url $url --merge $existing --out $manifest
           } else {
@@ -103,3 +120,12 @@ jobs:
           }
 
           gh release upload $tag $manifest --clobber
+          if ($channel -eq "nightly") {
+            # Keep the rolling `nightly` prerelease pointer updated so clients fetch a fixed URL without GitHub API limits.
+            gh release view nightly *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create nightly $manifest --prerelease --title "SplitGrid Lite Nightly" --notes "Rolling pointer to the latest signed Nightly build."
+            } else {
+              gh release upload nightly $manifest --clobber
+            }
+          }
