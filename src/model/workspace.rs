@@ -57,9 +57,15 @@ pub enum ContentType {
     Git,
     /// A plugin pane (crate::plugin): `extra.pluginId` names the plugin, `extra.pluginState` is what it persists.
     Plugin,
+    /// Lite's experimental whiteboard pane (src/whiteboard, enabled by `exp-whiteboard` / `nightly`).
+    /// Always kept in the model so switching Nightly -> Stable -> Nightly never drops board state.
+    Whiteboard,
     #[serde(other)]
     Unknown,
 }
+
+/// Container `extra` key identifying a whiteboard's on-disk board folder (`whiteboards/<id>/board.json`).
+pub const WHITEBOARD_ID_KEY: &str = "whiteboardId";
 
 impl ContentType {
     /// The name in the JSON (and in the agent CLIs' replies).
@@ -75,6 +81,7 @@ impl ContentType {
             ContentType::Agent => "agent",
             ContentType::Git => "git",
             ContentType::Plugin => "plugin",
+            ContentType::Whiteboard => "whiteboard",
             ContentType::Unknown => "unknown",
         }
     }
@@ -91,6 +98,7 @@ impl ContentType {
             ContentType::Agent => "Claude Code",
             ContentType::Git => "Git",
             ContentType::Plugin => "Plugin",
+            ContentType::Whiteboard => "Whiteboard",
             ContentType::Unknown => "Unknown",
         }
     }
@@ -379,6 +387,12 @@ impl Workspace {
     /// Make the layout and containers agree: drop leaves without a container,
     /// containers without a leaf, and fix the focus. Imported state can be off.
     pub fn normalize(&mut self) {
+        // A build from before whiteboards saved one as `unknown`; its board id says what it was.
+        for c in &mut self.containers {
+            if c.content.kind == ContentType::Unknown && c.content.extra_str(WHITEBOARD_ID_KEY).is_some() {
+                c.content.kind = ContentType::Whiteboard;
+            }
+        }
         let ids: Vec<String> = self.containers.iter().map(|c| c.id.clone()).collect();
         self.layout_tree = self.layout_tree.take().and_then(|t| t.prune(&|id| ids.iter().any(|c| c == id)));
         let leaves = self.leaves();
@@ -644,6 +658,37 @@ mod tests {
         // Not a plugin pane: no plugin id even if the key is there.
         let t: ContainerContent = serde_json::from_str(r#"{"type":"terminal","pluginId":"x"}"#).unwrap();
         assert_eq!(t.plugin_id(), None);
+    }
+
+    #[test]
+    fn a_whiteboard_container_survives_unknown_round_trip() {
+        let mut ws = Workspace::new("W", None);
+        let id = ws.split(None, Direction::Horizontal);
+        let mut c = ContainerContent { kind: ContentType::Whiteboard, label: Some("Whiteboard".into()), ..ContainerContent::empty() };
+        c.set_extra_str(WHITEBOARD_ID_KEY, Some("wb-test123".into()));
+        ws.container_mut(&id).unwrap().content = c;
+        let v = serde_json::to_value(&ws).unwrap();
+        let text = v.to_string().replace(r#""type":"whiteboard""#, r#""type":"hologram""#);
+        let mut seen: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(seen.container(&id).unwrap().content.kind, ContentType::Unknown);
+        let saved = serde_json::to_string(&seen).unwrap();
+        assert!(saved.contains(r#""type":"unknown""#) && saved.contains("whiteboardId"));
+        seen = serde_json::from_str(&saved).unwrap();
+        seen.normalize();
+        assert_eq!(seen.container(&id).unwrap().content.kind, ContentType::Whiteboard);
+        assert_eq!(ContentType::Whiteboard.wire_name(), "whiteboard");
+    }
+
+    #[cfg(feature = "exp-whiteboard")]
+    #[test]
+    fn a_whiteboard_container_is_electron_compatible() {
+        let content = crate::whiteboard::new_content();
+        let board = content.extra_str(crate::whiteboard::doc::MARKER).unwrap();
+        assert!(board.starts_with("wb-") && crate::whiteboard::doc::valid_id(&board));
+        let v = serde_json::to_value(Container { id: "c1".into(), content }).unwrap();
+        assert_eq!(v, serde_json::json!({"id": "c1", "content": {"type": "whiteboard", "label": "Whiteboard", "whiteboardId": board}}));
+        let back: Container = serde_json::from_value(v).unwrap();
+        assert_eq!(back.content.kind, ContentType::Whiteboard);
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub mod server;
 pub mod sql_cmd;
 pub mod sftp_cmd;
 pub mod terminal_cmd;
+#[cfg(feature = "exp-whiteboard")]
+pub mod whiteboard_cmd;
 pub mod zones;
 
 use std::collections::HashMap;
@@ -124,6 +126,8 @@ impl AgentConfig {
         }
         sftp_cmd::add_env(self, &mut env);
         sql_cmd::add_env(self, &mut env);
+        #[cfg(feature = "exp-whiteboard")]
+        whiteboard_cmd::add_env(self, &mut env);
         // Workspace history: Agent integrations AND the user's history consent.
         history_cmd::add_env(self, &mut env);
         env
@@ -469,6 +473,8 @@ impl crate::app::AppView {
             }
             "sftp" => self.handle_sftp_request(req, &cfg, cx),
             "sql" => self.handle_sql_request(req, &cfg, window, cx),
+            #[cfg(feature = "exp-whiteboard")]
+            "whiteboard" => self.handle_whiteboard_request(req, &cfg, window, cx),
             "history" => self.handle_history_request(req, &cfg, cx),
             other => req.respond(json!({
                 "ok": false,

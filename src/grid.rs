@@ -393,6 +393,10 @@ impl AppView {
                 let title = self.sql_panes.get(id).map(|(p, _)| p.read(cx).title()).unwrap_or_else(|| "SQL".into());
                 (title.into(), true, String::new(), None)
             }
+            ContentType::Whiteboard => {
+                let title = content.custom_name.clone().or_else(|| content.label.clone()).unwrap_or_else(|| "Whiteboard".into());
+                (title.into(), true, String::new(), None)
+            }
             ContentType::Browser => {
                 let title = self.browser_panes.get(id).map(|e| e.pane.read(cx).title()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Browser".into());
                 (title.into(), true, String::new(), None)
@@ -577,6 +581,19 @@ impl AppView {
                 Some((pane, _)) => pane.clone().into_any_element(),
                 None => div().into_any_element(),
             },
+            #[cfg(feature = "exp-whiteboard")]
+            (ContentType::Whiteboard, _) => self.render_whiteboard(id),
+            #[cfg(not(feature = "exp-whiteboard"))]
+            (ContentType::Whiteboard, _) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.))
+                .text_size(px(12.))
+                .text_color(TEXT_MUTED)
+                .child("Whiteboard pane — switch to the Nightly channel in Settings → Updates to open it")
+                .into_any_element(),
             (ContentType::Browser, _) => match self.browser_panes.get(id) {
                 Some(e) => e.pane.clone().into_any_element(),
                 None => div().into_any_element(),

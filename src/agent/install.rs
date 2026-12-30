@@ -267,6 +267,8 @@ pub struct Wanted {
     pub sql: bool,
     pub sftp: bool,
     pub history: bool,
+    #[cfg(feature = "exp-whiteboard")]
+    pub whiteboard: bool,
     /// Skills the user switched off in Settings → Skills (bit i = `SKILLS[i]`):
     /// not installed even while their feature is on.
     pub skills_off: u8,
@@ -283,6 +285,8 @@ impl Wanted {
             sql: integrations && on("agentSqlControl"),
             sftp: integrations && on("agentSftpControl"),
             history: integrations && on("historyEnabled"),
+            #[cfg(feature = "exp-whiteboard")]
+            whiteboard: integrations && on(super::whiteboard_cmd::SETTING),
             skills_off: skills_off(s),
         }
     }
@@ -303,7 +307,7 @@ fn skills_off(s: &Map<String, Value>) -> u8 {
 }
 
 /// The settings keys whose change re-runs the installer (ipc-handlers' app-settings:save).
-pub const SWITCH_KEYS: [&str; 8] = [
+pub const SWITCH_KEYS: &[&str] = &[
     "agentIntegrations",
     "agentTerminalControl",
     "agentLongRunningInPanes",
@@ -311,6 +315,8 @@ pub const SWITCH_KEYS: [&str; 8] = [
     "agentSqlWrite",
     "agentSftpControl",
     "agentSftpWrite",
+    #[cfg(feature = "exp-whiteboard")]
+    super::whiteboard_cmd::SETTING,
     SKILLS_OFF_KEY,
 ];
 
@@ -452,7 +458,7 @@ impl Installer {
                 }
             }
             let mut record = self.record(root.record_file);
-            for skill in &SKILLS {
+            for skill in SKILLS {
                 if wanted.installs(skill) {
                     match self.install_skill(&root.dir, skill, wanted, &mut record) {
                         Ok(SkillOutcome::Written) => log::info!("agent skills: installed {} in {}", skill.name, root.dir.display()),
@@ -697,13 +703,16 @@ pub struct Skill {
 
 /// agent-skills/installer.ts: browser rides the master switch; the agent-pane
 /// skill rides terminal control (prompting a pane is prompting an agent).
-pub const SKILLS: [Skill; 6] = [
+pub const SKILLS: &[Skill] = &[
     Skill { name: "sg-browser", wanted: |_| true, needs: &["agentIntegrations"] },
     Skill { name: "sg-terminal", wanted: |w| w.terminal, needs: &["agentIntegrations", "agentTerminalControl"] },
     Skill { name: "sg-agent", wanted: |w| w.terminal, needs: &["agentIntegrations", "agentTerminalControl"] },
     Skill { name: "sg-sql", wanted: |w| w.sql, needs: &["agentIntegrations", "agentSqlControl"] },
     Skill { name: "sg-sftp", wanted: |w| w.sftp, needs: &["agentIntegrations", "agentSftpControl"] },
     Skill { name: "sg-history", wanted: |w| w.history, needs: &["agentIntegrations"] },
+    // Nightly / experimental: Lite only (the Electron app has no whiteboard).
+    #[cfg(feature = "exp-whiteboard")]
+    Skill { name: "sg-whiteboard", wanted: |w| w.whiteboard, needs: &["agentIntegrations", super::whiteboard_cmd::SETTING] },
 ];
 
 fn hash(text: &str) -> String {
@@ -1121,6 +1130,23 @@ mod tests {
         assert_eq!(fs::read_to_string(skill("sg-browser")).unwrap(), "edited by hand\n");
     }
 
+    #[cfg(feature = "exp-whiteboard")]
+    #[test]
+    fn the_whiteboard_skill_follows_its_switch() {
+        let f = fixture();
+        let skill = f.claude.join("skills/sg-whiteboard/SKILL.md");
+        settings(&f, json!({"agentIntegrations": true}));
+        f.inst.apply();
+        assert!(!skill.exists());
+        settings(&f, json!({"agentIntegrations": true, "agentWhiteboardControl": true}));
+        f.inst.apply();
+        assert!(skill.is_file());
+        assert_eq!(f.inst.skill_states().unwrap()[6], SkillState::Ours);
+        settings(&f, json!({"agentIntegrations": false, "agentWhiteboardControl": true}));
+        f.inst.apply();
+        assert!(!skill.exists());
+    }
+
     #[test]
     fn no_claude_dir_means_no_skill_states() {
         let f = fixture();
@@ -1130,7 +1156,7 @@ mod tests {
 
     #[test]
     fn every_skill_names_the_switches_it_needs() {
-        for s in &SKILLS {
+        for s in SKILLS {
             assert_eq!(s.needs.first(), Some(&"agentIntegrations"), "{}", s.name);
             let all: Map<String, Value> = s.needs.iter().map(|k| (k.to_string(), Value::Bool(true))).collect();
             // History needs its own consent on top; every other skill installs from its switches alone.

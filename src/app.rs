@@ -281,6 +281,9 @@ pub struct AppView {
     pub(crate) ide_sftp_runs: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// SQL panes (crate::query), by container id.
     pub(crate) sql_panes: HashMap<String, (Entity<crate::query::SqlPane>, Subscription)>,
+    /// Whiteboards of every workspace in this window that have been shown or driven (whiteboard/mod.rs).
+    #[cfg(feature = "exp-whiteboard")]
+    pub(crate) whiteboards: HashMap<String, crate::whiteboard::Board>,
     /// Browser panes of every workspace in this window (browser/panes.rs).
     pub(crate) browser_panes: HashMap<String, crate::browser::panes::Entry>,
     /// Plugin panes by container id, and when the plugins were last looked at (plugin/app.rs).
@@ -480,6 +483,8 @@ impl AppView {
             ide_sync_seen: HashMap::new(),
             ide_sftp_runs: HashMap::new(),
             sql_panes: HashMap::new(),
+            #[cfg(feature = "exp-whiteboard")]
+            whiteboards: HashMap::new(),
             browser_panes: HashMap::new(),
             plugins: Default::default(),
             picker_sizes: Default::default(),
@@ -597,6 +602,8 @@ impl AppView {
 
     fn flush_async(&mut self) {
         self.save_task = None;
+        #[cfg(feature = "exp-whiteboard")]
+        self.flush_whiteboards();
         let store = self.store.clone();
         let env_id = self.env_id.clone();
         let state = self.state.clone();
@@ -610,6 +617,8 @@ impl AppView {
 
     fn flush(&mut self) {
         self.save_task = None;
+        #[cfg(feature = "exp-whiteboard")]
+        self.flush_whiteboards();
         crate::model::store::flush_pending_io();
         if let Err(e) = self.store.save(&self.env_id, &self.state) {
             log::error!("saving environment {}: {e:#}", self.env_id);
@@ -835,6 +844,9 @@ impl AppView {
             self.panes.remove(&c.id);
             // Closing a workspace ends its persistent terminals too.
             crate::ptyd::end_session(&c.id);
+            // Its boards stay on disk: "Open Recent" brings the workspace back.
+            #[cfg(feature = "exp-whiteboard")]
+            self.drop_whiteboard(&c.id, false);
         }
         if self.state.workspaces.is_empty() {
             self.state.workspaces.push(Workspace::new("Workspace 1", None));
@@ -1127,6 +1139,8 @@ impl AppView {
         self.ensure_ide_panes(window, cx);
         self.push_ide_sync(cx);
         self.ensure_sql_panes(window, cx);
+        #[cfg(feature = "exp-whiteboard")]
+        self.ensure_whiteboards(cx);
         for (id, connection_id, label, zoom) in remote {
             // By id, else by label (older state without a connection id).
             let conn = {
@@ -1532,6 +1546,8 @@ impl AppView {
             ContentType::Sftp => ContainerContent { kind: ContentType::Sftp, label: Some("SFTP".into()), ..ContainerContent::empty() },
             ContentType::Sql => ContainerContent { kind: ContentType::Sql, label: Some("SQL".into()), ..ContainerContent::empty() },
             ContentType::Browser => crate::browser::panes::new_content(),
+            #[cfg(feature = "exp-whiteboard")]
+            ContentType::Whiteboard => crate::whiteboard::new_content(),
             _ => return,
         };
         ws.focused_container_id = Some(id.to_owned());
@@ -1603,6 +1619,12 @@ impl AppView {
         } else if let Some(pane) = self.plugin_pane(&id) {
             let handle = pane.read(cx).focus_handle().clone();
             window.defer(cx, move |window, cx| handle.focus(window, cx));
+        } else {
+            #[cfg(feature = "exp-whiteboard")]
+            if let Some(board) = self.whiteboards.get(&id) {
+                let handle = board.view.read(cx).focus_handle(cx);
+                window.defer(cx, move |window, cx| handle.focus(window, cx));
+            }
         }
     }
 
@@ -1668,6 +1690,8 @@ impl AppView {
         crate::agent::notify::withdraw([id]);
         self.sftp_panes.remove(id);
         self.ide_panes.remove(id);
+        #[cfg(feature = "exp-whiteboard")]
+        self.drop_whiteboard(id, true);
         if self.focus_mode.as_deref() == Some(id) {
             self.focus_mode = None;
         }

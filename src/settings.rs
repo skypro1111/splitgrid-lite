@@ -335,6 +335,8 @@ impl AppView {
         let waiting = all.get("notifyOnWaiting").and_then(serde_json::Value::as_bool) != Some(false);
         let (integrations, terminal, long_running) = (on("agentIntegrations"), on("agentTerminalControl"), on("agentLongRunningInPanes"));
         let (sql, sql_write, sftp, sftp_write) = (on("agentSqlControl"), on("agentSqlWrite"), on("agentSftpControl"), on("agentSftpWrite"));
+        #[cfg(feature = "exp-whiteboard")]
+        let whiteboard = on(crate::agent::whiteboard_cmd::SETTING);
         let nested = |d: Div| div().ml(px(22.)).mt(px(14.)).child(d);
         let sound = prefs::default_sound(&all);
         let volume = prefs::default_volume(&all);
@@ -521,7 +523,18 @@ impl AppView {
                     |t, v, cx| set(t, &[("agentSftpWrite", v)], cx),
                     cx,
                 ))),
-            ))
+            ));
+        #[cfg(feature = "exp-whiteboard")]
+        let agents = agents.child(nested(toggle(
+            "whiteboard",
+            "Allow agents to draw on the whiteboard",
+            Some("Install the sg-whiteboard skill and inject SPLITGRID_WHITEBOARD_* env, letting an agent read, add, change, lay out and export the elements of its workspace's whiteboard, opening one in its zone if there is none. Off by default."),
+            integrations && whiteboard,
+            !integrations,
+            |t, v, cx| set(t, &[(crate::agent::whiteboard_cmd::SETTING, v)], cx),
+            cx,
+        )));
+        let agents = agents
             .child(nested(self.render_chrome(integrations, cx)))
             .when_some(self.manager.resume_command.as_ref(), |d, input| {
                 let focused = input.read(cx).focus_handle(cx).is_focused(window);

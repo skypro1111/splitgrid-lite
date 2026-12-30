@@ -562,6 +562,14 @@ impl AppView {
         .into_iter()
         .map(|(key, label, glyph, color, kind)| PickItem { key: key.into(), label: label.into(), glyph: glyph.into(), color, pick: Pick::Kind(kind) })
         .collect();
+        #[cfg(feature = "exp-whiteboard")]
+        items.push(PickItem {
+            key: "whiteboard".into(),
+            label: "Whiteboard".into(),
+            glyph: "✎".into(),
+            color: ACCENT_AMBER,
+            pick: Pick::Kind(ContentType::Whiteboard),
+        });
         if let Some(registry) = crate::plugin::registry(cx) {
             items.extend(registry.enabled_plugins().map(|m| PickItem {
                 key: format!("plugin-{}", m.id).into(),

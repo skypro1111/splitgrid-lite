@@ -28,6 +28,7 @@ fn summary(name: &str) -> &'static str {
         "sg-sql" => "Query the workspace's saved database connections through the SQL pane: schema, queries, EXPLAIN, export. Read-only unless writes are allowed in General.",
         "sg-sftp" => "Move files to and from the workspace's remote hosts with the saved SSH credentials. Read-only unless uploads are allowed in General.",
         "sg-history" => "Search earlier Claude Code sessions of the workspace: past decisions, and which session changed a file or line.",
+        "sg-whiteboard" => "Draw diagrams, plans and flowcharts on the workspace's whiteboard in one call, read what is on it, lay it out and export it as a picture.",
         _ => "",
     }
 }

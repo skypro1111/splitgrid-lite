@@ -48,6 +48,8 @@ mod ui;
 mod updater;
 #[cfg(feature = "ui-agent")]
 mod ui_agent_host;
+#[cfg(feature = "exp-whiteboard")]
+mod whiteboard;
 mod window_state;
 mod windows;
 
@@ -163,6 +165,8 @@ fn main() {
         code::bind_keys(cx);
         query::bind_keys(cx);
         browser::bind_keys(cx);
+        #[cfg(feature = "exp-whiteboard")]
+        whiteboard::bind_keys(cx);
         // The focus-mode shortcut the user picked (Settings → Shortcuts), over the default.
         app_settings::apply_focus_hotkey(&store.app_settings(), cx);
         // sg-browser's console/network hooks: before any pane exists, so every page gets them.
