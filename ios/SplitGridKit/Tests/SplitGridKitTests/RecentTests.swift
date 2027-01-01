@@ -30,6 +30,26 @@ import Testing
         let p = producer { p in p.sessions = [sess("x") { $0.parentId = "nope"; $0.state = "done" }] }
         #expect(recentSessions(["d:e": p]).map(\.session.id) == ["x"])
     }
+
+    @Test func recentWorkspacesOrdersByActivityAndIncludesActiveOrBrowserWorkspaces() {
+        let p = producer { p in
+            p.workspaces = [
+                Workspace(id: "w-idle", name: "Idle", panes: [], active: false),
+                Workspace(id: "w-browser", name: "Web", panes: [], browserPanes: [BrowserPane(id: "b1", title: "App", url: "http://localhost:3000")], active: true),
+                Workspace(id: "w-old", name: "Old", panes: [], active: false),
+                Workspace(id: "w-hot", name: "Hot", panes: [], sshPanes: [SshPane(id: "s1", title: "prod")], active: false),
+            ]
+            p.sessions = [
+                sess("a1") { $0.workspaceId = "w-old"; $0.updatedAt = 100; $0.state = "done" },
+                sess("a2") { $0.workspaceId = "w-hot"; $0.updatedAt = 500; $0.state = "waiting" },
+                sess("a3") { $0.workspaceId = "w-hot"; $0.parentId = "a2"; $0.updatedAt = 900; $0.state = "working" },
+            ]
+        }
+        let list = recentWorkspaces(["d:e": p])
+        #expect(list.map(\.workspaceId) == ["w-hot", "w-old", "w-browser"])
+        #expect(list[0].sessionCount == 1 && list[0].waiting == 1 && list[0].sshCount == 1 && list[0].updatedAt == 500)
+        #expect(list[2].browserCount == 1 && list[2].active && list[2].updatedAt == nil)
+    }
 }
 
 @Suite struct SentPromptTests {

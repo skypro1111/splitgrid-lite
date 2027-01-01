@@ -210,10 +210,13 @@ private fun MainShell(viewModel: AppViewModel) {
                         uiState = uiState,
                         isMuted = { pid, s -> viewModel.isSessionEffectivelyMuted(pid, s) },
                         isMutedDirectly = { pid, sid -> viewModel.isSessionMutedDirectly(pid, sid) },
+                        isWorkspaceMuted = { pid, wid -> viewModel.isWorkspaceMuted(pid, wid) },
                         onToggleSessionMute = { pid, sid -> viewModel.toggleSessionMute(pid, sid) },
+                        onToggleWorkspaceMute = { pid, wid -> viewModel.toggleWorkspaceMute(pid, wid) },
                         onSetMutedAll = { muted -> viewModel.setMutedAll(muted) },
                         onDismissOutdated = { viewModel.dismissOutdatedBanner() },
                         onOpenSession = { pid, sid -> navController.navigate(Routes.chat(pid, sid)) },
+                        onOpenWorkspace = { pid, wid -> navController.navigate(Routes.workspace(pid, wid)) },
                     )
                 }
 

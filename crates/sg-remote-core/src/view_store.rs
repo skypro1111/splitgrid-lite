@@ -11,7 +11,7 @@ use crate::protocol::{
     BrowserFrame, BrowserPane, CmdAction, CmdData, FwdMsg, Item, ProducerState, Resumable, Session, SlashCommand, SshPane, ToViewer,
 };
 use crate::push::MuteSet;
-use crate::recent::{RecentSession, recent_sessions_ref};
+use crate::recent::{RecentSession, RecentWorkspace, recent_sessions_ref, recent_workspaces_ref};
 use crate::view_cache::{VIEW_CACHE_MAX_BYTES, ViewCache};
 
 pub const WORKSPACE_OTHER_ID: &str = "\0other";
@@ -908,6 +908,11 @@ impl ViewStore {
     pub fn recent(&self, limit: u32) -> Vec<RecentSession> {
         let guard = self.inner.lock().expect("ViewStore mutex poisoned");
         recent_sessions_ref(&guard.state.producers, limit as usize)
+    }
+
+    pub fn recent_workspaces(&self, limit: u32) -> Vec<RecentWorkspace> {
+        let guard = self.inner.lock().expect("ViewStore mutex poisoned");
+        recent_workspaces_ref(&guard.state.producers, limit as usize)
     }
 
     pub fn producer(&self, producer_id: String) -> Option<ProducerState> {

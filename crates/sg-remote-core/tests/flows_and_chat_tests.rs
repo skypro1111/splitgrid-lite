@@ -10,9 +10,10 @@ use sg_remote_core::flows::{
     TrackedCmdPhase, session_alert, spawn_key, tracked_cmd_error_text,
 };
 use sg_remote_core::protocol::{
-    CmdAction, CmdData, DirListing, FwdMsg, Item, ItemTool, Launcher, Pane, Pending, ProducerState, Question, ToViewer, Workspace,
+    BrowserPane, CmdAction, CmdData, DirListing, FwdMsg, Item, ItemTool, Launcher, Pane, Pending, ProducerState, Question, SshPane, ToViewer,
+    Workspace,
 };
-use sg_remote_core::recent::recent_sessions;
+use sg_remote_core::recent::{recent_sessions, recent_workspaces};
 use sg_remote_core::slash::{agent_launchers, clean_agent_commands, command_agents, offers_command};
 use sg_remote_core::view_store::{CmdPhase, CmdState, ConnStatus, ViewAction, ViewState, view_reducer};
 
@@ -573,6 +574,63 @@ fn chat_rows_pending_signature_row_window_recent_and_sent_prompt() {
     assert_eq!(recent[2].workspace_name.as_deref(), Some("W"));
     assert_eq!((recent[1].env_name.as_str(), recent[1].online), ("Other", false));
     assert_eq!(recent_sessions(map, 1).len(), 1);
+
+    let ws_prod = producer_with(|p| {
+        p.workspaces = vec![
+            Workspace {
+                id: "w-idle".to_string(),
+                name: "Idle".to_string(),
+                cwd: None,
+                panes: vec![],
+                ssh_panes: vec![],
+                browser_panes: vec![],
+                active: false,
+            },
+            Workspace {
+                id: "w-browser".to_string(),
+                name: "Web".to_string(),
+                cwd: None,
+                panes: vec![],
+                ssh_panes: vec![],
+                browser_panes: vec![BrowserPane {
+                    id: "b1".to_string(),
+                    title: "App".to_string(),
+                    url: "http://localhost:3000".to_string(),
+                    loading: false,
+                    can_back: false,
+                    can_forward: false,
+                }],
+                active: true,
+            },
+            Workspace {
+                id: "w-hot".to_string(),
+                name: "Hot".to_string(),
+                cwd: None,
+                panes: vec![],
+                ssh_panes: vec![SshPane {
+                    id: "s1".to_string(),
+                    title: "prod".to_string(),
+                    address: None,
+                    connection_id: None,
+                    state: "connected".to_string(),
+                    error: None,
+                    cols: None,
+                    rows: None,
+                }],
+                browser_panes: vec![],
+                active: false,
+            },
+        ];
+        p.sessions = vec![sess_with("a2", |s| {
+            s.workspace_id = "w-hot".to_string();
+            s.updated_at = 500.0;
+            s.state = "waiting".to_string();
+        })];
+    });
+    let rws = recent_workspaces(HashMap::from([("d:e".to_string(), ws_prod)]), 20);
+    assert_eq!(rws.iter().map(|w| w.workspace_id.as_str()).collect::<Vec<_>>(), vec!["w-hot", "w-browser"]);
+    assert_eq!((rws[0].waiting, rws[0].ssh_count, rws[0].updated_at), (1, 1, Some(500.0)));
+    assert_eq!((rws[1].browser_count, rws[1].active, rws[1].updated_at), (1, true, None));
 
     // SentPrompt
     let before = vec![item(1.0), item(2.0)];

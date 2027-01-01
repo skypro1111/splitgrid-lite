@@ -53,6 +53,7 @@ import uniffi.sg_remote_core.ProducerState
 import uniffi.sg_remote_core.PushPlatform
 import uniffi.sg_remote_core.PushRoute
 import uniffi.sg_remote_core.RecentSession
+import uniffi.sg_remote_core.RecentWorkspace
 import uniffi.sg_remote_core.RelayTarget
 import uniffi.sg_remote_core.RelayUrlException
 import uniffi.sg_remote_core.SaveDebounce
@@ -122,6 +123,7 @@ data class AppUiState(
     val signingIn: Boolean = false,
     val devices: List<DeviceNode> = emptyList(),
     val recentSessions: List<RecentSession> = emptyList(),
+    val recentWorkspaces: List<RecentWorkspace> = emptyList(),
     val producers: Map<String, ProducerState> = emptyMap(),
     val outdatedProducers: List<ProducerState> = emptyList(),
     val outdatedBannerDismissed: Boolean = false,
@@ -472,6 +474,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun publishStoreSnapshot() {
         val devices = viewStore.tree()
         val recent = viewStore.recent(60u)
+        val recentWorkspaces = viewStore.recentWorkspaces(40u)
         val outdated = viewStore.outdatedProducers()
         val waiting = viewStore.waitingCount()
         val producersMap = viewStore.producers().associateBy { it.producerId }
@@ -481,6 +484,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 connStatus = status,
                 devices = devices,
                 recentSessions = recent,
+                recentWorkspaces = recentWorkspaces,
                 producers = producersMap,
                 outdatedProducers = outdated,
                 totalWaiting = waiting,
