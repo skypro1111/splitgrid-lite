@@ -8,7 +8,7 @@ use crate::flows::{
 };
 use crate::items::{BACKLOG_CAP, merge_items};
 use crate::protocol::{
-    CmdAction, CmdData, FwdMsg, Item, ProducerState, Resumable, Session, SlashCommand, SshPane, ToViewer,
+    BrowserFrame, BrowserPane, CmdAction, CmdData, FwdMsg, Item, ProducerState, Resumable, Session, SlashCommand, SshPane, ToViewer,
 };
 use crate::push::MuteSet;
 use crate::recent::{RecentSession, recent_sessions_ref};
@@ -218,7 +218,7 @@ fn apply_msg(mut s: ViewState, msg: ToViewer) -> ViewState {
             s.mark_loaded(k);
             s
         }
-        ToViewer::TermData { .. } | ToViewer::Mutes { .. } => s,
+        ToViewer::TermData { .. } | ToViewer::BrowserFrame { .. } | ToViewer::Mutes { .. } => s,
         ToViewer::Offline { producer_id } => {
             if let Some(p) = s.producers.get_mut(&producer_id) {
                 p.online = false;
@@ -271,6 +271,7 @@ fn apply_fwd(mut s: ViewState, pid: &str, msg: FwdMsg) -> ViewState {
                 files: h.files,
                 uploads: h.uploads,
                 ssh: h.ssh,
+                browser: h.browser,
                 v,
             };
             s.producers.insert(pid.to_string(), p);
@@ -489,6 +490,7 @@ pub struct WorkspaceNode {
     pub active: bool,
     pub panes: Vec<PaneNode>,
     pub ssh_panes: Vec<SshPane>,
+    pub browser_panes: Vec<BrowserPane>,
     pub waiting: i32,
     /// `false` for the synthetic `"Other"` group of sessions whose pane is not in the tree.
     pub real: bool,
@@ -658,6 +660,7 @@ pub(crate) fn build_tree_ref(producers: &HashMap<String, ProducerState>) -> Vec<
                 active: w.active,
                 panes,
                 ssh_panes: w.ssh_panes.clone(),
+                browser_panes: w.browser_panes.clone(),
                 waiting,
                 real: true,
                 session_count,
@@ -699,6 +702,7 @@ pub(crate) fn build_tree_ref(producers: &HashMap<String, ProducerState>) -> Vec<
                 active: false,
                 panes: list,
                 ssh_panes: Vec::new(),
+                browser_panes: Vec::new(),
                 waiting,
                 real: false,
                 session_count,
@@ -758,6 +762,7 @@ pub struct FrameResult {
     /// True when `alert` is present and the session is neither `watched` on the Mac nor muted.
     pub should_notify: bool,
     pub term_data: Option<TermDataEvent>,
+    pub browser_frame: Option<BrowserFrame>,
     /// Present when a `ToViewer::Mutes` frame updated the store's mute set (sync UI & persist without re-PUTting).
     pub mutes_updated: Option<MuteSet>,
     pub resets: i32,
@@ -807,6 +812,7 @@ impl ViewStore {
                 alert: None,
                 should_notify: false,
                 term_data: None,
+                browser_frame: None,
                 mutes_updated: None,
                 resets: guard.state.resets,
             };
@@ -857,6 +863,10 @@ impl ViewStore {
             }
             _ => None,
         };
+        let browser_frame = match &msg {
+            ToViewer::BrowserFrame { frame } => Some(frame.clone()),
+            _ => None,
+        };
         let next = view_reducer(std::mem::take(&mut guard.state), ViewAction::Msg { msg });
         guard.state = next;
         FrameResult {
@@ -864,6 +874,7 @@ impl ViewStore {
             alert,
             should_notify,
             term_data,
+            browser_frame,
             mutes_updated,
             resets: guard.state.resets,
         }
@@ -1008,6 +1019,17 @@ impl ViewStore {
             .producers
             .get(&producer_id)
             .map(|p| p.workspaces.iter().flat_map(|w| w.ssh_panes.iter().cloned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// All embedded browser panes advertised in the given window's workspace tree.
+    pub fn browser_panes(&self, producer_id: String) -> Vec<BrowserPane> {
+        let guard = self.inner.lock().expect("ViewStore mutex poisoned");
+        guard
+            .state
+            .producers
+            .get(&producer_id)
+            .map(|p| p.workspaces.iter().flat_map(|w| w.browser_panes.iter().cloned()).collect())
             .unwrap_or_default()
     }
 

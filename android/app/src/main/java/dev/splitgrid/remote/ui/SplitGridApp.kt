@@ -39,6 +39,7 @@ import dev.splitgrid.remote.state.AppViewModel
 import dev.splitgrid.remote.state.AuthPhase
 import dev.splitgrid.remote.ui.components.ConnectionBanner
 import dev.splitgrid.remote.ui.components.FilePreviewDialog
+import dev.splitgrid.remote.ui.screens.BrowserScreen
 import dev.splitgrid.remote.ui.screens.ChatScreen
 import dev.splitgrid.remote.ui.screens.HomeScreen
 import dev.splitgrid.remote.ui.screens.LoginScreen
@@ -57,6 +58,7 @@ private object Routes {
     const val WORKSPACE = "workspace/{producerId}/{workspaceId}"
     const val CHAT = "chat/{producerId}/{sessionId}"
     const val SSH = "ssh/{producerId}/{paneId}"
+    const val BROWSER = "browser/{producerId}/{paneId}"
 
     fun window(producerId: String) = "window/${Uri.encode(producerId)}"
     fun workspace(producerId: String, workspaceId: String) =
@@ -65,6 +67,8 @@ private object Routes {
         "chat/${Uri.encode(producerId)}/${Uri.encode(sessionId)}"
     fun ssh(producerId: String, paneId: String) =
         "ssh/${Uri.encode(producerId)}/${Uri.encode(paneId)}"
+    fun browser(producerId: String, paneId: String) =
+        "browser/${Uri.encode(producerId)}/${Uri.encode(paneId)}"
 }
 
 @Composable
@@ -256,6 +260,7 @@ private fun MainShell(viewModel: AppViewModel) {
                         onBack = { navController.popBackStack() },
                         onOpenSession = { pid, sid -> navController.navigate(Routes.chat(pid, sid)) },
                         onOpenSsh = { pid, paneId -> navController.navigate(Routes.ssh(pid, paneId)) },
+                        onOpenBrowser = { pid, paneId -> navController.navigate(Routes.browser(pid, paneId)) },
                     )
                 }
 
@@ -288,6 +293,24 @@ private fun MainShell(viewModel: AppViewModel) {
                     val producerId = Uri.decode(entry.arguments?.getString("producerId").orEmpty())
                     val paneId = Uri.decode(entry.arguments?.getString("paneId").orEmpty())
                     SshTerminalScreen(
+                        producerId = producerId,
+                        paneId = paneId,
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+
+                composable(
+                    route = Routes.BROWSER,
+                    arguments = listOf(
+                        navArgument("producerId") { type = NavType.StringType },
+                        navArgument("paneId") { type = NavType.StringType },
+                    ),
+                ) { entry ->
+                    val producerId = Uri.decode(entry.arguments?.getString("producerId").orEmpty())
+                    val paneId = Uri.decode(entry.arguments?.getString("paneId").orEmpty())
+                    BrowserScreen(
                         producerId = producerId,
                         paneId = paneId,
                         uiState = uiState,

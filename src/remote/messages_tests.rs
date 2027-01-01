@@ -38,9 +38,10 @@ fn hello_tree_and_session_shapes() {
                 PaneInfo { id: "c2".into(), title: "zsh".into(), session_ids: vec![] },
             ],
             ssh_panes: vec![],
+            browser_panes: vec![],
             active: false,
         },
-        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![], ssh_panes: vec![], active: true },
+        WorkspaceInfo { id: "w2".into(), name: "Empty".into(), cwd: None, panes: vec![], ssh_panes: vec![], browser_panes: vec![], active: true },
     ];
     assert_eq!(
         tree(&ws),
@@ -576,7 +577,7 @@ fn canon(p: &std::path::Path) -> String {
 
 #[test]
 fn tree_marks_only_the_active_workspace() {
-    let w = |id: &str, active| WorkspaceInfo { id: id.into(), name: id.into(), cwd: None, panes: vec![], ssh_panes: vec![], active };
+    let w = |id: &str, active| WorkspaceInfo { id: id.into(), name: id.into(), cwd: None, panes: vec![], ssh_panes: vec![], browser_panes: vec![], active };
     let t = tree(&[w("a", false), w("b", true)]);
     assert!(t["workspaces"][0].get("active").is_none(), "left out when false");
     assert_eq!(t["workspaces"][1]["active"], true);
@@ -778,11 +779,21 @@ fn ssh_hello_tree_and_commands() {
             cols: Some(120),
             rows: Some(40),
         }],
+        browser_panes: vec![BrowserPaneInfo {
+            id: "c-web".into(),
+            title: "Dashboard".into(),
+            url: "http://localhost:3000".into(),
+            loading: false,
+            can_back: true,
+            can_forward: false,
+        }],
         active: true,
     }];
     let t = tree(&ws);
     assert_eq!(t["workspaces"][0]["sshPanes"][0]["id"], "c-ssh");
     assert_eq!(t["workspaces"][0]["sshPanes"][0]["cols"], 120);
+    assert_eq!(t["workspaces"][0]["browserPanes"][0]["id"], "c-web");
+    assert_eq!(t["workspaces"][0]["browserPanes"][0]["url"], "http://localhost:3000");
 
     let spawn = parse_cmd_in(&json!({ "id": "1", "sessionId": "", "action": "spawnSsh", "workspaceId": "w1", "connectionId": "conn-1" }), std::path::Path::new("/h")).unwrap();
     assert_eq!(spawn.action, Action::SpawnSsh { workspace_id: "w1".into(), connection_id: "conn-1".into() });

@@ -72,6 +72,9 @@ import dev.splitgrid.remote.ui.theme.MonoFontFamily
 import dev.splitgrid.remote.ui.theme.SgColors
 import uniffi.sg_remote_core.CmdBody
 import uniffi.sg_remote_core.CmdData
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.CircularProgressIndicator
+import uniffi.sg_remote_core.BrowserPane
 import uniffi.sg_remote_core.Launcher
 import uniffi.sg_remote_core.PaneNode
 import uniffi.sg_remote_core.Session
@@ -99,6 +102,7 @@ fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenSession: (producerId: String, sessionId: String) -> Unit,
     onOpenSsh: (producerId: String, paneId: String) -> Unit,
+    onOpenBrowser: (producerId: String, paneId: String) -> Unit,
 ) {
     val env = viewModel.envNode(producerId)
     val workspace = env?.workspaces?.firstOrNull { it.id == workspaceId }
@@ -285,12 +289,12 @@ fun WorkspaceScreen(
                 }
             }
 
-            if (workspace.panes.isEmpty() && workspace.sshPanes.isEmpty()) {
+            if (workspace.panes.isEmpty() && workspace.sshPanes.isEmpty() && workspace.browserPanes.isEmpty()) {
                 item(key = "empty_panes") {
                     EmptyStateView(
                         title = "No sessions yet",
                         description = if (launchers.isEmpty() && sshConnections.isEmpty()) {
-                            "No agent sessions or SSH panes in this workspace."
+                            "No agent sessions, browsers, or SSH panes in this workspace."
                         } else {
                             "Tap + to start an AI agent or open an SSH terminal."
                         },
@@ -308,6 +312,25 @@ fun WorkspaceScreen(
                     onToggleSessionMute = { sid -> viewModel.toggleSessionMute(producerId, sid) },
                     onOpenSession = { sid -> onOpenSession(producerId, sid) },
                 )
+            }
+
+            if (workspace.browserPanes.isNotEmpty()) {
+                item(key = "browser_header") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 4.dp, start = 4.dp),
+                    ) {
+                        Icon(Icons.Default.Public, contentDescription = null, tint = SgColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        Text("Browsers", style = MaterialTheme.typography.titleSmall, color = SgColors.TextSecondary)
+                    }
+                }
+                items(items = workspace.browserPanes, key = { "browser_${it.id}" }) { browserPane ->
+                    BrowserPaneCard(
+                        pane = browserPane,
+                        onClick = { onOpenBrowser(producerId, browserPane.id) },
+                    )
+                }
             }
 
             if (workspace.sshPanes.isNotEmpty()) {
@@ -767,6 +790,61 @@ private fun SshPaneCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserPaneCard(
+    pane: BrowserPane,
+    onClick: () -> Unit,
+) {
+    val cleanUrl = pane.url.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+    val title = pane.title.ifBlank { cleanUrl.ifBlank { "Browser" } }
+
+    Surface(
+        color = SgColors.Surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (pane.loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = SgColors.Accent,
+                )
+            } else {
+                Icon(Icons.Default.Public, contentDescription = null, tint = SgColors.Accent, modifier = Modifier.size(18.dp))
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (cleanUrl.isNotBlank()) {
+                    Text(
+                        text = cleanUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = MonoFontFamily,
+                        color = SgColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

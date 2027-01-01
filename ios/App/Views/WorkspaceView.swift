@@ -39,14 +39,25 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            if w.panes.isEmpty && w.sshPanes.isEmpty {
+            if w.panes.isEmpty && w.sshPanes.isEmpty && w.browserPanes.isEmpty {
                 Section {
-                    Text(launchers.isEmpty && sshConns.isEmpty ? "No agent sessions or SSH" : "No sessions yet. Start an agent or SSH with +.")
+                    Text(launchers.isEmpty && sshConns.isEmpty ? "No agent sessions, browsers, or SSH" : "No sessions yet. Start an agent or SSH with +.")
                         .foregroundStyle(.secondary)
                 }
             }
             ForEach(w.panes) { pane in
                 PaneSection(producerId: producerId, pane: pane, now: model.now.timeIntervalSince1970 * 1000)
+            }
+            if !w.browserPanes.isEmpty {
+                Section {
+                    ForEach(w.browserPanes) { browser in
+                        NavigationLink(value: Route.browser(producerId: producerId, paneId: browser.id)) {
+                            BrowserPaneRow(pane: browser)
+                        }
+                    }
+                } header: {
+                    Label("Browsers", systemImage: "globe")
+                }
             }
             if !w.sshPanes.isEmpty {
                 Section {
@@ -305,5 +316,47 @@ struct SshPaneRow: View {
         parts.append(pane.state)
         if pane.state == "failed", let err = pane.error, !err.isEmpty { parts.append(err) }
         return parts.joined(separator: " · ")
+    }
+}
+
+struct BrowserPaneRow: View {
+    let pane: BrowserPane
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if pane.loading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 14, height: 14)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            } else {
+                Image(systemName: "globe")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 14)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pane.title.isEmpty ? (displayUrl.isEmpty ? "Browser" : displayUrl) : pane.title)
+                    .font(.body)
+                    .lineLimit(1)
+                if !displayUrl.isEmpty {
+                    Text(displayUrl)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 4)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var displayUrl: String {
+        let trimmed = pane.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("https://") { return String(trimmed.dropFirst(8)) }
+        if trimmed.hasPrefix("http://") { return String(trimmed.dropFirst(7)) }
+        return trimmed
     }
 }

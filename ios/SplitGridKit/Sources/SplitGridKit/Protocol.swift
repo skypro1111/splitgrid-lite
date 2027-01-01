@@ -92,25 +92,73 @@ public struct SshConnection: Sendable, Equatable, Codable, Identifiable {
     }
 }
 
+public struct BrowserPane: Sendable, Equatable, Codable, Identifiable {
+    public var id: String
+    public var title: String
+    public var url: String
+    public var loading: Bool
+    public var canBack: Bool
+    public var canForward: Bool
+
+    public init(
+        id: String, title: String, url: String = "", loading: Bool = false,
+        canBack: Bool = false, canForward: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.url = url
+        self.loading = loading
+        self.canBack = canBack
+        self.canForward = canForward
+    }
+
+    enum CodingKeys: String, CodingKey { case id, title, url, loading, canBack, canForward }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = c.lenient(String.self, .title) ?? ""
+        url = c.lenient(String.self, .url) ?? ""
+        loading = c.lenient(Bool.self, .loading) == true
+        canBack = c.lenient(Bool.self, .canBack) == true
+        canForward = c.lenient(Bool.self, .canForward) == true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(url, forKey: .url)
+        if loading { try c.encode(true, forKey: .loading) }
+        if canBack { try c.encode(true, forKey: .canBack) }
+        if canForward { try c.encode(true, forKey: .canForward) }
+    }
+}
+
 public struct Workspace: Sendable, Equatable, Codable, Identifiable {
     public var id: String
     public var name: String
     public var cwd: String?
     public var panes: [Pane]
     public var sshPanes: [SshPane]
+    public var browserPanes: [BrowserPane]
     /// The one the window shows. Anything but `true` reads as absent.
     public var active: Bool
 
-    public init(id: String, name: String, cwd: String? = nil, panes: [Pane], sshPanes: [SshPane] = [], active: Bool = false) {
+    public init(
+        id: String, name: String, cwd: String? = nil, panes: [Pane], sshPanes: [SshPane] = [],
+        browserPanes: [BrowserPane] = [], active: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.cwd = cwd
         self.panes = panes
         self.sshPanes = sshPanes
+        self.browserPanes = browserPanes
         self.active = active
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, cwd, panes, sshPanes, active }
+    enum CodingKeys: String, CodingKey { case id, name, cwd, panes, sshPanes, browserPanes, active }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -119,6 +167,7 @@ public struct Workspace: Sendable, Equatable, Codable, Identifiable {
         cwd = c.lenient(String.self, .cwd)
         panes = c.lossyList(Pane.self, .panes)
         sshPanes = c.lossyList(SshPane.self, .sshPanes)
+        browserPanes = c.lossyList(BrowserPane.self, .browserPanes)
         active = c.lenient(Bool.self, .active) == true
     }
 
@@ -129,6 +178,7 @@ public struct Workspace: Sendable, Equatable, Codable, Identifiable {
         try c.encodeIfPresent(cwd, forKey: .cwd)
         try c.encode(panes, forKey: .panes)
         if !sshPanes.isEmpty { try c.encode(sshPanes, forKey: .sshPanes) }
+        if !browserPanes.isEmpty { try c.encode(browserPanes, forKey: .browserPanes) }
         if active { try c.encode(true, forKey: .active) }
     }
 }
@@ -552,12 +602,14 @@ public struct Hello: Sendable, Equatable {
     public var uploads: Bool
     /// The window streams interactive SSH terminal panes.
     public var ssh: Bool
+    /// The window mirrors embedded browser panes.
+    public var browser: Bool
     /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when absent.
     public var v: Int?
 
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, control: Bool, launchers: [Launcher]? = nil,
-        sshConnections: [SshConnection]? = nil, files: Bool = false, uploads: Bool = false, ssh: Bool = false, v: Int? = nil
+        sshConnections: [SshConnection]? = nil, files: Bool = false, uploads: Bool = false, ssh: Bool = false, browser: Bool = false, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -570,6 +622,7 @@ public struct Hello: Sendable, Equatable {
         self.files = files
         self.uploads = uploads
         self.ssh = ssh
+        self.browser = browser
         self.v = v
     }
 }
@@ -613,6 +666,8 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public var uploads: Bool = false
     /// The window streams interactive SSH terminal panes.
     public var ssh: Bool = false
+    /// The window mirrors embedded browser panes.
+    public var browser: Bool = false
     /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); nil when unknown (older relay).
     public var v: Int?
     public var id: String { producerId }
@@ -626,7 +681,7 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
     public init(
         producerId: String, deviceId: String, deviceName: String, envId: String, envName: String, online: Bool = true, control: Bool = true,
         workspaces: [Workspace] = [], sessions: [Session] = [], launchers: [Launcher]? = nil, sshConnections: [SshConnection]? = nil,
-        commands: [String: [SlashCommand]]? = nil, resumable: [String: [Resumable]]? = nil, ssh: Bool = false, v: Int? = nil
+        commands: [String: [SlashCommand]]? = nil, resumable: [String: [Resumable]]? = nil, ssh: Bool = false, browser: Bool = false, v: Int? = nil
     ) {
         self.producerId = producerId
         self.deviceId = deviceId
@@ -642,11 +697,12 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         self.commands = commands
         self.resumable = resumable
         self.ssh = ssh
+        self.browser = browser
         self.v = v
     }
 
     enum CodingKeys: String, CodingKey {
-        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, sshConnections, commands, resumable, files, uploads, ssh, v
+        case producerId, deviceId, deviceName, envId, envName, online, control, workspaces, sessions, launchers, sshConnections, commands, resumable, files, uploads, ssh, browser, v
     }
 
     public init(from decoder: Decoder) throws {
@@ -667,6 +723,7 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         files = c.lenient(Bool.self, .files) == true
         uploads = c.lenient(Bool.self, .uploads) == true
         ssh = c.lenient(Bool.self, .ssh) == true
+        browser = c.lenient(Bool.self, .browser) == true
         v = c.lenient(Int.self, .v)
     }
 
@@ -689,7 +746,91 @@ public struct ProducerState: Sendable, Equatable, Codable, Identifiable {
         if files { try c.encode(true, forKey: .files) }
         if uploads { try c.encode(true, forKey: .uploads) }
         if ssh { try c.encode(true, forKey: .ssh) }
+        if browser { try c.encode(true, forKey: .browser) }
         try c.encodeIfPresent(v, forKey: .v)
+    }
+}
+
+/// One mirrored screenshot frame from an embedded browser pane.
+public struct BrowserFrame: Sendable, Equatable {
+    public var producerId: String
+    public var paneId: String
+    public var url: String
+    public var title: String
+    public var loading: Bool
+    public var canBack: Bool
+    public var canForward: Bool
+    public var viewportWidth: Double?
+    public var viewportHeight: Double?
+    public var imageWidth: Int
+    public var imageHeight: Int
+    public var mime: String
+    public var data: Data
+
+    public init(
+        producerId: String, paneId: String, url: String, title: String, loading: Bool = false,
+        canBack: Bool = false, canForward: Bool = false, viewportWidth: Double? = nil, viewportHeight: Double? = nil,
+        imageWidth: Int, imageHeight: Int, mime: String = "image/jpeg", data: Data
+    ) {
+        self.producerId = producerId
+        self.paneId = paneId
+        self.url = url
+        self.title = title
+        self.loading = loading
+        self.canBack = canBack
+        self.canForward = canForward
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.mime = mime
+        self.data = data
+    }
+}
+
+/// Interactive action sent to a mirrored browser pane.
+public enum BrowserAction: Sendable, Equatable {
+    case click(x: Double, y: Double)
+    case scroll(x: Double, y: Double, dx: Double, dy: Double)
+    case type(text: String)
+    case key(key: String)
+    case navigate(url: String)
+    case back
+    case forward
+    case reload
+}
+
+extension BrowserAction: Encodable {
+    enum CodingKeys: String, CodingKey { case kind, x, y, dx, dy, text, key, url }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .click(let x, let y):
+            try c.encode("click", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+        case .scroll(let x, let y, let dx, let dy):
+            try c.encode("scroll", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(dx, forKey: .dx)
+            try c.encode(dy, forKey: .dy)
+        case .type(let text):
+            try c.encode("type", forKey: .kind)
+            try c.encode(text, forKey: .text)
+        case .key(let key):
+            try c.encode("key", forKey: .kind)
+            try c.encode(key, forKey: .key)
+        case .navigate(let url):
+            try c.encode("navigate", forKey: .kind)
+            try c.encode(url, forKey: .url)
+        case .back:
+            try c.encode("back", forKey: .kind)
+        case .forward:
+            try c.encode("forward", forKey: .kind)
+        case .reload:
+            try c.encode("reload", forKey: .kind)
+        }
     }
 }
 
@@ -700,6 +841,8 @@ public enum ToViewer: Sendable, Equatable {
     case backlog(producerId: String, sessionId: String, items: [Item], append: Bool)
     /// Raw VT bytes from an interactive SSH pane (`reset`: initial snapshot on `termOpen`).
     case termData(producerId: String, paneId: String, data: Data, reset: Bool, cols: Int?, rows: Int?)
+    /// One mirrored JPEG/PNG screenshot frame from an embedded browser pane.
+    case browserFrame(BrowserFrame)
     case fwd(producerId: String, msg: FwdMsg)
     case offline(producerId: String)
     case removed(producerId: String)
@@ -710,7 +853,8 @@ public enum ToViewer: Sendable, Equatable {
 extension ToViewer {
     private enum K: String, CodingKey {
         case t, producers, producerId, sessionId, paneId, items, append, msg, id, ok, error, data, cols, rows
-        case v, deviceId, deviceName, envId, envName, control, launchers, sshConnections, workspaces, session, reset, commands, resumable, files, uploads, ssh
+        case v, deviceId, deviceName, envId, envName, control, launchers, sshConnections, workspaces, session, reset, commands, resumable, files, uploads, ssh, browser
+        case url, title, loading, canBack, canForward, viewportWidth, viewportHeight, imageWidth, imageHeight, mime
     }
 
     /// One frame from the relay; nil for an unknown `t`, an unknown forwarded message or a malformed frame.
@@ -739,6 +883,32 @@ extension ToViewer {
                     value = .termData(
                         producerId: pid, paneId: pane, data: raw, reset: c.lenient(Bool.self, .reset) == true,
                         cols: c.lenient(Int.self, .cols), rows: c.lenient(Int.self, .rows))
+                } else {
+                    value = nil
+                }
+            case "browserFrame":
+                let pid = try c.decode(String.self, forKey: .producerId)
+                let pane = try c.decode(String.self, forKey: .paneId)
+                let b64 = try c.decode(String.self, forKey: .data)
+                let iw = try c.decode(Int.self, forKey: .imageWidth)
+                let ih = try c.decode(Int.self, forKey: .imageHeight)
+                if let raw = Data(base64Encoded: b64), iw > 0, ih > 0 {
+                    value = .browserFrame(
+                        BrowserFrame(
+                            producerId: pid,
+                            paneId: pane,
+                            url: c.lenient(String.self, .url) ?? "",
+                            title: c.lenient(String.self, .title) ?? "",
+                            loading: c.lenient(Bool.self, .loading) == true,
+                            canBack: c.lenient(Bool.self, .canBack) == true,
+                            canForward: c.lenient(Bool.self, .canForward) == true,
+                            viewportWidth: c.lenient(Double.self, .viewportWidth),
+                            viewportHeight: c.lenient(Double.self, .viewportHeight),
+                            imageWidth: iw,
+                            imageHeight: ih,
+                            mime: c.lenient(String.self, .mime) ?? "image/jpeg",
+                            data: raw
+                        ))
                 } else {
                     value = nil
                 }
@@ -776,7 +946,7 @@ extension ToViewer {
                         launchers: c.strictListOrNil(Launcher.self, .launchers),
                         sshConnections: c.lenient([Lossy<SshConnection>].self, .sshConnections).map { $0.compactMap(\.value) },
                         files: c.lenient(Bool.self, .files) == true, uploads: c.lenient(Bool.self, .uploads) == true,
-                        ssh: c.lenient(Bool.self, .ssh) == true, v: c.lenient(Int.self, .v)))
+                        ssh: c.lenient(Bool.self, .ssh) == true, browser: c.lenient(Bool.self, .browser) == true, v: c.lenient(Int.self, .v)))
             case "tree":
                 msg = .tree(c.lossyList(Workspace.self, .workspaces))
             case "session":
@@ -870,6 +1040,9 @@ public enum ViewerMsg: Sendable, Equatable {
     case termClose(producerId: String, paneId: String)
     case termInput(producerId: String, paneId: String, data: Data)
     case termResize(producerId: String, paneId: String, cols: Int, rows: Int)
+    case browserOpen(producerId: String, paneId: String, maxWidth: Int?)
+    case browserClose(producerId: String, paneId: String)
+    case browserAction(producerId: String, paneId: String, action: BrowserAction)
     case cmd(id: String, producerId: String, sessionId: String, body: CmdBody)
     /// Whether the app is in front: the relay holds pushes back while it is (PROTOCOL.md, "Push").
     case focus(active: Bool)
@@ -879,13 +1052,25 @@ public enum ViewerMsg: Sendable, Equatable {
         .cmd(id: id, producerId: producerId, sessionId: body.isSessionCommand ? (sessionId ?? "") : "", body: body)
     }
 
+    private enum WireAction: Encodable {
+        case cmd(CmdAction)
+        case browser(BrowserAction)
+
+        func encode(to encoder: Encoder) throws {
+            switch self {
+            case .cmd(let a): try a.encode(to: encoder)
+            case .browser(let b): try b.encode(to: encoder)
+            }
+        }
+    }
+
     private struct Wire: Encodable {
         var t: String
         var id: String?
         var producerId: String?
         var sessionId: String?
         var active: Bool?
-        var action: CmdAction?
+        var action: WireAction?
         var text: String?
         var key: String?
         var option: Int?
@@ -900,6 +1085,7 @@ public enum ViewerMsg: Sendable, Equatable {
         var data: String?
         var cols: Int?
         var rows: Int?
+        var maxWidth: Int?
     }
 
     public func encoded() -> Data {
@@ -915,10 +1101,16 @@ public enum ViewerMsg: Sendable, Equatable {
             wire = Wire(t: "termInput", producerId: pid, paneId: pane, data: data.base64EncodedString())
         case .termResize(let pid, let pane, let cols, let rows):
             wire = Wire(t: "termResize", producerId: pid, paneId: pane, cols: cols, rows: rows)
+        case .browserOpen(let pid, let pane, let maxWidth):
+            wire = Wire(t: "browserOpen", producerId: pid, paneId: pane, maxWidth: maxWidth)
+        case .browserClose(let pid, let pane):
+            wire = Wire(t: "browserClose", producerId: pid, paneId: pane)
+        case .browserAction(let pid, let pane, let action):
+            wire = Wire(t: "browserAction", producerId: pid, action: .browser(action), paneId: pane)
         case .focus(let active):
             wire = Wire(t: "focus", active: active)
         case .cmd(let id, let pid, let sid, let body):
-            var w = Wire(t: "cmd", id: id, producerId: pid, sessionId: sid, action: body.action)
+            var w = Wire(t: "cmd", id: id, producerId: pid, sessionId: sid, action: .cmd(body.action))
             switch body {
             case .prompt(let text): w.text = text
             case .interrupt: break

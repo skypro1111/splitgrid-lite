@@ -42,6 +42,8 @@ val fixUniffiShadowedTypes = tasks.register("fixUniffiShadowedTypes") {
             "val `hello`: Hello) : FwdMsg()" to "val `hello`: uniffi.sg_remote_core.Hello) : FwdMsg()",
             "val `session`: Session) : FwdMsg()" to "val `session`: uniffi.sg_remote_core.Session) : FwdMsg()",
             "val `questions`: List<Question>) : Pending()" to "val `questions`: List<uniffi.sg_remote_core.Question>) : Pending()",
+            "val `frame`: BrowserFrame) : ToViewer()" to "val `frame`: uniffi.sg_remote_core.BrowserFrame) : ToViewer()",
+            "val `action`: BrowserAction) : ViewerMsg()" to "val `action`: uniffi.sg_remote_core.BrowserAction) : ViewerMsg()",
         )
         var changed = false
         for ((from, to) in replacements) {

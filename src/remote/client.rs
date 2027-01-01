@@ -82,6 +82,8 @@ pub enum ToProducer {
     TermAttach { pane_id: String, viewer_id: String, tap: Arc<SshTap>, cols: u16, rows: u16 },
     /// No viewer has `pane_id` open any more: detach its raw output tap.
     TermDetach { pane_id: String },
+    /// A JPEG frame of a mirrored browser pane (`browserFrame`), forwarded while viewers are present.
+    BrowserFrame(Value),
     CmdResult(Value),
 }
 
@@ -285,6 +287,7 @@ impl Producer {
     }
 
     fn detach_all_terms(&mut self) {
+        let _ = self.events.unbounded_send(Event::Browser { env: self.env.clone(), req: messages::BrowserReq::ResetAll });
         if self.term_subs.is_empty() {
             return;
         }
@@ -485,6 +488,7 @@ impl Producer {
                 }
                 Vec::new()
             }
+            ToProducer::BrowserFrame(v) => (self.viewers > 0).then_some(v).into_iter().collect(),
             ToProducer::CmdResult(v) => vec![v],
         }
     }
@@ -1068,6 +1072,36 @@ impl Producer {
                 }
                 Vec::new()
             }
+            Some("browserOpen") => {
+                if let (Some(viewer_id), Some(pane_id)) = (s("viewerId"), s("paneId")) {
+                    let max_width = v.get("maxWidth").and_then(Value::as_u64).filter(|w| (240..=2048).contains(w)).map(|w| w as u32);
+                    let _ = self.events.unbounded_send(Event::Browser {
+                        env: self.env.clone(),
+                        req: messages::BrowserReq::Open { viewer_id: viewer_id.to_owned(), pane_id: pane_id.to_owned(), max_width },
+                    });
+                }
+                Vec::new()
+            }
+            Some("browserClose") => {
+                if let (Some(viewer_id), Some(pane_id)) = (s("viewerId"), s("paneId")) {
+                    let _ = self.events.unbounded_send(Event::Browser {
+                        env: self.env.clone(),
+                        req: messages::BrowserReq::Close { viewer_id: viewer_id.to_owned(), pane_id: pane_id.to_owned() },
+                    });
+                }
+                Vec::new()
+            }
+            Some("browserAction") => {
+                if let (Some(pane_id), Some(act)) = (s("paneId"), v.get("action"))
+                    && let Some(action) = parse_browser_action(act)
+                {
+                    let _ = self.events.unbounded_send(Event::Browser {
+                        env: self.env.clone(),
+                        req: messages::BrowserReq::Action { pane_id: pane_id.to_owned(), action },
+                    });
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -1123,6 +1157,38 @@ impl Producer {
             Err((Some(id), why)) => Some(messages::cmd_result(&id, Err(why))),
             Err((None, _)) => None,
         }
+    }
+}
+
+fn parse_browser_action(v: &Value) -> Option<messages::BrowserAction> {
+    let kind = v.get("kind").and_then(Value::as_str)?;
+    let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+    match kind {
+        "click" => {
+            let (x, y) = (num("x")?, num("y")?);
+            ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some(messages::BrowserAction::Click { x, y })
+        }
+        "scroll" => {
+            let (x, y, dx, dy) = (num("x")?, num("y")?, num("dx")?, num("dy")?);
+            ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) && dx.abs() <= 10_000.0 && dy.abs() <= 10_000.0)
+                .then_some(messages::BrowserAction::Scroll { x, y, dx, dy })
+        }
+        "type" => {
+            let text = v.get("text").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 4096)?;
+            Some(messages::BrowserAction::Type { text: text.to_owned() })
+        }
+        "key" => {
+            let key = v.get("key").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64)?;
+            Some(messages::BrowserAction::Key { key: key.to_owned() })
+        }
+        "navigate" => {
+            let url = v.get("url").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 4096)?;
+            Some(messages::BrowserAction::Navigate { url: url.to_owned() })
+        }
+        "back" => Some(messages::BrowserAction::Back),
+        "forward" => Some(messages::BrowserAction::Forward),
+        "reload" => Some(messages::BrowserAction::Reload),
+        _ => None,
     }
 }
 

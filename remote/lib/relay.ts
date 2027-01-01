@@ -256,8 +256,11 @@ export class ViewerLink {
   readonly cmdTimes: number[] = [];
   readonly listDirTimes: number[] = [];
   readonly termInputTimes: number[] = [];
+  readonly browserActionTimes: number[] = [];
   /** SSH panes this viewer currently has open (`producerId\npaneId`). */
   readonly openTerms = new Set<string>();
+  /** Browser panes this viewer currently has open (`producerId\npaneId`). */
+  readonly openBrowsers = new Set<string>();
   /** Until when the app said it is in front (0: it isn't, or never said). */
   focusUntil = 0;
   /** When it opened sessions of v1 windows, for their rate limit. */
@@ -491,6 +494,8 @@ export class Relay {
         return this.backlogFrame(room, pid, msg);
       case 'termData':
         return this.termDataFrame(room, pid, msg);
+      case 'browserFrame':
+        return this.browserFrame(room, pid, msg);
       case 'alert':
         return this.maybeAlert(room, rec, msg);
       case 'muteSet':
@@ -635,6 +640,34 @@ export class Relay {
     }
   }
 
+  /** A JPEG/PNG frame of a mirrored browser pane: forwarded only to viewers that currently have it open. */
+  private browserFrame(room: Room, producerId: string, msg: import('./protocol').BrowserFrame) {
+    const key = `${producerId}\n${msg.paneId}`;
+    const out: ToViewer = {
+      t: 'browserFrame',
+      producerId,
+      paneId: msg.paneId,
+      url: msg.url,
+      title: msg.title,
+      imageWidth: msg.imageWidth,
+      imageHeight: msg.imageHeight,
+      mime: msg.mime,
+      data: msg.data,
+    };
+    if (msg.loading !== undefined) out.loading = msg.loading;
+    if (msg.canBack !== undefined) out.canBack = msg.canBack;
+    if (msg.canForward !== undefined) out.canForward = msg.canForward;
+    if (msg.viewportWidth !== undefined) out.viewportWidth = msg.viewportWidth;
+    if (msg.viewportHeight !== undefined) out.viewportHeight = msg.viewportHeight;
+    const raw = JSON.stringify(out);
+    for (const v of room.viewers) {
+      if (msg.viewerId !== undefined && v.id !== msg.viewerId) continue;
+      if (!v.openBrowsers.has(key)) continue;
+      if ((v.conn.buffered?.() ?? 0) > this.maxViewerBuffered) continue;
+      this.sendRaw(v, raw);
+    }
+  }
+
   /** A frame of the window's answer to an `open`: to the viewer that asked, re-split to the viewer's frame budget. */
   private backlogFrame(room: Room, producerId: string, msg: Backlog) {
     const o = room.opens.get(msg.id);
@@ -738,6 +771,7 @@ export class Relay {
     const termPrefix = `${producerId}\n`;
     for (const v of room.viewers) {
       for (const k of [...v.openTerms]) if (k.startsWith(termPrefix)) v.openTerms.delete(k);
+      for (const k of [...v.openBrowsers]) if (k.startsWith(termPrefix)) v.openBrowsers.delete(k);
     }
     for (const [cid, p] of room.pending) {
       if (p.producerId !== producerId) continue;
@@ -840,6 +874,34 @@ export class Relay {
       this.toProducer(rec.link, { t: 'termResize', viewerId: v.id, paneId: msg.paneId, cols: msg.cols, rows: msg.rows });
       return;
     }
+    if (msg.t === 'browserOpen') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.browser !== true) return;
+      v.openBrowsers.add(`${msg.producerId}\n${msg.paneId}`);
+      const out: RelayToProducer = { t: 'browserOpen', viewerId: v.id, paneId: msg.paneId };
+      if (msg.maxWidth !== undefined) out.maxWidth = msg.maxWidth;
+      this.toProducer(rec.link, out);
+      return;
+    }
+    if (msg.t === 'browserClose') {
+      const key = `${msg.producerId}\n${msg.paneId}`;
+      v.openBrowsers.delete(key);
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.browser !== true) return;
+      this.toProducer(rec.link, { t: 'browserClose', viewerId: v.id, paneId: msg.paneId });
+      return;
+    }
+    if (msg.t === 'browserAction') {
+      const rec = v.room.producers.get(msg.producerId);
+      if (!rec || rec.legacy || rec.hello.browser !== true || !rec.control) return;
+      if (!v.openBrowsers.has(`${msg.producerId}\n${msg.paneId}`)) return;
+      const now = this.now();
+      while (v.browserActionTimes.length && now - v.browserActionTimes[0] >= 10_000) v.browserActionTimes.shift();
+      if (v.browserActionTimes.length >= 200) return;
+      v.browserActionTimes.push(now);
+      this.toProducer(rec.link, { t: 'browserAction', viewerId: v.id, paneId: msg.paneId, action: msg.action });
+      return;
+    }
     this.viewerCmd(v, msg);
   }
 
@@ -908,7 +970,7 @@ export class Relay {
     if (msg.action === 'close') {
       // Not tied to a session: only a pane of the window's tree (agent or SSH), which Lite checks.
       const paneId = msg.paneId ?? '';
-      if (!paneId || (st && !st.workspaces.some((w) => w.panes.some((p) => p.id === paneId) || w.sshPanes?.some((p) => p.id === paneId)))) return fail('unknown_pane');
+      if (!paneId || (st && !st.workspaces.some((w) => w.panes.some((p) => p.id === paneId) || w.sshPanes?.some((p) => p.id === paneId) || w.browserPanes?.some((p) => p.id === paneId)))) return fail('unknown_pane');
       return this.forward(v, rec, msg.id, { t: 'cmd', id: relayId, sessionId: '', action: 'close', paneId });
     }
     // Workspace management and folder listing: not tied to a session either. Only the fields of the action go on;
@@ -1016,6 +1078,17 @@ export class Relay {
       }
     }
     v.openTerms.clear();
+    for (const key of v.openBrowsers) {
+      const nl = key.indexOf('\n');
+      if (nl === -1) continue;
+      const pid = key.slice(0, nl);
+      const paneId = key.slice(nl + 1);
+      const rec = room.producers.get(pid);
+      if (rec && !rec.legacy && rec.hello.browser === true) {
+        this.toProducer(rec.link, { t: 'browserClose', viewerId: v.id, paneId });
+      }
+    }
+    v.openBrowsers.clear();
     this.viewersChanged(room, false);
   }
 

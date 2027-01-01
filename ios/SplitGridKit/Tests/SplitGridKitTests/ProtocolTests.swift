@@ -175,4 +175,33 @@ import Testing
         let spawned = #"{"t":"cmdResult","id":"s1","ok":true,"data":{"paneId":"c-new"}}"#
         #expect(ToViewer.decode(spawned) == .cmdResult(id: "s1", ok: true, error: nil, data: .pane(id: "c-new")))
     }
+
+    @Test func browserFramesEncodeAndDecode() throws {
+        let open = try obj(.browserOpen(producerId: "p", paneId: "b-1", maxWidth: 960))
+        #expect(open["t"] as? String == "browserOpen" && open["paneId"] as? String == "b-1" && open["maxWidth"] as? Int == 960)
+        let close = try obj(.browserClose(producerId: "p", paneId: "b-1"))
+        #expect(close["t"] as? String == "browserClose" && close["paneId"] as? String == "b-1")
+        let click = try obj(.browserAction(producerId: "p", paneId: "b-1", action: .click(x: 0.25, y: 0.75)))
+        let clickAction = try #require(click["action"] as? [String: Any])
+        #expect(click["t"] as? String == "browserAction" && clickAction["kind"] as? String == "click" && clickAction["x"] as? Double == 0.25)
+        let nav = try obj(.browserAction(producerId: "p", paneId: "b-1", action: .navigate(url: "https://example.com")))
+        let navAction = try #require(nav["action"] as? [String: Any])
+        #expect(navAction["kind"] as? String == "navigate" && navAction["url"] as? String == "https://example.com")
+
+        let frameJson = #"{"t":"browserFrame","producerId":"d:e","paneId":"b-1","url":"https://example.com","title":"Example","loading":false,"canBack":true,"canForward":false,"viewportWidth":1200,"viewportHeight":800,"imageWidth":960,"imageHeight":640,"mime":"image/jpeg","data":"aGVsbG8="}"#
+        #expect(
+            ToViewer.decode(frameJson)
+                == .browserFrame(
+                    BrowserFrame(
+                        producerId: "d:e", paneId: "b-1", url: "https://example.com", title: "Example",
+                        loading: false, canBack: true, canForward: false, viewportWidth: 1200, viewportHeight: 800,
+                        imageWidth: 960, imageHeight: 640, mime: "image/jpeg", data: Data("hello".utf8))))
+
+        let treeJson = #"{"t":"fwd","producerId":"d:e","msg":{"t":"tree","workspaces":[{"id":"w1","name":"Main","panes":[],"browserPanes":[{"id":"b-1","title":"Docs","url":"http://localhost:3000","loading":true,"canBack":true}]}]}}"#
+        guard case .fwd("d:e", .tree(let ws))? = ToViewer.decode(treeJson) else {
+            Issue.record("expected tree with browserPanes")
+            return
+        }
+        #expect(ws.first?.browserPanes == [BrowserPane(id: "b-1", title: "Docs", url: "http://localhost:3000", loading: true, canBack: true)])
+    }
 }

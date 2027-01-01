@@ -51,7 +51,7 @@ struct WindowView: View {
         let manage = p.online && p.control
         let launchers = manage ? (p.launchers ?? []) : []
         let shown = env.workspaces.filter { w in
-            !w.panes.isEmpty || !w.sshPanes.isEmpty || (w.real && (manage || !launchers.isEmpty)) || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil
+            !w.panes.isEmpty || !w.sshPanes.isEmpty || !w.browserPanes.isEmpty || (w.real && (manage || !launchers.isEmpty)) || model.spawnStatus(producerId: producerId, workspaceId: w.id) != nil
         }
         return List {
             if !p.online || !p.control {
@@ -185,6 +185,7 @@ struct WorkspaceRow: View {
         var parts: [String] = []
         if w.sessionCount > 0 { parts.append("\(w.sessionCount) \(w.sessionCount == 1 ? "session" : "sessions")") }
         if !w.sshPanes.isEmpty { parts.append("\(w.sshPanes.count) SSH") }
+        if !w.browserPanes.isEmpty { parts.append("\(w.browserPanes.count) \(w.browserPanes.count == 1 ? "browser" : "browsers")") }
         return parts.isEmpty ? "No sessions or SSH" : parts.joined(separator: " · ")
     }
 }

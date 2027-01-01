@@ -27,6 +27,15 @@ export const SshPaneSchema = z.object({
   rows: z.number().int().min(1).max(500).optional(),
 });
 export const MAX_SSH_PANES = 200;
+export const BrowserPaneSchema = z.object({
+  id,
+  title: name,
+  url: z.string().max(4096),
+  loading: z.boolean().optional(),
+  canBack: z.boolean().optional(),
+  canForward: z.boolean().optional(),
+});
+export const MAX_BROWSER_PANES = 200;
 export const WorkspaceSchema = z.object({
   id,
   name,
@@ -34,6 +43,8 @@ export const WorkspaceSchema = z.object({
   panes: z.array(PaneSchema).max(1000),
   // Open/saved SSH terminal panes in this workspace. Lenient: malformed list dropped, not the tree.
   sshPanes: z.array(SshPaneSchema).max(MAX_SSH_PANES).optional().catch(undefined),
+  // Open browser panes in this workspace (`sg-browser` / embedded browser). Lenient: malformed list dropped, not the tree.
+  browserPanes: z.array(BrowserPaneSchema).max(MAX_BROWSER_PANES).optional().catch(undefined),
   // The one the window shows. Lenient: anything but `true` reads as absent, never drops the tree.
   active: z.literal(true).optional().catch(undefined),
 });
@@ -181,6 +192,8 @@ export const HelloSchema = z.object({
   uploads: z.literal(true).optional().catch(undefined),
   // The window streams interactive SSH terminal panes (`termOpen`/`termData`/`spawnSsh`).
   ssh: z.literal(true).optional().catch(undefined),
+  // The window streams interactive browser mirrors (`browserOpen`/`browserFrame`/`browserAction`).
+  browser: z.literal(true).optional().catch(undefined),
   // Saved SSH connections `spawnSsh` may open. An entry this relay can't take is left out, not the whole list.
   sshConnections: z
     .array(z.unknown())
@@ -291,6 +304,26 @@ export const TermDataSchema = z.object({
   rows: termRows.optional(),
   data: z.string().max(MAX_TERM_DATA_B64),
 });
+/** Largest base64 payload of a single `browserFrame` JPEG (≤525 KiB raw, comfortably under MAX_FRAME_BYTES). */
+export const MAX_BROWSER_FRAME_B64 = 720 * 1024;
+const browserDim = z.number().int().min(1).max(8192);
+const browserMaxWidth = z.number().int().min(240).max(2048);
+export const BrowserFrameSchema = z.object({
+  t: z.literal('browserFrame'),
+  paneId: id,
+  viewerId: id.optional(),
+  url: z.string().max(4096),
+  title: name,
+  loading: z.boolean().optional(),
+  canBack: z.boolean().optional(),
+  canForward: z.boolean().optional(),
+  viewportWidth: browserDim.optional(),
+  viewportHeight: browserDim.optional(),
+  imageWidth: browserDim,
+  imageHeight: browserDim,
+  mime: z.enum(['image/jpeg', 'image/png']),
+  data: z.string().min(1).max(MAX_BROWSER_FRAME_B64),
+});
 const muteId = z
   .string()
   .min(1)
@@ -330,6 +363,7 @@ const producerSchemas = {
   backlog: BacklogSchema,
   alert: AlertSchema,
   termData: TermDataSchema,
+  browserFrame: BrowserFrameSchema,
   muteSet: MuteSetSchema,
 } as const;
 
@@ -356,6 +390,36 @@ export const TermResizeSchema = z.object({
   cols: z.union([z.literal(0), termCols]),
   rows: z.union([z.literal(0), termRows]),
 }).refine((v) => (v.cols === 0) === (v.rows === 0), 'cols and rows must both be 0 or both positive');
+const unitCoord = z.number().finite().min(0).max(1);
+export const BrowserActionBodySchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('click'), x: unitCoord, y: unitCoord }),
+  z.object({
+    kind: z.literal('scroll'),
+    x: unitCoord,
+    y: unitCoord,
+    dx: z.number().finite().min(-10000).max(10000),
+    dy: z.number().finite().min(-10000).max(10000),
+  }),
+  z.object({ kind: z.literal('type'), text: z.string().min(1).max(4096) }),
+  z.object({ kind: z.literal('key'), key: z.string().min(1).max(64) }),
+  z.object({ kind: z.literal('navigate'), url: z.string().min(1).max(4096) }),
+  z.object({ kind: z.literal('back') }),
+  z.object({ kind: z.literal('forward') }),
+  z.object({ kind: z.literal('reload') }),
+]);
+export const BrowserOpenSchema = z.object({
+  t: z.literal('browserOpen'),
+  producerId: id,
+  paneId: id,
+  maxWidth: browserMaxWidth.optional(),
+});
+export const BrowserCloseSchema = z.object({ t: z.literal('browserClose'), producerId: id, paneId: id });
+export const BrowserActionSchema = z.object({
+  t: z.literal('browserAction'),
+  producerId: id,
+  paneId: id,
+  action: BrowserActionBodySchema,
+});
 export const ViewerCmdSchema = z.object({
   t: z.literal('cmd'),
   id: z.string().min(1).max(128),
@@ -434,6 +498,9 @@ const viewerSchemas = {
   termClose: TermCloseSchema,
   termInput: TermInputSchema,
   termResize: TermResizeSchema,
+  browserOpen: BrowserOpenSchema,
+  browserClose: BrowserCloseSchema,
+  browserAction: BrowserActionSchema,
   cmd: ViewerCmdSchema,
   focus: FocusSchema,
   pushRegister: PushRegisterSchema,
@@ -442,6 +509,7 @@ const viewerSchemas = {
 
 export type Pane = z.infer<typeof PaneSchema>;
 export type SshPane = z.infer<typeof SshPaneSchema>;
+export type BrowserPane = z.infer<typeof BrowserPaneSchema>;
 export type SshConnection = z.infer<typeof SshConnectionSchema>;
 export type Workspace = z.infer<typeof WorkspaceSchema>;
 export type Pending = z.infer<typeof PendingSchema>;
@@ -463,6 +531,8 @@ export type Backlog = z.infer<typeof BacklogSchema>;
 export type Alert = z.infer<typeof AlertSchema>;
 export type Control = z.infer<typeof ControlSchema>;
 export type TermData = z.infer<typeof TermDataSchema>;
+export type BrowserFrame = z.infer<typeof BrowserFrameSchema>;
+export type BrowserActionBody = z.infer<typeof BrowserActionBodySchema>;
 export type MuteSet = z.infer<typeof MuteSetSchema>;
 export type CmdResult = z.infer<typeof CmdResultSchema>;
 export type DirListing = z.infer<typeof DirListingSchema>;
@@ -481,7 +551,7 @@ export type MutesFrame = {
   workspaces: { producerId: string; workspaceId: string }[];
   sessions: { producerId: string; sessionId: string }[];
 };
-export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert | TermData | MuteSet;
+export type ProducerMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | CmdResult | Synced | Backlog | Alert | TermData | BrowserFrame | MuteSet;
 export type FwdMsg = Hello | Tree | SessionUp | Items | Commands | Gone | Control | Synced;
 /** The relay's own frames to a producer besides `cmd`. */
 export type RelayToProducer =
@@ -492,6 +562,9 @@ export type RelayToProducer =
   | { t: 'termClose'; viewerId: string; paneId: string }
   | { t: 'termInput'; paneId: string; data: string }
   | { t: 'termResize'; viewerId: string; paneId: string; cols: number; rows: number }
+  | { t: 'browserOpen'; viewerId: string; paneId: string; maxWidth?: number }
+  | { t: 'browserClose'; viewerId: string; paneId: string }
+  | { t: 'browserAction'; viewerId: string; paneId: string; action: BrowserActionBody }
   | MutesFrame;
 export type ToProducer = RelayToProducer | RelayCmd;
 export type Open = z.infer<typeof OpenSchema>;
@@ -499,12 +572,15 @@ export type TermOpen = z.infer<typeof TermOpenSchema>;
 export type TermClose = z.infer<typeof TermCloseSchema>;
 export type TermInput = z.infer<typeof TermInputSchema>;
 export type TermResize = z.infer<typeof TermResizeSchema>;
+export type BrowserOpen = z.infer<typeof BrowserOpenSchema>;
+export type BrowserClose = z.infer<typeof BrowserCloseSchema>;
+export type BrowserAction = z.infer<typeof BrowserActionSchema>;
 export type ViewerCmd = z.infer<typeof ViewerCmdSchema>;
 export type Focus = z.infer<typeof FocusSchema>;
 export type PushPlatform = z.infer<typeof PushPlatformSchema>;
 export type PushRegister = z.infer<typeof PushRegisterSchema>;
 export type PushUnregister = z.infer<typeof PushUnregisterSchema>;
-export type ViewerMsg = Open | TermOpen | TermClose | TermInput | TermResize | ViewerCmd | Focus | PushRegister | PushUnregister;
+export type ViewerMsg = Open | TermOpen | TermClose | TermInput | TermResize | BrowserOpen | BrowserClose | BrowserAction | ViewerCmd | Focus | PushRegister | PushUnregister;
 
 export type RelayCmd =
   | { t: 'cmd'; id: string; sessionId: string; action: 'prompt'; text: string }
@@ -550,12 +626,30 @@ export type ProducerState = {
   uploads?: true;
   /** The window streams interactive SSH terminal panes. */
   ssh?: true;
+  /** The window streams interactive browser mirrors. */
+  browser?: true;
 };
 
 export type ToViewer =
   | { t: 'snapshot'; producers: ProducerState[] }
   | { t: 'backlog'; producerId: string; sessionId: string; items: Item[]; append?: boolean }
   | { t: 'termData'; producerId: string; paneId: string; data: string; reset?: true; cols?: number; rows?: number }
+  | {
+      t: 'browserFrame';
+      producerId: string;
+      paneId: string;
+      url: string;
+      title: string;
+      loading?: boolean;
+      canBack?: boolean;
+      canForward?: boolean;
+      viewportWidth?: number;
+      viewportHeight?: number;
+      imageWidth: number;
+      imageHeight: number;
+      mime: 'image/jpeg' | 'image/png';
+      data: string;
+    }
   | { t: 'fwd'; producerId: string; msg: FwdMsg }
   | { t: 'offline'; producerId: string }
   // Not sent by this relay (it keeps no offline windows); older viewers still handle it.

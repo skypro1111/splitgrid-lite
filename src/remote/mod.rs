@@ -15,6 +15,7 @@
 
 pub mod alerts;
 pub mod auth;
+mod browser_mirror;
 pub mod client;
 pub mod launch;
 pub mod media;
@@ -42,7 +43,7 @@ use crate::model::store::RemoteSettings;
 use crate::secrets::SecretBox;
 use auth::AuthUser;
 use client::ToProducer;
-use messages::{Action, Cmd, PaneInfo, SessionInfo, SshConnectionInfo, SshPaneInfo, TermReq, WorkspaceInfo};
+use messages::{Action, BrowserPaneInfo, BrowserReq, Cmd, PaneInfo, SessionInfo, SshConnectionInfo, SshPaneInfo, TermReq, WorkspaceInfo};
 
 /// A container's content key: started from the web for an agent, so it closes when that agent exits.
 const CLOSE_WITH_AGENT: &str = "remoteCloseWithAgent";
@@ -81,6 +82,7 @@ pub enum Event {
     LoginFailed { env: String, error: String },
     Cmd { env: String, cmd: Cmd },
     Term { env: String, req: TermReq },
+    Browser { env: String, req: BrowserReq },
     Mutes { env: String, producer: u64, all: bool, muted_workspaces: HashSet<String> },
 }
 
@@ -94,6 +96,7 @@ impl Event {
             | Event::LoginFailed { env, .. }
             | Event::Cmd { env, .. }
             | Event::Term { env, .. }
+            | Event::Browser { env, .. }
             | Event::Mutes { env, .. } => env,
         }
     }
@@ -279,8 +282,18 @@ pub struct WindowRemote {
     device: String,
     /// Open remote SSH terminal viewers: paneId → (viewerId → requested (cols, rows) or None for Mac width).
     term_viewers: HashMap<String, HashMap<String, Option<(u16, u16)>>>,
+    /// Open remote browser mirror viewers: paneId → (viewerId → requested maxWidth).
+    browser_viewers: HashMap<String, HashMap<String, u32>>,
+    /// Panes with an in-flight browser snapshot capture (prevents overlapping captures).
+    browser_in_flight: HashSet<String>,
+    /// Last sent `(png_sha256, (url, title, loading, can_back, can_forward))` per mirrored browser pane.
+    browser_last_frame: HashMap<String, BrowserFrameFingerprint>,
+    /// Periodic browser mirror capture loop (active only while `browser_viewers` is non-empty).
+    browser_ticker: Option<gpui_kit::Task<()>>,
     running: Option<Running>,
 }
+
+type BrowserFrameFingerprint = ([u8; 32], (String, String, bool, bool, bool));
 
 impl WindowRemote {
     pub fn login_pending(&self) -> bool {
@@ -396,6 +409,7 @@ impl AppView {
         let control = self.remote.cfg.env(&self.env_id).control;
         let mut hello = messages::hello(&device, &device_name_cached(), &self.env_id, &env_name, control, &self.remote_launchers());
         messages::with_ssh(&mut hello, &self.remote_ssh_connections());
+        messages::with_browser(&mut hello);
         if self.remote.cfg.env(&self.env_id).files {
             // The phone may open the media files the agents named (super::media); the producer checks it per chunk.
             hello["files"] = true.into();
@@ -642,6 +656,41 @@ impl AppView {
                         }
                     })
                     .collect(),
+                browser_panes: ws
+                    .containers
+                    .iter()
+                    .filter(|c| c.content.kind == crate::model::workspace::ContentType::Browser)
+                    .map(|c| {
+                        let (url, title, loading, can_back, can_forward) = if let Some(entry) = self.browser_panes.get(&c.id) {
+                            let p = entry.pane.read(cx);
+                            let u = p.url();
+                            let t = p.title();
+                            let title = c
+                                .content
+                                .custom_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| (!t.is_empty()).then_some(t))
+                                .unwrap_or_else(|| if u.is_empty() { "Browser".into() } else { u.clone() });
+                            (u, title, p.is_loading(), p.can_back(), p.can_forward())
+                        } else {
+                            let u = c.content.extra_str("browserUrl").unwrap_or_default();
+                            let title = c
+                                .content
+                                .custom_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| c.content.label.as_deref().map(str::trim).filter(|n| !n.is_empty()))
+                                .unwrap_or("Browser")
+                                .to_owned();
+                            (u, title, false, false, false)
+                        };
+                        BrowserPaneInfo { id: c.id.clone(), title, url, loading, can_back, can_forward }
+                    })
+                    .collect(),
             })
             .collect()
     }
@@ -812,6 +861,7 @@ impl AppView {
             log::info!("[remote] env={}: stopped streaming", self.remote.env);
         }
         self.remote.term_viewers.clear();
+        self.remote_clear_browser_mirrors();
         self.remote.status = ConnStatus::Off;
     }
 
@@ -844,6 +894,7 @@ impl AppView {
             }
             Event::Cmd { cmd, .. } => self.remote_cmd(cmd, window, cx),
             Event::Term { req, .. } => self.remote_term(req, window, cx),
+            Event::Browser { req, .. } => self.remote_browser(req, window, cx),
             Event::Mutes { producer, all, muted_workspaces, .. } => {
                 if self.remote.running.as_ref().is_some_and(|r| r.id == producer) {
                     self.apply_remote_mutes(all, &muted_workspaces, cx);
@@ -1081,14 +1132,22 @@ impl AppView {
             return;
         }
         if let Action::Close { pane_id } = &cmd.action {
-            // Only a pane the phone is shown (an agent pane or an SSH pane), never any other of the window's.
+            // Only a pane the phone is shown (agent, SSH, or browser pane), never any other of the window's.
             let is_ssh = self.state.workspaces.iter().any(|w| w.container(pane_id).is_some_and(|c| c.content.is_ssh_terminal()));
-            let listed = (self.remote.pane_sessions.contains_key(pane_id) || is_ssh)
+            let is_browser = self
+                .state
+                .workspaces
+                .iter()
+                .any(|w| w.container(pane_id).is_some_and(|c| c.content.kind == crate::model::workspace::ContentType::Browser));
+            let listed = (self.remote.pane_sessions.contains_key(pane_id) || is_ssh || is_browser)
                 && self.state.workspaces.iter().any(|w| w.container(pane_id).is_some());
             let result = messages::gate_close(control, listed);
             if result.is_ok() {
                 log::info!("[remote] env={}: closing {pane_id}", self.env_id);
                 self.remote.term_viewers.remove(pane_id);
+                self.remote.browser_viewers.remove(pane_id);
+                self.remote.browser_last_frame.remove(pane_id);
+                self.remote.browser_in_flight.remove(pane_id);
                 let _ = tx.send(ToProducer::TermDetach { pane_id: pane_id.clone() });
                 self.close_pane(pane_id, cx);
             }

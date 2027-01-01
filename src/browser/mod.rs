@@ -271,6 +271,14 @@ impl BrowserPane {
         self.state.loading
     }
 
+    pub fn can_back(&self) -> bool {
+        self.state.can_back
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.state.can_forward
+    }
+
     /// Load what the address bar would (see `url::normalize_input`).
     pub fn navigate(&mut self, url: &str, cx: &mut Context<Self>) {
         let target = normalize_input(url);

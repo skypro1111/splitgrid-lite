@@ -3,8 +3,9 @@ mod common;
 use serde_json::Value;
 use sg_remote_core::json_util::pretty_json;
 use sg_remote_core::protocol::{
-    Answer, CmdBody, CmdData, DirListing, FwdMsg, Launcher, Pending, PermissionOption, PushPlatform, Question, QuestionOption, Session,
-    SlashCommand, ToViewer, ViewerMsg, decode_to_viewer, encode_viewer_msg, viewer_msg_command,
+    Answer, BrowserAction, BrowserFrame, BrowserPane, CmdBody, CmdData, DirListing, FwdMsg, Launcher, Pending, PermissionOption,
+    PushPlatform, Question, QuestionOption, Session, SlashCommand, ToViewer, ViewerMsg, decode_to_viewer, encode_viewer_msg,
+    viewer_msg_command,
 };
 use sg_remote_core::push::{
     MuteSet, NativePushInfo, PushRoute, SessionMute, WorkspaceMute, apns_environment, decode_push_answer, device_token_hex,
@@ -685,4 +686,85 @@ fn model_slash_helpers_and_session_model_field() {
     )
     .unwrap();
     assert_eq!(s.model.as_deref(), Some("Opus 5.5"));
+}
+
+#[test]
+fn browser_frames_encode_and_decode() {
+    let open = encode_obj(ViewerMsg::BrowserOpen {
+        producer_id: "p".to_string(),
+        pane_id: "b-1".to_string(),
+        max_width: Some(960),
+    });
+    assert_eq!(open["t"], "browserOpen");
+    assert_eq!(open["paneId"], "b-1");
+    assert_eq!(open["maxWidth"], 960);
+
+    let close = encode_obj(ViewerMsg::BrowserClose {
+        producer_id: "p".to_string(),
+        pane_id: "b-1".to_string(),
+    });
+    assert_eq!(close["t"], "browserClose");
+    assert_eq!(close["paneId"], "b-1");
+
+    let click = encode_obj(ViewerMsg::BrowserAction {
+        producer_id: "p".to_string(),
+        pane_id: "b-1".to_string(),
+        action: BrowserAction::Click { x: 0.25, y: 0.75 },
+    });
+    assert_eq!(click["t"], "browserAction");
+    assert_eq!(click["action"]["kind"], "click");
+    assert_eq!(click["action"]["x"], 0.25);
+
+    let nav = encode_obj(ViewerMsg::BrowserAction {
+        producer_id: "p".to_string(),
+        pane_id: "b-1".to_string(),
+        action: BrowserAction::Navigate {
+            url: "https://example.com".to_string(),
+        },
+    });
+    assert_eq!(nav["action"]["kind"], "navigate");
+    assert_eq!(nav["action"]["url"], "https://example.com");
+
+    let frame_json = r#"{"t":"browserFrame","producerId":"d:e","paneId":"b-1","url":"https://example.com","title":"Example","loading":false,"canBack":true,"canForward":false,"viewportWidth":1200,"viewportHeight":800,"imageWidth":960,"imageHeight":640,"mime":"image/jpeg","data":"aGVsbG8="}"#;
+    assert_eq!(
+        decode_to_viewer(frame_json.to_string()),
+        Some(ToViewer::BrowserFrame {
+            frame: BrowserFrame {
+                producer_id: "d:e".to_string(),
+                pane_id: "b-1".to_string(),
+                url: "https://example.com".to_string(),
+                title: "Example".to_string(),
+                loading: false,
+                can_back: true,
+                can_forward: false,
+                viewport_width: Some(1200.0),
+                viewport_height: Some(800.0),
+                image_width: 960,
+                image_height: 640,
+                mime: "image/jpeg".to_string(),
+                data: b"hello".to_vec(),
+            }
+        })
+    );
+
+    let tree_json = r#"{"t":"fwd","producerId":"d:e","msg":{"t":"tree","workspaces":[{"id":"w1","name":"Main","panes":[],"browserPanes":[{"id":"b-1","title":"Docs","url":"http://localhost:3000","loading":true,"canBack":true}]}]}}"#;
+    let Some(ToViewer::Fwd {
+        producer_id,
+        msg: FwdMsg::Tree { workspaces },
+    }) = decode_to_viewer(tree_json.to_string())
+    else {
+        panic!("expected tree with browserPanes");
+    };
+    assert_eq!(producer_id, "d:e");
+    assert_eq!(
+        workspaces[0].browser_panes,
+        vec![BrowserPane {
+            id: "b-1".to_string(),
+            title: "Docs".to_string(),
+            url: "http://localhost:3000".to_string(),
+            loading: true,
+            can_back: true,
+            can_forward: false,
+        }]
+    );
 }

@@ -578,6 +578,7 @@ fn tree_grouping_subagents_stability_empty_workspaces_and_other() {
                     session_ids: vec!["s1".to_string()],
                 }],
                 ssh_panes: vec![],
+                browser_panes: vec![],
                 active: true,
             },
             Workspace {
@@ -586,6 +587,7 @@ fn tree_grouping_subagents_stability_empty_workspaces_and_other() {
                 cwd: None,
                 panes: vec![],
                 ssh_panes: vec![],
+                browser_panes: vec![],
                 active: false,
             },
         ];

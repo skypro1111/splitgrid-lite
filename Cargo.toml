@@ -70,8 +70,8 @@ sg-editor = { path = "crates/sg-editor" }
 unicode-segmentation = "1"
 # The highlighter's edits are tree-sitter's own `InputEdit` (the copy gpui-component already brings).
 tree-sitter = "0.26"
-# Plugin frames become gpui RenderImages, which hold `image::Frame`s (the same 0.25 line gpui uses).
-image = { version = "0.25", default-features = false }
+# Plugin frames become gpui RenderImages, and Remote browser mirror encodes resized JPEGs from PNG snapshots.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # A plugin pane's latest frame as PNG for agents (already in the tree through `image`).
 png = "0.18"
 # Experimental whiteboard pane (`exp-whiteboard` / `nightly`, src/whiteboard/).
@@ -89,7 +89,7 @@ ui-agent = { path = "crates/ui-agent", optional = true, features = ["screenshots
 # without compiling them into Stable releases. Add individual `exp-*` features here
 # so `--features nightly` includes every active experiment.
 nightly = ["exp-whiteboard"]
-exp-whiteboard = ["dep:gpui-whiteboard", "dep:resvg", "image/png", "image/jpeg", "image/gif", "image/webp"]
+exp-whiteboard = ["dep:gpui-whiteboard", "dep:resvg", "image/gif", "image/webp"]
 ui-agent = ["dep:ui-agent", "gpui-kit/test-support"]
 
 [target.'cfg(unix)'.dependencies]

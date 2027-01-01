@@ -101,6 +101,7 @@ extension View {
                     case .workspace(let pid, let wid): WorkspaceView(producerId: pid, workspaceId: wid)
                     case .session(let sel): ChatView(sel: sel).id(sel)
                     case .ssh(let pid, let paneId): SshTerminalView(producerId: pid, paneId: paneId).id("\(pid)\n\(paneId)")
+                    case .browser(let pid, let paneId): BrowserMirrorView(producerId: pid, paneId: paneId).id("\(pid)\n\(paneId)")
                     }
                 }
                 .withConnectionBanner()

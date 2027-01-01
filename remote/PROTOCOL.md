@@ -575,6 +575,25 @@ key and/or a Firebase service account configured; without either there are no pu
   registration token) are forgotten automatically; transient errors keep the token. The text goes through Firebase
   in the clear.
 
+## Browser mirroring
+
+Lite advertises embedded browser panes (`sg-browser` / browser splits) in `tree` under each workspace's optional
+`browserPanes` list (`{ id, title, url, loading?, canBack?, canForward? }`) and sets `hello.browser: true`.
+
+- **Viewer → relay → producer:**
+  - `browserOpen`: `{ t: "browserOpen", producerId, paneId, maxWidth? }` — starts streaming mirrored JPEG frames
+    for `paneId` (downscaled to `maxWidth`, clamped to 240–1440 px).
+  - `browserClose`: `{ t: "browserClose", producerId, paneId }` — stops streaming for that viewer (also sent
+    automatically by the relay when the viewer disconnects).
+  - `browserAction`: `{ t: "browserAction", producerId, paneId, action }` (requires `control: true`; rate-limited
+    to 200 actions per 10 s per viewer) — interactive actions: `click` (`x`, `y` normalized `0..1`), `scroll`
+    (`x`, `y`, `dx`, `dy`), `type` (`text`), `key` (`key`), `navigate` (`url`), `back`, `forward`, `reload`.
+- **Producer → relay → viewer:**
+  - `browserFrame`: `{ t: "browserFrame", producerId, paneId, url, title, loading?, canBack?, canForward?, viewportWidth?, viewportHeight?, imageWidth, imageHeight, mime, data }`
+    (base64 JPEG/PNG, max 720 KiB base64). Frames are captured lazily only while at least one viewer has `paneId`
+    open, deduplicated by content hash, and forwarded only to viewers subscribed to `paneId` (skipping sockets with
+    high backpressure).
+
 ## Grouping in the UI
 
 device → env (window) → workspace → pane → sessions (newest first, older collapsed). Each group shows how many

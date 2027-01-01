@@ -139,6 +139,9 @@ public func viewReducer(_ s: ViewState, _ a: ViewAction) -> ViewState {
         case .termData:
             // Raw SSH VT bytes go directly to the open terminal view, not into ViewState.
             return s
+        case .browserFrame:
+            // Mirrored browser frames go directly to the open BrowserMirrorView, not into ViewState.
+            return s
         case .mutes:
             // Mute sync frames live in AppSettings and are applied directly by AppModel.
             return s
@@ -180,7 +183,7 @@ private func applyFwd(_ s: ViewState, _ pid: String, _ msg: FwdMsg) -> ViewState
         var p = ProducerState(
             producerId: pid, deviceId: h.deviceId, deviceName: h.deviceName, envId: h.envId, envName: h.envName, online: true,
             control: h.control, workspaces: prev?.workspaces ?? [], sessions: prev?.sessions ?? [], ssh: h.ssh,
-            v: h.v ?? (fresh ? nil : prev?.v))
+            browser: h.browser, v: h.v ?? (fresh ? nil : prev?.v))
         p.launchers = h.launchers
         p.sshConnections = h.sshConnections
         p.files = h.files
@@ -319,6 +322,8 @@ public struct WorkspaceNode: Sendable, Equatable, Identifiable {
     public var panes: [PaneNode]
     /// SSH terminal panes in this workspace.
     public var sshPanes: [SshPane]
+    /// Embedded browser panes in this workspace.
+    public var browserPanes: [BrowserPane]
     public var waiting: Int
     /// False for the "Other" group of sessions whose pane is not in the tree.
     public var real: Bool
@@ -428,7 +433,7 @@ public func buildTree(_ producers: [String: ProducerState]) -> [DeviceNode] {
             workspaces.append(
                 WorkspaceNode(
                     id: w.id, name: w.name, cwd: w.cwd, active: w.active, panes: panes, sshPanes: w.sshPanes,
-                    waiting: panes.reduce(0) { $0 + $1.waiting }, real: true))
+                    browserPanes: w.browserPanes, waiting: panes.reduce(0) { $0 + $1.waiting }, real: true))
         }
         // Sessions whose pane is not (yet) in the tree.
         let rest = stableSorted(top.filter { !placed.contains($0.id) }, by: newestFirst)
@@ -448,7 +453,7 @@ public func buildTree(_ producers: [String: ProducerState]) -> [DeviceNode] {
             workspaces.append(
                 WorkspaceNode(
                     id: WorkspaceNode.otherId, name: "Other", cwd: nil, active: false, panes: list, sshPanes: [],
-                    waiting: list.reduce(0) { $0 + $1.waiting }, real: false))
+                    browserPanes: [], waiting: list.reduce(0) { $0 + $1.waiting }, real: false))
         }
         let env = EnvNode(producer: p, workspaces: workspaces, waiting: workspaces.reduce(0) { $0 + $1.waiting }, sessionCount: top.count)
         if let i = deviceIndex[p.deviceId] {

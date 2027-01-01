@@ -1536,3 +1536,76 @@ describe('mutes synchronization', () => {
   });
 });
 
+describe('browser mirror', () => {
+  it('routes browserOpen/browserFrame/browserAction/browserClose and cleans up on viewer disconnect', () => {
+    const { relay } = setup();
+    const p = connectProducer(relay, 'user_a');
+    p.send({ ...hello(), control: true, browser: true });
+    const v1 = connectViewer(relay, 'user_a');
+    const v2 = connectViewer(relay, 'user_a');
+    p.conn.take();
+    v1.conn.take();
+    v2.conn.take();
+
+    // Viewer 1 opens browser pane b1.
+    v1.send({ t: 'browserOpen', producerId: 'dev1:env1', paneId: 'b1', maxWidth: 960 });
+    const openMsg = p.conn.take<{ t: string; viewerId: string; paneId: string; maxWidth?: number }>();
+    expect(openMsg).toHaveLength(1);
+    expect(openMsg[0]).toMatchObject({ t: 'browserOpen', paneId: 'b1', maxWidth: 960 });
+    const viewer1Id = openMsg[0].viewerId;
+
+    // Producer sends targeted frame -> only v1 gets it (v2 hasn't opened b1).
+    p.send({
+      t: 'browserFrame',
+      paneId: 'b1',
+      viewerId: viewer1Id,
+      url: 'http://localhost:3000',
+      title: 'App',
+      loading: false,
+      canBack: true,
+      canForward: false,
+      viewportWidth: 1200,
+      viewportHeight: 800,
+      imageWidth: 960,
+      imageHeight: 640,
+      mime: 'image/jpeg',
+      data: Buffer.from('fake-jpeg').toString('base64'),
+    });
+    expect(v1.conn.take()).toEqual([
+      {
+        t: 'browserFrame',
+        producerId: 'dev1:env1',
+        paneId: 'b1',
+        url: 'http://localhost:3000',
+        title: 'App',
+        loading: false,
+        canBack: true,
+        canForward: false,
+        viewportWidth: 1200,
+        viewportHeight: 800,
+        imageWidth: 960,
+        imageHeight: 640,
+        mime: 'image/jpeg',
+        data: Buffer.from('fake-jpeg').toString('base64'),
+      },
+    ]);
+    expect(v2.conn.take()).toEqual([]);
+
+    // Viewer 1 sends interactive click; viewer 2 cannot send actions without opening b1.
+    v1.send({ t: 'browserAction', producerId: 'dev1:env1', paneId: 'b1', action: { kind: 'click', x: 0.5, y: 0.25 } });
+    v2.send({ t: 'browserAction', producerId: 'dev1:env1', paneId: 'b1', action: { kind: 'reload' } });
+    expect(p.conn.take()).toEqual([{ t: 'browserAction', viewerId: viewer1Id, paneId: 'b1', action: { kind: 'click', x: 0.5, y: 0.25 } }]);
+
+    // Turning control off blocks browserAction.
+    p.send({ t: 'control', control: false });
+    v1.conn.take();
+    v1.send({ t: 'browserAction', producerId: 'dev1:env1', paneId: 'b1', action: { kind: 'reload' } });
+    expect(p.conn.take()).toEqual([]);
+
+    // Disconnecting viewer 1 sends browserClose to producer.
+    v1.link.onClose();
+    expect(p.conn.take()).toEqual([{ t: 'browserClose', viewerId: viewer1Id, paneId: 'b1' }]);
+  });
+});
+
+

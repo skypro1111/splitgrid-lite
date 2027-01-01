@@ -65,6 +65,82 @@ pub struct SshPaneInfo {
     pub rows: Option<u16>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserPaneInfo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+}
+
+/// Interactive browser action sent by a viewer for a mirrored browser pane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrowserAction {
+    Click { x: f64, y: f64 },
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 },
+    Type { text: String },
+    Key { key: String },
+    Navigate { url: String },
+    Back,
+    Forward,
+    Reload,
+}
+
+/// Interactive browser mirror control frame sent by the relay to the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrowserReq {
+    Open { viewer_id: String, pane_id: String, max_width: Option<u32> },
+    Close { viewer_id: String, pane_id: String },
+    Action { pane_id: String, action: BrowserAction },
+    /// Producer disconnected: stop all browser mirror capture loops.
+    ResetAll,
+}
+
+/// Annotate a `hello` frame with browser mirror support (`browserOpen`/`browserFrame`/`browserAction`).
+pub fn with_browser(h: &mut Value) {
+    h["browser"] = true.into();
+}
+
+/// A JPEG frame of a mirrored browser pane (`browserFrame`).
+#[allow(clippy::too_many_arguments)]
+pub fn browser_frame(
+    pane_id: &str,
+    viewer_id: Option<&str>,
+    url: &str,
+    title: &str,
+    loading: bool,
+    can_back: bool,
+    can_forward: bool,
+    viewport_width: u32,
+    viewport_height: u32,
+    image_width: u32,
+    image_height: u32,
+    jpeg_bytes: &[u8],
+) -> Value {
+    use base64::Engine as _;
+    let mut f = json!({
+        "t": "browserFrame",
+        "paneId": pane_id,
+        "url": cut(url, 4096),
+        "title": cut(title, 1024),
+        "loading": loading,
+        "canBack": can_back,
+        "canForward": can_forward,
+        "viewportWidth": viewport_width,
+        "viewportHeight": viewport_height,
+        "imageWidth": image_width,
+        "imageHeight": image_height,
+        "mime": "image/jpeg",
+        "data": base64::engine::general_purpose::STANDARD.encode(jpeg_bytes),
+    });
+    if let Some(vid) = viewer_id {
+        f["viewerId"] = vid.into();
+    }
+    f
+}
+
 /// Annotate a `hello` frame with SSH terminal support and saved connections (display info only, never credentials).
 pub fn with_ssh(h: &mut Value, conns: &[SshConnectionInfo]) {
     h["ssh"] = true.into();
@@ -133,6 +209,7 @@ pub struct WorkspaceInfo {
     pub cwd: Option<String>,
     pub panes: Vec<PaneInfo>,
     pub ssh_panes: Vec<SshPaneInfo>,
+    pub browser_panes: Vec<BrowserPaneInfo>,
     /// The one the window shows.
     pub active: bool,
 }
@@ -172,6 +249,24 @@ pub fn tree(workspaces: &[WorkspaceInfo]) -> Value {
                     })
                     .collect();
                 o["sshPanes"] = ssh.into();
+            }
+            if !w.browser_panes.is_empty() {
+                let browsers: Vec<Value> = w
+                    .browser_panes
+                    .iter()
+                    .take(200)
+                    .map(|b| {
+                        json!({
+                            "id": b.id,
+                            "title": cut(&b.title, 1024),
+                            "url": cut(&b.url, 4096),
+                            "loading": b.loading,
+                            "canBack": b.can_back,
+                            "canForward": b.can_forward,
+                        })
+                    })
+                    .collect();
+                o["browserPanes"] = browsers.into();
             }
             if let Some(cwd) = &w.cwd {
                 o["cwd"] = cwd.as_str().into();

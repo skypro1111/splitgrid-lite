@@ -125,6 +125,9 @@ impl AppView {
             BrowserEvent::TitleChanged(_) => cx.notify(),
             BrowserEvent::LoadStarted | BrowserEvent::LoadFinished | BrowserEvent::Ipc(_) => {}
         }
+        if !matches!(ev, BrowserEvent::Ipc(_)) {
+            self.remote_on_browser_event(id, matches!(ev, BrowserEvent::Navigated(_) | BrowserEvent::LoadFinished), cx);
+        }
     }
 
     /// The pane closed: remove its web view now.

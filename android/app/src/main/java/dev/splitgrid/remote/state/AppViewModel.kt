@@ -36,6 +36,9 @@ import uniffi.sg_remote_core.Answer
 import uniffi.sg_remote_core.Attachment
 import uniffi.sg_remote_core.AttachmentKind
 import uniffi.sg_remote_core.AuthUser
+import uniffi.sg_remote_core.BrowserAction
+import uniffi.sg_remote_core.BrowserFrame
+import uniffi.sg_remote_core.BrowserPane
 import uniffi.sg_remote_core.CmdBody
 import uniffi.sg_remote_core.CmdState
 import uniffi.sg_remote_core.ConnStatus
@@ -192,6 +195,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _termDataEvents = MutableSharedFlow<TermDataEvent>(extraBufferCapacity = 256)
     val termDataEvents: SharedFlow<TermDataEvent> = _termDataEvents.asSharedFlow()
+
+    private val _browserFrameEvents = MutableSharedFlow<BrowserFrame>(extraBufferCapacity = 8)
+    val browserFrameEvents: SharedFlow<BrowserFrame> = _browserFrameEvents.asSharedFlow()
 
     private val _navigationEvents = MutableSharedFlow<Selection>(extraBufferCapacity = 16)
     val navigationEvents: SharedFlow<Selection> = _navigationEvents.asSharedFlow()
@@ -382,6 +388,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleFrameResult(result: FrameResult) {
         result.termData?.let { event ->
             _termDataEvents.tryEmit(event)
+            return
+        }
+        result.browserFrame?.let { frame ->
+            _browserFrameEvents.tryEmit(frame)
             return
         }
         result.mutesUpdated?.let { mutes ->
@@ -833,6 +843,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sshPane(producerId: String, paneId: String): SshPane? =
         viewStore.sshPanes(producerId).firstOrNull { it.id == paneId }
+
+    fun browserPane(producerId: String, paneId: String): BrowserPane? =
+        viewStore.browserPanes(producerId).firstOrNull { it.id == paneId }
+
+    fun openBrowserMirror(producerId: String, paneId: String, maxWidth: Int? = null) {
+        relayClient?.send(ViewerMsg.BrowserOpen(producerId, paneId, maxWidth))
+    }
+
+    fun closeBrowserMirror(producerId: String, paneId: String) {
+        relayClient?.send(ViewerMsg.BrowserClose(producerId, paneId))
+    }
+
+    fun sendBrowserAction(producerId: String, paneId: String, action: BrowserAction) {
+        relayClient?.send(ViewerMsg.BrowserAction(producerId, paneId, action))
+    }
 
     fun envNode(producerId: String): EnvNode? =
         _uiState.value.devices.asSequence().flatMap { it.envs.asSequence() }.firstOrNull { it.producer.producerId == producerId }

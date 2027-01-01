@@ -30,6 +30,7 @@ fn pane_state(pane_sessions: &[&str], sessions: &[&str]) -> HashMap<String, Prod
                     session_ids: pane_sessions.iter().map(|s| (*s).to_string()).collect(),
                 }],
                 ssh_panes: vec![],
+                browser_panes: vec![],
                 active: false,
             }];
             p.sessions = sessions.iter().map(|id| sess(id)).collect();

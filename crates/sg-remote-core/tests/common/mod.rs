@@ -67,6 +67,7 @@ pub fn producer() -> ProducerState {
                 session_ids: vec!["s2".to_string(), "s1".to_string()],
             }],
             ssh_panes: Vec::new(),
+            browser_panes: Vec::new(),
             active: false,
         }],
         sessions: vec![
@@ -83,6 +84,7 @@ pub fn producer() -> ProducerState {
         files: false,
         uploads: false,
         ssh: false,
+        browser: false,
         v: None,
     }
 }
@@ -106,6 +108,7 @@ pub fn hello() -> Hello {
         files: false,
         uploads: false,
         ssh: false,
+        browser: false,
         v: None,
     }
 }

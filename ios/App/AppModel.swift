@@ -9,6 +9,7 @@ enum Route: Hashable {
     case workspace(producerId: String, workspaceId: String)
     case session(Selection)
     case ssh(producerId: String, paneId: String)
+    case browser(producerId: String, paneId: String)
 }
 
 /// Raw VT byte chunk delivered directly to an open SSH terminal view.
@@ -69,7 +70,7 @@ final class AppModel {
     /// `.visible` would otherwise win over a pushed chat's `.hidden`.
     var scrollHidesTabBar = false
     var keyboardShown = false
-    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil || activeSsh != nil }
+    var tabBarHidden: Bool { scrollHidesTabBar || keyboardShown || selection != nil || activeSsh != nil || activeBrowser != nil }
     private(set) var authPhase: AuthPhase = .unknown
     /// Why connecting failed last (nil once connected).
     private(set) var problem: String?
@@ -119,6 +120,7 @@ final class AppModel {
     @ObservationIgnored private var cmdSeq = 0
     @ObservationIgnored private var appActive = true
     @ObservationIgnored private var termSinks: [String: (TermChunk) -> Void] = [:]
+    @ObservationIgnored private var browserSinks: [String: (BrowserFrame) -> Void] = [:]
     @ObservationIgnored var debugScript: DebugScript?
 
     /// The phone's cache (ViewCacheStore.swift): the windows' last state and recently opened sessions' items.
@@ -525,6 +527,10 @@ final class AppModel {
                 termSinks["\(pid)\n\(paneId)"]?(TermChunk(data: data, reset: reset, cols: cols, rows: rows))
                 return
             }
+            if case .browserFrame(let frame) = m {
+                browserSinks["\(frame.producerId)\n\(frame.paneId)"]?(frame)
+                return
+            }
             if case .mutes(let mutes) = m {
                 // Authoritative sync from relay (from Lite or another phone): update and persist locally, never echo back.
                 if settings.mutes != mutes { settings.mutes = mutes }
@@ -641,12 +647,28 @@ final class AppModel {
         return nil
     }
 
+    /// The mirrored browser pane on screen: the top of the stack.
+    var activeBrowser: (producerId: String, paneId: String)? {
+        if case .browser(let pid, let paneId)? = path.last { return (pid, paneId) }
+        return nil
+    }
+
     func sshPane(producerId: String, paneId: String) -> SshPane? {
         view.producers[producerId]?.workspaces.lazy.flatMap(\.sshPanes).first { $0.id == paneId }
     }
 
+    func browserPane(producerId: String, paneId: String) -> BrowserPane? {
+        view.producers[producerId]?.workspaces.lazy.flatMap(\.browserPanes).first { $0.id == paneId }
+    }
+
     func openSsh(producerId: String, paneId: String) {
         let route = Route.ssh(producerId: producerId, paneId: paneId)
+        if path.last != route { path.append(route) }
+        afterChange()
+    }
+
+    func openBrowser(producerId: String, paneId: String) {
+        let route = Route.browser(producerId: producerId, paneId: paneId)
         if path.last != route { path.append(route) }
         afterChange()
     }
@@ -657,6 +679,32 @@ final class AppModel {
 
     func unregisterTermSink(producerId: String, paneId: String) {
         termSinks.removeValue(forKey: "\(producerId)\n\(paneId)")
+    }
+
+    func registerBrowserSink(producerId: String, paneId: String, handler: @escaping (BrowserFrame) -> Void) {
+        browserSinks["\(producerId)\n\(paneId)"] = handler
+    }
+
+    func unregisterBrowserSink(producerId: String, paneId: String) {
+        browserSinks.removeValue(forKey: "\(producerId)\n\(paneId)")
+    }
+
+    func browserOpen(producerId: String, paneId: String, maxWidth: Int? = nil) {
+        relay?.send(.browserOpen(producerId: producerId, paneId: paneId, maxWidth: maxWidth))
+    }
+
+    func browserClose(producerId: String, paneId: String) {
+        relay?.send(.browserClose(producerId: producerId, paneId: paneId))
+    }
+
+    func browserAction(producerId: String, paneId: String, action: BrowserAction) {
+        relay?.send(.browserAction(producerId: producerId, paneId: paneId, action: action))
+    }
+
+    func closeBrowserPane(producerId: String, paneId: String) {
+        guard send(.close(paneId: paneId), producerId: producerId) != nil else { return }
+        let route = Route.browser(producerId: producerId, paneId: paneId)
+        if let i = path.lastIndex(of: route) { path.removeSubrange(i...) }
     }
 
     func termOpen(producerId: String, paneId: String, cols: Int?, rows: Int?) {

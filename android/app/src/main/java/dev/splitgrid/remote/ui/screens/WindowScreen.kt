@@ -148,6 +148,7 @@ fun WindowScreen(
         val shown = env.workspaces.filter { w ->
             w.panes.isNotEmpty() ||
                 w.sshPanes.isNotEmpty() ||
+                w.browserPanes.isNotEmpty() ||
                 (w.real && (manage || !p.launchers.isNullOrEmpty())) ||
                 viewModel.spawnStatus(producerId, w.id) != null
         }
@@ -310,6 +311,9 @@ private fun WorkspaceListCard(
         }
         if (workspace.sshPanes.isNotEmpty()) {
             add("${workspace.sshPanes.size} SSH")
+        }
+        if (workspace.browserPanes.isNotEmpty()) {
+            add("${workspace.browserPanes.size} ${if (workspace.browserPanes.size == 1) "browser" else "browsers"}")
         }
     }
     val summary = if (summaryParts.isEmpty()) "No sessions or SSH" else summaryParts.joinToString(" · ")

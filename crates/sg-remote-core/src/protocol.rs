@@ -146,12 +146,55 @@ impl SshConnection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BrowserPane {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+}
+
+impl BrowserPane {
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let id = get_str(obj, "id")?;
+        Some(Self {
+            id,
+            title: get_str(obj, "title").unwrap_or_default(),
+            url: get_str(obj, "url").unwrap_or_default(),
+            loading: get_bool(obj, "loading") == Some(true),
+            can_back: get_bool(obj, "canBack") == Some(true),
+            can_forward: get_bool(obj, "canForward") == Some(true),
+        })
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("id".to_string(), Value::String(self.id.clone()));
+        m.insert("title".to_string(), Value::String(self.title.clone()));
+        m.insert("url".to_string(), Value::String(self.url.clone()));
+        if self.loading {
+            m.insert("loading".to_string(), Value::Bool(true));
+        }
+        if self.can_back {
+            m.insert("canBack".to_string(), Value::Bool(true));
+        }
+        if self.can_forward {
+            m.insert("canForward".to_string(), Value::Bool(true));
+        }
+        Value::Object(m)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Workspace {
     pub id: String,
     pub name: String,
     pub cwd: Option<String>,
     pub panes: Vec<Pane>,
     pub ssh_panes: Vec<SshPane>,
+    pub browser_panes: Vec<BrowserPane>,
     /// The one the window shows. Anything other than `true` reads as `false`.
     pub active: bool,
 }
@@ -166,6 +209,7 @@ impl Workspace {
             cwd: get_str(obj, "cwd"),
             panes: lossy_list(obj, "panes", Pane::from_value),
             ssh_panes: lossy_list(obj, "sshPanes", SshPane::from_value),
+            browser_panes: lossy_list(obj, "browserPanes", BrowserPane::from_value),
             active: get_bool(obj, "active") == Some(true),
         })
     }
@@ -180,6 +224,12 @@ impl Workspace {
         m.insert("panes".to_string(), Value::Array(self.panes.iter().map(Pane::to_value).collect()));
         if !self.ssh_panes.is_empty() {
             m.insert("sshPanes".to_string(), Value::Array(self.ssh_panes.iter().map(SshPane::to_value).collect()));
+        }
+        if !self.browser_panes.is_empty() {
+            m.insert(
+                "browserPanes".to_string(),
+                Value::Array(self.browser_panes.iter().map(BrowserPane::to_value).collect()),
+            );
         }
         if self.active {
             m.insert("active".to_string(), Value::Bool(true));
@@ -816,6 +866,7 @@ pub struct Hello {
     pub files: bool,
     pub uploads: bool,
     pub ssh: bool,
+    pub browser: bool,
     /// Producer protocol version (`1` for Lite 0.1.0, `2` for Lite 0.2.0+); `None` when absent.
     pub v: Option<i32>,
 }
@@ -869,6 +920,7 @@ pub struct ProducerState {
     pub files: bool,
     pub uploads: bool,
     pub ssh: bool,
+    pub browser: bool,
     pub v: Option<i32>,
 }
 
@@ -917,6 +969,7 @@ impl ProducerState {
             files: get_bool(obj, "files") == Some(true),
             uploads: get_bool(obj, "uploads") == Some(true),
             ssh: get_bool(obj, "ssh") == Some(true),
+            browser: get_bool(obj, "browser") == Some(true),
             v: get_i32(obj, "v"),
         })
     }
@@ -961,6 +1014,9 @@ impl ProducerState {
         if self.ssh {
             m.insert("ssh".to_string(), Value::Bool(true));
         }
+        if self.browser {
+            m.insert("browser".to_string(), Value::Bool(true));
+        }
         if let Some(v) = self.v {
             m.insert("v".to_string(), Value::from(v));
         }
@@ -971,6 +1027,79 @@ impl ProducerState {
 #[uniffi::export]
 pub fn producer_is_outdated(producer: ProducerState) -> bool {
     producer.is_outdated()
+}
+
+/// One mirrored screenshot frame from an embedded browser pane.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct BrowserFrame {
+    pub producer_id: String,
+    pub pane_id: String,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub viewport_width: Option<f64>,
+    pub viewport_height: Option<f64>,
+    pub image_width: i32,
+    pub image_height: i32,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// Interactive action sent to a mirrored browser pane.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum BrowserAction {
+    Click { x: f64, y: f64 },
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 },
+    Type { text: String },
+    Key { key: String },
+    Navigate { url: String },
+    Back,
+    Forward,
+    Reload,
+}
+
+impl BrowserAction {
+    pub(crate) fn to_value(&self) -> Value {
+        let mut m = Map::new();
+        match self {
+            BrowserAction::Click { x, y } => {
+                m.insert("kind".to_string(), Value::String("click".to_string()));
+                m.insert("x".to_string(), Value::from(*x));
+                m.insert("y".to_string(), Value::from(*y));
+            }
+            BrowserAction::Scroll { x, y, dx, dy } => {
+                m.insert("kind".to_string(), Value::String("scroll".to_string()));
+                m.insert("x".to_string(), Value::from(*x));
+                m.insert("y".to_string(), Value::from(*y));
+                m.insert("dx".to_string(), Value::from(*dx));
+                m.insert("dy".to_string(), Value::from(*dy));
+            }
+            BrowserAction::Type { text } => {
+                m.insert("kind".to_string(), Value::String("type".to_string()));
+                m.insert("text".to_string(), Value::String(text.clone()));
+            }
+            BrowserAction::Key { key } => {
+                m.insert("kind".to_string(), Value::String("key".to_string()));
+                m.insert("key".to_string(), Value::String(key.clone()));
+            }
+            BrowserAction::Navigate { url } => {
+                m.insert("kind".to_string(), Value::String("navigate".to_string()));
+                m.insert("url".to_string(), Value::String(url.clone()));
+            }
+            BrowserAction::Back => {
+                m.insert("kind".to_string(), Value::String("back".to_string()));
+            }
+            BrowserAction::Forward => {
+                m.insert("kind".to_string(), Value::String("forward".to_string()));
+            }
+            BrowserAction::Reload => {
+                m.insert("kind".to_string(), Value::String("reload".to_string()));
+            }
+        }
+        Value::Object(m)
+    }
 }
 
 /// Relay → viewer wire frames.
@@ -993,6 +1122,9 @@ pub enum ToViewer {
         reset: bool,
         cols: Option<i32>,
         rows: Option<i32>,
+    },
+    BrowserFrame {
+        frame: BrowserFrame,
     },
     Fwd {
         producer_id: String,
@@ -1047,6 +1179,34 @@ impl ToViewer {
                     rows: get_i32(obj, "rows"),
                 })
             }
+            "browserFrame" => {
+                let producer_id = get_str(obj, "producerId")?;
+                let pane_id = get_str(obj, "paneId")?;
+                let b64 = get_str(obj, "data")?;
+                let image_width = get_i32(obj, "imageWidth")?;
+                let image_height = get_i32(obj, "imageHeight")?;
+                if image_width <= 0 || image_height <= 0 {
+                    return None;
+                }
+                let data = BASE64_STANDARD.decode(b64.as_bytes()).ok()?;
+                Some(ToViewer::BrowserFrame {
+                    frame: BrowserFrame {
+                        producer_id,
+                        pane_id,
+                        url: get_str(obj, "url").unwrap_or_default(),
+                        title: get_str(obj, "title").unwrap_or_default(),
+                        loading: get_bool(obj, "loading") == Some(true),
+                        can_back: get_bool(obj, "canBack") == Some(true),
+                        can_forward: get_bool(obj, "canForward") == Some(true),
+                        viewport_width: get_f64(obj, "viewportWidth"),
+                        viewport_height: get_f64(obj, "viewportHeight"),
+                        image_width,
+                        image_height,
+                        mime: get_str(obj, "mime").unwrap_or_else(|| "image/jpeg".to_string()),
+                        data,
+                    },
+                })
+            }
             "fwd" => {
                 let producer_id = get_str(obj, "producerId")?;
                 let msg = decode_fwd(obj.get("msg")?)?;
@@ -1088,6 +1248,7 @@ fn decode_fwd(v: &Value) -> Option<FwdMsg> {
                 files: get_bool(obj, "files") == Some(true),
                 uploads: get_bool(obj, "uploads") == Some(true),
                 ssh: get_bool(obj, "ssh") == Some(true),
+                browser: get_bool(obj, "browser") == Some(true),
                 v: get_i32(obj, "v"),
             },
         }),
@@ -1232,7 +1393,7 @@ pub fn cmd_body_is_session_command(body: CmdBody) -> bool {
 }
 
 /// Viewer → relay wire frames.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum ViewerMsg {
     Open {
         producer_id: String,
@@ -1258,6 +1419,20 @@ pub enum ViewerMsg {
         pane_id: String,
         cols: i32,
         rows: i32,
+    },
+    BrowserOpen {
+        producer_id: String,
+        pane_id: String,
+        max_width: Option<i32>,
+    },
+    BrowserClose {
+        producer_id: String,
+        pane_id: String,
+    },
+    BrowserAction {
+        producer_id: String,
+        pane_id: String,
+        action: BrowserAction,
     },
     Cmd {
         id: String,
@@ -1334,6 +1509,33 @@ impl ViewerMsg {
                 map.insert("paneId", Value::String(pane_id.clone()));
                 map.insert("cols", Value::from(*cols));
                 map.insert("rows", Value::from(*rows));
+            }
+            ViewerMsg::BrowserOpen {
+                producer_id,
+                pane_id,
+                max_width,
+            } => {
+                map.insert("t", Value::String("browserOpen".to_string()));
+                map.insert("producerId", Value::String(producer_id.clone()));
+                map.insert("paneId", Value::String(pane_id.clone()));
+                if let Some(w) = max_width {
+                    map.insert("maxWidth", Value::from(*w));
+                }
+            }
+            ViewerMsg::BrowserClose { producer_id, pane_id } => {
+                map.insert("t", Value::String("browserClose".to_string()));
+                map.insert("producerId", Value::String(producer_id.clone()));
+                map.insert("paneId", Value::String(pane_id.clone()));
+            }
+            ViewerMsg::BrowserAction {
+                producer_id,
+                pane_id,
+                action,
+            } => {
+                map.insert("t", Value::String("browserAction".to_string()));
+                map.insert("producerId", Value::String(producer_id.clone()));
+                map.insert("paneId", Value::String(pane_id.clone()));
+                map.insert("action", action.to_value());
             }
             ViewerMsg::Focus { active } => {
                 map.insert("t", Value::String("focus".to_string()));
