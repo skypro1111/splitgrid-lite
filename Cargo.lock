@@ -9011,7 +9011,7 @@ dependencies = [
 
 [[package]]
 name = "splitgrid"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes-gcm 0.10.3",
  "alacritty_terminal",
